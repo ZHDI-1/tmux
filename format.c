@@ -1,4 +1,4 @@
-/* $OpenBSD: format.c,v 1.436 2026/11/12 09:39:30 nicm Exp $ */
+/* $OpenBSD: format.c,v 1.434 2026/10/29 12:59:16 nicm Exp $ */
 
 /*
  * Copyright (c) 2011 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -1906,6 +1906,23 @@ format_cb_client_written(struct format_tree *ft)
 	return (NULL);
 }
 
+/* Callback for client_active_theme. */
+static void *
+format_cb_client_active_theme(struct format_tree *ft)
+{
+	if (ft->c != NULL) {
+		switch (ft->c->active_theme) {
+		case THEME_DARK:
+			return (xstrdup("dark"));
+		case THEME_LIGHT:
+			return (xstrdup("light"));
+		case THEME_UNKNOWN:
+			return (NULL);
+		}
+	}
+	return (NULL);
+}
+
 /* Callback for client_theme. */
 static void *
 format_cb_client_theme(struct format_tree *ft)
@@ -3794,6 +3811,9 @@ static const struct format_table_entry format_table[] = {
 	},
 	{ "buffer_size", FORMAT_TABLE_STRING,
 	  format_cb_buffer_size
+	},
+	{ "client_active_theme", FORMAT_TABLE_STRING,
+	  format_cb_client_active_theme
 	},
 	{ "client_activity", FORMAT_TABLE_TIME,
 	  format_cb_client_activity
