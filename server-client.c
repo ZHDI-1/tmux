@@ -430,6 +430,9 @@ server_client_lost(struct client *c)
 	log_debug("lost client %p", c);
 
 	if (!server_restart_is_committed()) {
+		if (c->session != NULL && c->session->curw != NULL)
+			window_update_focus(c->session->curw->window);
+
 		cmd_wait_for_client_lost(c);
 		cmdq_next(c);
 
