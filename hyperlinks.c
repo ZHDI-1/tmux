@@ -1,4 +1,4 @@
-/* $OpenBSD: hyperlinks.c,v 1.6 2026/09/28 10:42:01 nicm Exp $ */
+/* $OpenBSD: hyperlinks.c,v 1.8 2026/11/13 09:58:45 nicm Exp $ */
 
 /*
  * Copyright (c) 2021 Will <author@will.party>
@@ -43,7 +43,6 @@
  */
 
 #define MAX_HYPERLINKS 5000
-#define MAX_HYPERLINK_URI 1024
 
 static long long hyperlinks_next_external_id = 1;
 static u_int global_hyperlinks_count;
