@@ -1,4 +1,4 @@
-/* $OpenBSD: server-fn.c,v 1.154 2026/09/21 12:43:36 nicm Exp $ */
+/* $OpenBSD: server-fn.c,v 1.156 2026/11/21 12:45:13 nicm Exp $ */
 
 /*
  * Copyright (c) 2007 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -532,7 +532,7 @@ server_destroy_session(struct session *s)
 void
 server_check_unattached(void)
 {
-	struct session		*s;
+	struct session		*s, *s1;
 	struct session_group	*sg;
 
 	/*
@@ -542,7 +542,7 @@ server_check_unattached(void)
 	 */
 	if (server_restart_in_transaction() || server_restart_in_grace_period())
 		return;
-	RB_FOREACH(s, sessions, &sessions) {
+	RB_FOREACH_SAFE(s, sessions, &sessions, s1) {
 		if (s->attached != 0)
 			continue;
 		switch (options_get_number(s->options, "destroy-unattached")) {
