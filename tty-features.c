@@ -416,6 +416,13 @@ static const struct tty_feature tty_feature_progressbar = {
 	0
 };
 
+/* Terminal supports OSC 7501 program status. */
+static const struct tty_feature tty_feature_programstatus = {
+	"programstatus",
+	NULL,
+	TERM_PROGRAMSTATUS
+};
+
 /* Terminal supports UTF-8. */
 static const struct tty_feature tty_feature_utf8 = {
 	"utf8",
@@ -452,7 +459,8 @@ static const struct tty_feature *const tty_features[] = {
 	&tty_feature_textsizing,
 	&tty_feature_title,
 	&tty_feature_usstyle,
-	&tty_feature_utf8
+	&tty_feature_utf8,
+	&tty_feature_programstatus
 };
 
 /* Parse features for client. */
