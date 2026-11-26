@@ -32,6 +32,25 @@ struct grid_row_leaf {
 /* Each thread drains the nodes whose final reference it releases. */
 static __thread struct grid_row_node *retired_rows;
 
+static uint64_t live_nodes, live_node_bytes, queued_nodes;
+
+static void
+row_account_alloc(size_t size)
+{
+	if (grid_memory_enabled) {
+		__atomic_add_fetch(&live_nodes, 1, __ATOMIC_RELAXED);
+		__atomic_add_fetch(&live_node_bytes, size, __ATOMIC_RELAXED);
+	}
+}
+
+void
+grid_rows_memory(struct grid_memory *memory)
+{
+	memory->retired = __atomic_load_n(&queued_nodes, __ATOMIC_ACQUIRE);
+	memory->nodes = __atomic_load_n(&live_nodes, __ATOMIC_RELAXED);
+	memory->node_bytes = __atomic_load_n(&live_node_bytes, __ATOMIC_RELAXED);
+}
+
 static void
 row_ref(struct grid_row_node *node)
 {
@@ -47,6 +66,8 @@ row_unref(struct grid_row_node *node)
 		return;
 	node->next = retired_rows;
 	retired_rows = node;
+	if (grid_memory_enabled)
+		__atomic_add_fetch(&queued_nodes, 1, __ATOMIC_RELAXED);
 }
 
 int
@@ -74,6 +95,12 @@ grid_rows_reclaim(u_int budget)
 				xpool_release(leaf->line[i].extddata);
 			}
 		}
+		if (grid_memory_enabled) {
+			__atomic_sub_fetch(&live_nodes, 1, __ATOMIC_RELAXED);
+			__atomic_sub_fetch(&live_node_bytes, node->level ?
+			    sizeof *branch : sizeof *leaf, __ATOMIC_RELAXED);
+			__atomic_sub_fetch(&queued_nodes, 1, __ATOMIC_RELEASE);
+		}
 		free(node);
 	}
 	return (retired_rows != NULL);
@@ -91,6 +118,7 @@ row_branch_private(struct grid_row_node **link, u_int level,
 	    __atomic_load_n(&old->refs, __ATOMIC_ACQUIRE) == 1))
 		return ((struct grid_row_branch *)old);
 	branch = xcalloc(1, sizeof *branch);
+	row_account_alloc(sizeof *branch);
 	if (grid_job_metrics != NULL)
 		grid_job_metrics->branch_allocations++;
 	branch->node.refs = 1;
@@ -178,6 +206,7 @@ row_fork(struct grid *gd, uint64_t key)
 	while (gd->rows != NULL &&
 	    (block >> (gd->rows->level * ROW_SHIFT)) != 0) {
 		branch = xcalloc(1, sizeof *branch);
+		row_account_alloc(sizeof *branch);
 		if (grid_job_metrics != NULL)
 			grid_job_metrics->branch_allocations++;
 		branch->node.refs = 1;
@@ -193,6 +222,7 @@ row_fork(struct grid *gd, uint64_t key)
 	old = *link;
 	source = (struct grid_row_leaf *)old;
 	leaf = xcalloc(1, sizeof *leaf);
+	row_account_alloc(sizeof *leaf);
 	if (grid_job_metrics != NULL) {
 		grid_job_metrics->leaf_allocations++;
 		grid_job_metrics->tail_forks += source != NULL;
@@ -294,6 +324,32 @@ row_erase(struct grid_row_node **link, uint64_t first, uint64_t last,
 		row_erase(&branch->child[i], first > lower ? first - lower : 0,
 		    upper, private_tree);
 	}
+}
+
+/*
+ * Reflow is a forward-only reader. Unlink a consumed prefix from its
+ * source handle without changing coordinates for the unread suffix.
+ * Keep the cursor's next block (which may already hold a partial row).
+ */
+void
+grid_rows_consume(struct grid *gd, u_int first, u_int end)
+{
+	uint64_t start = (gd->row_first + first) & ~(uint64_t)ROW_MASK;
+	uint64_t stop = (gd->row_first + end) & ~(uint64_t)ROW_MASK;
+
+	if (gd->rows == NULL || start == stop)
+		return;
+	row_erase(&gd->rows, start, stop, gd->row_private_tree);
+	gd->row_tail = NULL;
+	gd->row_read.valid = 0;
+	grid_rows_reclaim(64);
+}
+
+int
+grid_rows_exclusive(const struct grid *gd)
+{
+	return (gd->rows != NULL &&
+	    __atomic_load_n(&gd->rows->refs, __ATOMIC_ACQUIRE) == 1);
 }
 
 void

@@ -1082,6 +1082,23 @@ grid_worker_eligible(const struct grid *gd)
 #endif
 }
 
+/* Opt-in allocator and radix accounting for isolated measurements. */
+extern int grid_memory_enabled;
+struct grid_memory {
+	uint64_t nodes, node_bytes, retired;
+	uint64_t slab_bytes, cached_bytes, slot_bytes, live_slots, large_bytes;
+};
+void grid_rows_memory(struct grid_memory *);
+void xpool_memory(struct grid_memory *);
+#ifdef HAVE_MALLOC_TRIM
+int xpool_should_trim(void);
+void xpool_note_bulk_retirement(u_int);
+uint64_t xpool_trim_activity(void);
+void xpool_trim(void);
+#endif
+void grid_rows_consume(struct grid *, u_int, u_int);
+int grid_rows_exclusive(const struct grid *);
+
 /* Enabled only for an explicitly traced worker parse. */
 struct grid_job_metrics {
 	uint64_t touched, copied_rows, packed_bytes, extended_bytes;

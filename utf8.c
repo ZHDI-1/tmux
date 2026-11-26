@@ -414,7 +414,13 @@ utf8_update_width_cache(void)
 
 	if (pane_workers_enabled)
 		pthread_mutex_lock(&utf8_width_mutex);
-	memset(utf8_width_memo, 0, sizeof utf8_width_memo);
+	/* Width values can be read outside the mutex. Invalidation and
+	 * cache fills are serialized with updates to the override tree. */
+	if (pane_workers_enabled) {
+		for (i = 0; i < nitems(utf8_width_memo); i++)
+			__atomic_store_n(&utf8_width_memo[i], 0, __ATOMIC_RELAXED);
+	} else
+		memset(utf8_width_memo, 0, sizeof utf8_width_memo);
 
 	RB_FOREACH_SAFE (uw, utf8_width_cache, &utf8_width_cache, uw1) {
 		RB_REMOVE(utf8_width_cache, &utf8_width_cache, uw);
@@ -580,18 +586,22 @@ utf8_width_wc_locked(wchar_t wc, int *width)
 {
 	struct utf8_width_item	*uw;
 	u_int			 at = (u_int)wc;
+	u_char			 value;
 
-	if (!log_debug_active() && at < nitems(utf8_width_memo) &&
-	    utf8_width_memo[at] != 0) {
-		*width = utf8_width_memo[at] - 1;
-		return (UTF8_DONE);
+	if (!log_debug_active() && at < nitems(utf8_width_memo)) {
+		value = __atomic_load_n(&utf8_width_memo[at], __ATOMIC_RELAXED);
+		if (value != 0) {
+			*width = value - 1;
+			return (UTF8_DONE);
+		}
 	}
 	uw = utf8_find_in_width_cache(wc);
 	if (uw != NULL) {
 		*width = uw->width;
 		log_debug("cached width for %08X is %d", (u_int)wc, *width);
 		if (at < nitems(utf8_width_memo) && *width < 255)
-			utf8_width_memo[at] = *width + 1;
+			__atomic_store_n(&utf8_width_memo[at], *width + 1,
+			    __ATOMIC_RELAXED);
 		return (UTF8_DONE);
 	}
 #ifdef HAVE_UTF8PROC
@@ -610,7 +620,8 @@ utf8_width_wc_locked(wchar_t wc, int *width)
 #endif
 	if (*width >= 0 && *width <= 0xff) {
 		if (at < nitems(utf8_width_memo) && *width < 255)
-			utf8_width_memo[at] = *width + 1;
+			__atomic_store_n(&utf8_width_memo[at], *width + 1,
+			    __ATOMIC_RELAXED);
 		return (UTF8_DONE);
 	}
 	return (UTF8_ERROR);
@@ -620,12 +631,22 @@ static enum utf8_state
 utf8_width_wc(wchar_t wc, int *width)
 {
 	enum utf8_state result;
+	u_int at = (u_int)wc;
+	u_char value;
 
-	if (pane_workers_enabled)
-		pthread_mutex_lock(&utf8_width_mutex);
+	if (!pane_workers_enabled)
+		return (utf8_width_wc_locked(wc, width));
+
+	if (!log_debug_active() && at < nitems(utf8_width_memo)) {
+		value = __atomic_load_n(&utf8_width_memo[at], __ATOMIC_RELAXED);
+		if (value != 0) {
+			*width = value - 1;
+			return (UTF8_DONE);
+		}
+	}
+	pthread_mutex_lock(&utf8_width_mutex);
 	result = utf8_width_wc_locked(wc, width);
-	if (pane_workers_enabled)
-		pthread_mutex_unlock(&utf8_width_mutex);
+	pthread_mutex_unlock(&utf8_width_mutex);
 	return (result);
 }
 
@@ -689,7 +710,9 @@ utf8_decode_inline(const u_char *data, size_t len, u_int *codepoint)
 	u_int cp, size;
 	utf8_char bytes;
 	int width;
-#ifndef HAVE_UTF8PROC
+#ifdef HAVE_UTF8PROC
+	u_char memo;
+#else
 	struct utf8_data ud;
 #endif
 
@@ -712,8 +735,9 @@ utf8_decode_inline(const u_char *data, size_t len, u_int *codepoint)
 	} else
 		return (0);
 #ifdef HAVE_UTF8PROC
-	if (!pane_workers_enabled && !log_debug_active() && utf8_width_memo[cp] != 0)
-		width = utf8_width_memo[cp] - 1;
+	if (!log_debug_active() &&
+	    (memo = __atomic_load_n(&utf8_width_memo[cp], __ATOMIC_RELAXED)) != 0)
+		width = memo - 1;
 	else if (utf8_width_wc(cp, &width) != UTF8_DONE)
 		return (0);
 #else
