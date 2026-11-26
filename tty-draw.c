@@ -115,8 +115,8 @@ tty_draw_line_get_empty(const struct grid_cell *gc,
 }
 
 /* Draw a line from screen to tty. */
-void
-tty_draw_line(struct tty *tty, struct screen *s, u_int px, u_int py, u_int nx,
+static void
+tty_draw_text(struct tty *tty, struct screen *s, u_int px, u_int py, u_int nx,
     u_int atx, u_int aty, const struct tty_style_ctx *style_ctx)
 {
 	struct grid		*gd = s->grid;
@@ -446,4 +446,133 @@ tty_draw_line(struct tty *tty, struct screen *s, u_int px, u_int py, u_int nx,
 out:
 	tty->flags = (tty->flags & ~TTY_NOCURSOR) | flags;
 	tty_update_mode(tty, tty->mode, s);
+}
+
+/* Plain output occupies the same columns as the sized text rectangle. */
+static void
+tty_draw_sized_fallback(struct tty *tty, const struct sized_text_span *span,
+    u_int start, u_int end, u_int atx, u_int aty, const struct grid_cell *gc,
+    const struct tty_style_ctx *style_ctx)
+{
+	const struct sized_text_block *block = span->block;
+	const char *text = block->text;
+	size_t left = block->text_len, size;
+	u_int width, col = span->x, drawn = start;
+
+	tty_attributes(tty, gc, style_ctx);
+	if (span->row_offset == 0) {
+		for (; left != 0; text += size, left -= size) {
+			size = text_sizing_grapheme(text, left, &width);
+			if (width == 0)
+				continue;
+			if (col + width > end)
+				break;
+			if (col >= start) {
+				tty_draw_line_clear(tty, atx + drawn - start,
+				    aty, col - drawn, style_ctx->defaults,
+				    gc->bg, 0);
+				tty_cursor(tty, atx + col - start, aty);
+				tty_putn(tty, text, size, width);
+				drawn = col + width;
+			}
+			col += width;
+		}
+	}
+	tty_draw_line_clear(tty, atx + drawn - start, aty, end - drawn,
+	    style_ctx->defaults, gc->bg, 0);
+}
+
+void
+tty_draw_line_with_clip(struct tty *tty, struct screen *s, u_int px, u_int py,
+    u_int nx, u_int atx, u_int aty, const struct tty_style_ctx *style_ctx,
+    tty_sized_text_visible_cb visible, void *data)
+{
+	struct grid *gd = s->grid;
+	struct tty_style_ctx defaults = { 0 };
+	const struct sized_text_span *span = NULL;
+	const struct sized_text_block *block;
+	struct grid_cell gc;
+	u_int start, end, limit, col, origin;
+	int native, cursor;
+	char meta[64];
+
+	if (gd->sized_text != NULL)
+		span = text_sizing_span_at(text_sizing_line_at(gd,
+		    gd->hsize + py), px);
+	if (span == NULL || span->x >= px + nx) {
+		tty_draw_text(tty, s, px, py, nx, atx, aty, style_ctx);
+		return;
+	}
+	if (atx >= tty->sx || aty >= tty->sy)
+		return;
+	if (nx > tty->sx - atx)
+		nx = tty->sx - atx;
+	limit = px + nx;
+	col = px;
+	if (style_ctx == NULL) {
+		defaults.defaults = &grid_default_cell;
+		defaults.hyperlinks = s->hyperlinks;
+		style_ctx = &defaults;
+	}
+
+	cursor = tty->flags & TTY_NOCURSOR;
+	tty->flags |= TTY_NOCURSOR;
+	tty_update_mode(tty, tty->mode, s);
+	tty_region_off(tty);
+	tty_margin_off(tty);
+	for (; span != NULL && span->x < limit; span = TAILQ_NEXT(span, entry)) {
+		block = span->block;
+		start = span->x > px ? span->x : px;
+		end = span->x + block->bx;
+		if (end > limit)
+			end = limit;
+		if (start > col)
+			tty_draw_text(tty, s, col, py, start - col,
+			    atx + col - px, aty, style_ctx);
+		col = end;
+
+		native = tty->term->flags & TERM_TEXTSIZING;
+		native = native && start == span->x && end == start + block->bx &&
+		    py >= span->row_offset && aty >= span->row_offset;
+		origin = native ? aty - span->row_offset : 0;
+		native = native && block->meta.s <= tty->sy - origin &&
+		    block->meta.s <= screen_size_y(s) - (py - span->row_offset);
+		if (native && visible != NULL)
+			native = visible(data, atx + start - px, origin,
+			    block->bx, block->meta.s);
+		if (native && span->row_offset != 0)
+			continue;
+
+		gc = block->style;
+		if ((gc.flags & GRID_FLAG_SELECTED) ||
+		    screen_check_selection(s, span->x, py))
+			screen_select_cell(s, &gc, &block->style);
+		if (native) {
+			tty_attributes(tty, &gc, style_ctx);
+			tty_cursor(tty, atx + start - px, aty);
+			text_sizing_format(&block->meta, meta, sizeof meta);
+			tty_puts(tty, "\033]66;");
+			tty_puts(tty, meta);
+			tty_puts(tty, ";");
+			tty_puts(tty, block->text);
+			tty_puts(tty, "\033\\");
+			tty->cx += block->bx;
+		} else {
+			tty_draw_sized_fallback(tty, span, start, end,
+			    atx + start - px, aty, &gc, style_ctx);
+		}
+	}
+	if (col < limit)
+		tty_draw_text(tty, s, col, py, limit - col, atx + col - px,
+		    aty, style_ctx);
+	tty->flags = (tty->flags & ~TTY_NOCURSOR) | cursor;
+	tty_update_mode(tty, tty->mode, s);
+}
+
+void
+tty_draw_line(struct tty *tty, struct screen *s, u_int px, u_int py, u_int nx,
+    u_int atx, u_int aty, const struct tty_style_ctx *style_ctx)
+{
+	tty_draw_line_with_clip(tty, s, px, py, nx, atx, aty, style_ctx,
+	    NULL, NULL);
 }

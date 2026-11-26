@@ -987,6 +987,46 @@ struct grid_line {
 #define GRID_SHARE_EXTD  0x2
 };
 
+struct sized_text_meta {
+	u_char	s;
+	u_char	w;
+	u_char	n;
+	u_char	d;
+	u_char	v;
+	u_char	h;
+};
+
+struct sized_text_span {
+	struct sized_text_block	*block;
+	struct sized_text_line	*line;
+	u_int			 x;
+	u_int			 row_offset;
+	TAILQ_ENTRY(sized_text_span) entry;
+};
+
+struct sized_text_block {
+	uint64_t		 origin_key;
+	u_int			 x;
+	u_int			 bx;
+	struct sized_text_meta	 meta;
+	struct grid_cell	 style;
+	size_t			 text_len;
+	char			*text;
+	TAILQ_ENTRY(sized_text_block) entry;
+	struct sized_text_span	 spans[];
+};
+
+TAILQ_HEAD(sized_text_spans, sized_text_span);
+
+struct sized_text_line {
+	uint64_t		 key;
+	uint64_t		 reflow_key;
+	u_int			 multiline;
+	struct sized_text_spans	 spans;
+	RB_ENTRY(sized_text_line) entry;
+};
+
+struct sized_text_store;
 struct grid_row_node;
 struct grid_row_leaf;
 struct grid_row_cursor {
@@ -1000,6 +1040,7 @@ struct grid_row_cursor {
 struct grid {
 	int			 flags;
 #define GRID_HISTORY 0x1 /* scroll lines into history */
+#define GRID_TEXTSIZING_REDRAW 0x2 /* redraw a changed sized text placement */
 
 	u_int			 sx;
 	u_int			 sy;
@@ -1023,6 +1064,7 @@ struct grid {
 	int			 row_clear_wrap;
 	int			 row_private_tree;
 	struct grid_line	 spare; /* arrays from one discarded line */
+	struct sized_text_store	*sized_text;
 #ifdef ENABLE_IMAGES
 	struct image_store	*images;
 #endif
@@ -1031,10 +1073,11 @@ struct grid {
 static inline int
 grid_worker_eligible(const struct grid *gd)
 {
+	if (gd->sized_text != NULL || (gd->flags & GRID_TEXTSIZING_REDRAW))
+		return (0);
 #ifdef ENABLE_IMAGES
 	return (gd->images == NULL);
 #else
-	(void)gd;
 	return (1);
 #endif
 }
@@ -1868,6 +1911,7 @@ struct tty_term {
 #define TERM_INVALIDMS 0x80
 #define TERM_NOREPLACE 0x100
 #define TERM_KITTYGRAPHICS 0x200
+#define TERM_TEXTSIZING 0x400
 	int		 flags;
 
 	LIST_ENTRY(tty_term) entry;
@@ -3067,6 +3111,10 @@ void printflike(2, 3) environ_log(struct environ *, const char *, ...);
 struct environ *environ_for_session(struct session *, int);
 
 /* tty-draw.c */
+typedef int (*tty_sized_text_visible_cb)(void *, u_int, u_int, u_int, u_int);
+void	tty_draw_line_with_clip(struct tty *, struct screen *, u_int, u_int,
+	    u_int, u_int, u_int, const struct tty_style_ctx *,
+	    tty_sized_text_visible_cb, void *);
 void	tty_draw_line(struct tty *, struct screen *, u_int, u_int, u_int,
 	    u_int, u_int, const struct tty_style_ctx *);
 
@@ -3637,6 +3685,29 @@ int	 attributes_fromstring(const char *);
 /* fuzzy.c */
 bitstr_t	*fuzzy_match(const char *, const char *, u_int, u_int *);
 
+/* text-sizing.c */
+struct sized_text_line *text_sizing_line_at(struct grid *, u_int);
+const struct sized_text_span *text_sizing_span_at(const struct sized_text_line *,
+	     u_int);
+int	 text_sizing_contains(struct grid *, u_int, u_int);
+int	 text_sizing_visible(struct grid *);
+void	 text_sizing_free(struct grid *);
+void	 text_sizing_clear(struct grid *, u_int, u_int, u_int, u_int, u_int);
+void	 text_sizing_place(struct grid *, u_int, u_int, u_int,
+	     const struct sized_text_meta *, const struct grid_cell *,
+	     const char *, size_t);
+void	 text_sizing_copy(struct grid *, u_int, struct grid *, u_int, u_int);
+void	 text_sizing_move_cells(struct grid *, u_int, u_int, u_int, u_int, u_int);
+void	 text_sizing_move(struct grid *, u_int, u_int, u_int, u_int);
+void	 text_sizing_scroll_region(struct grid *, u_int, u_int, u_int);
+void	 text_sizing_reflow_prepare(struct grid *, u_int);
+void	 text_sizing_reflow_copy(struct grid *, u_int, u_int,
+	     const struct sized_text_line *, u_int, u_int);
+void	 text_sizing_reflow_finish(struct grid *, struct grid *);
+int	 text_sizing_parse(const char *, struct sized_text_meta *, const char **);
+void	 text_sizing_format(const struct sized_text_meta *, char *, size_t);
+size_t	 text_sizing_grapheme(const char *, size_t, u_int *);
+
 /* grid.c */
 extern const struct grid_cell grid_default_cell;
 void	 grid_check_is_clear(struct grid *);
@@ -3682,6 +3753,7 @@ void	 grid_trim_history(struct grid *, u_int);
 const struct grid_line *grid_rows_get(struct grid *, u_int);
 const struct grid_line *grid_rows_read(const struct grid *,
 	     struct grid_row_cursor *, u_int);
+struct grid_line *grid_rows_edit(struct grid *, u_int);
 void	 grid_rows_append(struct grid *, const struct grid_line *);
 void	 grid_rows_trim(struct grid *, u_int);
 void	 grid_rows_pop(struct grid *, u_int);
@@ -3694,9 +3766,13 @@ int	 grid_rows_reclaim(u_int);
 void	 grid_scroll_history_resize(struct grid *);
 void	 grid_resize_viewport(struct grid *, u_int, u_int);
 void	 grid_clear(struct grid *, u_int, u_int, u_int, u_int, u_int);
+void	 grid_clear_cells(struct grid *, u_int, u_int, u_int, u_int, u_int);
 void	 grid_clear_lines(struct grid *, u_int, u_int, u_int);
 void	 grid_move_lines(struct grid *, u_int, u_int, u_int, u_int);
 void	 grid_move_cells(struct grid *, u_int, u_int, u_int, u_int, u_int);
+char	*grid_string_line_with_sized_text(const struct grid_line *,
+	    const struct sized_text_line *, u_int, u_int, struct grid_cell **,
+	    int, struct screen *);
 char	*grid_string_cells(struct grid *, u_int, u_int, u_int,
 	     struct grid_cell **, int, struct screen *);
 void	 grid_duplicate_lines(struct grid *, u_int, struct grid *, u_int,
@@ -3813,6 +3889,8 @@ void	 screen_write_collect_cursormove(struct screen_write_ctx *, int, int, int);
 void	 screen_write_reverseindex(struct screen_write_ctx *, u_int);
 void	 screen_write_scrollregion(struct screen_write_ctx *, u_int, u_int);
 void	 screen_write_linefeed(struct screen_write_ctx *, int, u_int);
+void	 screen_write_osc66(struct screen_write_ctx *,
+	     const struct grid_cell *, const struct sized_text_meta *, const char *);
 void	 screen_write_scrollup(struct screen_write_ctx *, u_int, u_int);
 void	 screen_write_scrolldown(struct screen_write_ctx *, u_int, u_int);
 void	 screen_write_carriagereturn(struct screen_write_ctx *);

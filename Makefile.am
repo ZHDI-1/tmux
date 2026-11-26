@@ -210,6 +210,7 @@ dist_tmux_SOURCES = \
 	sort.c \
 	spawn.c \
 	status.c \
+	text-sizing.c \
 	style.c \
 	tmux-protocol.h \
 	tmux.c \

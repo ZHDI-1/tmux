@@ -5669,6 +5669,39 @@ window_copy_update_style(struct window_mode_entry *wme, u_int fx, u_int fy,
 	}
 }
 
+/* Draw a plain projection when the copy viewport clips the block. */
+static void
+window_copy_write_sized_text(struct screen_write_ctx *ctx,
+    const struct sized_text_span *span, const struct grid_cell *style, u_int nx)
+{
+	struct grid_cell gc = *style;
+	const char *text = span->block->text;
+	size_t left = span->block->text_len, size, n;
+	u_int width;
+
+	if (span->row_offset == 0) {
+		for (; left != 0 && nx != 0; text += size, left -= size) {
+			size = text_sizing_grapheme(text, left, &width);
+			if (width == 0)
+				continue;
+			if (width > nx)
+				break;
+			if (size <= sizeof gc.data.data) {
+				memcpy(gc.data.data, text, size);
+				gc.data.width = width;
+				gc.data.size = gc.data.have = size;
+				screen_write_cell(ctx, &gc);
+			} else {
+				for (n = 0; n < width; n++)
+					screen_write_putc(ctx, &gc, ' ');
+			}
+			nx -= width;
+		}
+	}
+	while (nx-- != 0)
+		screen_write_putc(ctx, &gc, ' ');
+}
+
 static void
 window_copy_write_one(struct window_mode_entry *wme,
     struct screen_write_ctx *ctx, u_int px, u_int py, u_int fy, u_int nx,
@@ -5679,9 +5712,24 @@ window_copy_write_one(struct window_mode_entry *wme,
 	struct grid			*gd = data->backing->grid;
 	struct grid_cell		 gc;
 	u_int		 		 fx, i, width;
+	const struct sized_text_span	*span = NULL;
 
+	if (gd->sized_text != NULL)
+		span = text_sizing_span_at(text_sizing_line_at(gd, fy), 0);
 	screen_write_cursormove(ctx, px, py, 0);
 	for (fx = 0; fx < nx; fx++) {
+		if (span != NULL && fx == span->x) {
+			width = span->block->bx;
+			if (width > nx - fx)
+				width = nx - fx;
+			gc = span->block->style;
+			window_copy_update_style(wme, fx, fy, &gc, mgc, cgc,
+			    mkgc, clgc);
+			window_copy_write_sized_text(ctx, span, &gc, width);
+			fx += width - 1;
+			span = TAILQ_NEXT(span, entry);
+			continue;
+		}
 		grid_get_cell(gd, fx, fy, &gc);
 		if (fx + gc.data.width <= nx) {
 #ifdef ENABLE_IMAGES
@@ -5885,10 +5933,13 @@ window_copy_write_line(struct window_mode_entry *wme,
 	u_int				 hsize = screen_hsize(data->backing);
 	u_int				 width;
 	u_int				 absolute, line_number, content_sx;
+	u_int				 first = hsize - data->oy, origin;
+	const struct sized_text_span	*span;
+	const struct sized_text_block	*block;
 	const char			*value;
 	char				*expanded;
 	struct format_tree		*ft;
-	int				 current, mode;
+	int				 current, mode, position;
 #ifdef ENABLE_IMAGES
 	int				 flags;
 #endif
@@ -5956,9 +6007,12 @@ window_copy_write_line(struct window_mode_entry *wme,
 	ctx->flags |= SCREEN_WRITE_INPUT;
 #endif
 
-	if (py == 0 && s->rupper < s->rlower && !data->hide_position) {
+	position = 0;
+	if (s->rupper < s->rlower && !data->hide_position &&
+	    (py == 0 || data->backing->grid->sized_text != NULL)) {
 		value = options_get_string(oo, "copy-mode-position-format");
-		if (*value != '\0') {
+		position = *value != '\0';
+		if (py == 0 && position) {
 			expanded = format_expand(ft, value);
 			if (*expanded != '\0') {
 				screen_write_cursormove(ctx, width, 0, 0);
@@ -5978,6 +6032,26 @@ window_copy_write_line(struct window_mode_entry *wme,
 #ifdef ENABLE_IMAGES
 	ctx->flags = flags;
 #endif
+	if (data->backing->grid->sized_text != NULL) {
+		span = text_sizing_span_at(text_sizing_line_at(data->backing->grid,
+		    first + py), 0);
+		for (; span != NULL; span = TAILQ_NEXT(span, entry)) {
+			block = span->block;
+			if (span->row_offset > py ||
+			    block->x + block->bx > content_sx || width >= sx)
+				continue;
+			origin = py - span->row_offset;
+			if (origin + block->meta.s > screen_size_y(s) ||
+			    (position && origin == 0))
+				continue;
+			gc = block->style;
+			window_copy_update_style(wme, block->x, first + origin,
+			    &gc, &mgc, &cgc, &mkgc, &clgc);
+			text_sizing_place(s->grid, width + block->x,
+			    s->grid->hsize + origin, block->bx, &block->meta,
+			    &gc, block->text, block->text_len);
+		}
+	}
 	format_free(ft);
 }
 
@@ -6857,8 +6931,26 @@ window_copy_copy_line(struct window_mode_entry *wme, char **buf, size_t *off,
 
 	if (sx < ex) {
 		const struct grid_line *gl = grid_get_line(gd, sy);
+		const struct sized_text_span *span = NULL;
+		const struct sized_text_block *block;
 
+		if (gd->sized_text != NULL)
+			span = text_sizing_span_at(text_sizing_line_at(gd, sy),
+			    sx);
 		for (i = sx; i < ex; i++) {
+			if (span != NULL && i >= span->x) {
+				block = span->block;
+				if (i == span->x && span->row_offset == 0) {
+					*buf = xrealloc(*buf, *off +
+					    block->text_len);
+					memcpy(*buf + *off, block->text,
+					    block->text_len);
+					*off += block->text_len;
+				}
+				i = span->x + block->bx - 1;
+				span = TAILQ_NEXT(span, entry);
+				continue;
+			}
 			grid_line_get_cell(gl, i, &gc);
 			if (gc.flags & GRID_FLAG_PADDING)
 				continue;

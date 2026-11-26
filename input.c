@@ -173,6 +173,7 @@ static void	input_osc_10(struct input_ctx *, const char *);
 static void	input_osc_11(struct input_ctx *, const char *);
 static void	input_osc_12(struct input_ctx *, const char *);
 static void	input_osc_52(struct input_ctx *, const char *);
+static void	input_osc_66(struct input_ctx *, const char *);
 static void	input_osc_104(struct input_ctx *, const char *);
 static void	input_osc_110(struct input_ctx *, const char *);
 static void	input_osc_111(struct input_ctx *, const char *);
@@ -1552,6 +1553,7 @@ input_parse(struct input_ctx* ictx, const u_char* buf, size_t len)
 		if (headless && off >= local_end) {
 			if (buf[off] == '\033') {
 				used = input_local_csi(buf + off, len - off);
+				/* OSC, including sized text, belongs to the coordinator. */
 				if (used == 0)
 					break;
 				local_end = off + used;
@@ -3502,7 +3504,7 @@ input_exit_osc(struct input_ctx *ictx)
 	struct screen_write_ctx	*sctx = &ictx->ctx;
 	struct window_pane	*wp = ictx->wp;
 	u_char			*p = ictx->input_buf;
-	u_int			 option;
+	u_int			 option, digit;
 
 	if (ictx->flags & INPUT_DISCARD)
 		return;
@@ -3513,8 +3515,12 @@ input_exit_osc(struct input_ctx *ictx)
 	    ictx->input_end == INPUT_END_ST ? "ST" : "BEL");
 
 	option = 0;
-	while (*p >= '0' && *p <= '9')
-		option = option * 10 + *p++ - '0';
+	while (*p >= '0' && *p <= '9') {
+		digit = *p++ - '0';
+		if (option > (UINT_MAX - digit) / 10)
+			return;
+		option = option * 10 + digit;
+	}
 	if (*p != ';' && *p != '\0')
 		return;
 	if (*p == ';')
@@ -3558,6 +3564,9 @@ input_exit_osc(struct input_ctx *ictx)
 	case 52:
 		input_osc_52(ictx, p);
 		break;
+	case 66:
+		input_osc_66(ictx, p);
+		break;
 	case 104:
 		input_osc_104(ictx, p);
 		break;
@@ -3577,6 +3586,17 @@ input_exit_osc(struct input_ctx *ictx)
 		log_debug("%s: unknown '%u'", __func__, option);
 		break;
 	}
+}
+
+/* Store sized text in the pane grid so CPR sees its occupied columns. */
+static void
+input_osc_66(struct input_ctx *ictx, const char *p)
+{
+	struct sized_text_meta meta;
+	const char *text;
+
+	if (text_sizing_parse(p, &meta, &text))
+		screen_write_osc66(&ictx->ctx, &ictx->cell.cell, &meta, text);
 }
 
 /* APC string started. */

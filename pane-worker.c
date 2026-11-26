@@ -337,6 +337,7 @@ pane_worker_submit(struct pane_worker *worker, struct window_pane *wp,
 	uint64_t cpu = 0;
 	u_int y;
 
+	/* Grid overlays are owned by the coordinator. */
 	if (worker == NULL || worker->busy || !grid_worker_eligible(src->grid) ||
 	    SCREEN_IS_ALTERNATE(src) || src->sel != NULL ||
 	    (bytes == NULL && (src->mode & MODE_SYNC)))

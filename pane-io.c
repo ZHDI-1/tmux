@@ -462,7 +462,7 @@ pane_io_start_resize(struct pane_io *p)
   return (1);
  }
 
- /* Alternate screens, images and synchronized output stay on main. */
+ /* Alternate screens, overlays and synchronized output stay on main. */
  screen_resize(s, wp->sx, wp->sy, s->saved_grid == NULL);
 #ifdef ENABLE_IMAGES
  if (wp->sx > old_width)

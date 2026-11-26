@@ -642,6 +642,13 @@ tty_term_create(struct tty *tty, char *name, char **caps, u_int ncaps,
 		}
 	}
 
+	/* Apply name-based defaults before user overrides. */
+	if (fnmatch("kitty*", term->name, 0) == 0 ||
+	    fnmatch("xterm-kitty*", term->name, 0) == 0 ||
+	    fnmatch("ghostty*", term->name, 0) == 0 ||
+	    fnmatch("xterm-ghostty*", term->name, 0) == 0)
+		tty_parse_client_features(c, "textsizing", ",");
+
 	/* Apply terminal features. */
 	o = options_get_only(global_options, "terminal-features");
 	a = options_array_first(o);

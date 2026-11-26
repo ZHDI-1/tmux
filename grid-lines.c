@@ -214,6 +214,23 @@ row_fork(struct grid *gd, uint64_t key)
 	return (leaf);
 }
 
+/* Copy the path and leaf before changing a published history row. */
+struct grid_line *
+grid_rows_edit(struct grid *gd, u_int y)
+{
+	uint64_t key = gd->row_first + y;
+	struct grid_row_leaf *leaf = row_fork(gd, key);
+	struct grid_line *gl = &leaf->line[key & ROW_MASK];
+
+	if (gd->row_tail != NULL && gd->row_tail_block == key >> ROW_SHIFT)
+		gd->row_tail = leaf;
+	if (gl->celldata != NULL)
+		gl->shared |= GRID_SHARE_CELLS;
+	if (gl->extddata != NULL)
+		gl->shared |= GRID_SHARE_EXTD;
+	return (gl);
+}
+
 /* Transfer the row's references into history. The caller may still own the
  * header, but must no longer read or release its payloads. */
 void

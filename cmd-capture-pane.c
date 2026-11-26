@@ -376,7 +376,12 @@ cmd_capture_pane_history(struct args *args, struct cmdq_item *item,
 			line = cmd_capture_pane_hyperlinks(gl, s, links,
 			    &nlinks, &linelen);
 		} else {
-			line = grid_string_line(gl, 0, sx, &gc, flags, s);
+			if (gd->sized_text != NULL) {
+				line = grid_string_line_with_sized_text(gl,
+				    text_sizing_line_at(gd, i), 0, sx, &gc,
+				    flags, s);
+			} else
+				line = grid_string_line(gl, 0, sx, &gc, flags, s);
 			linelen = strlen(line);
 		}
 		if (hyperlinks && linelen == 0) {
