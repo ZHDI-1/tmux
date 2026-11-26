@@ -3229,8 +3229,11 @@ screen_write_collect_lines(struct screen_write_ctx *ctx,
 	u_int				 py = gd->hsize + s->rupper, i, y;
 	size_t				 size, first_size, stride = 0, known_width = SIZE_MAX;
 
-	if (gd->sized_text != NULL || height < 2 || lines < height ||
-	    s->cy != s->rlower || s->sel != NULL || (s->mode & MODE_INSERT))
+	if (height < 2 || lines < height || s->cy != s->rlower ||
+	    s->sel != NULL || (s->mode & MODE_INSERT))
+		return (0);
+	/* The bulk history path already removes sized blocks during trim. */
+	if (gd->sized_text != NULL && text_sizing_visible(gd))
 		return (0);
 	if ((gd->flags & GRID_HISTORY) &&
 	    (!uniform || s->rupper != 0 || s->rlower != screen_size_y(s) - 1))
