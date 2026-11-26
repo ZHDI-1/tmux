@@ -675,6 +675,8 @@ AC_SEARCH_LIBS(inet_ntoa, nsl)
 AC_SEARCH_LIBS(socket, socket)
 AC_CHECK_LIB(xnet, socket)
 
+AC_CHECK_FUNCS([mallinfo2])
+
 # Check if using glibc and have malloc_trim(3). The glibc free(3) is pretty bad
 # about returning memory to the kernel unless the application tells it when to
 # with malloc_trim(3).

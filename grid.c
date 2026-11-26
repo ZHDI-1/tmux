@@ -98,6 +98,15 @@ grid_need_extended_cell(const struct grid_cell_entry *gce,
 	return (0);
 }
 
+static u_int
+grid_extended_capacity(u_int capacity, u_int need)
+{
+	while (capacity < need)
+		capacity = capacity < 16 ? 16 :
+		    capacity > UINT_MAX / 2 ? UINT_MAX : capacity * 2;
+	return (capacity);
+}
+
 /* Get an extended cell. */
 static void
 grid_get_extended_cell(struct grid_line *gl, struct grid_cell_entry *gce,
@@ -109,12 +118,7 @@ grid_get_extended_cell(struct grid_line *gl, struct grid_cell_entry *gce,
 		fatalx("too many extended cells");
 	at = gl->extdsize + 1;
 	if (at > gl->extdallocated) {
-		if (gl->extdallocated < 16)
-			space = 16;
-		else if (gl->extdallocated > UINT_MAX / 2)
-			space = UINT_MAX;
-		else
-			space = gl->extdallocated * 2;
+		space = grid_extended_capacity(gl->extdallocated, at);
 		gl->extddata = xpool_reallocarray_private(gl->extddata, space,
 		    sizeof *gl->extddata);
 		gl->extdallocated = space;
@@ -530,6 +534,9 @@ grid_destroy(struct grid *gd)
 
 	for (y = 0; y < gd->sy; y++)
 		grid_release_line(&gd->viewport[y]);
+#ifdef HAVE_MALLOC_TRIM
+	xpool_note_bulk_retirement(gd->hsize);
+#endif
 	grid_rows_release(gd);
 	grid_release_line(&gd->spare);
 #ifdef ENABLE_IMAGES
@@ -574,6 +581,9 @@ grid_trim_history(struct grid *gd, u_int ny)
 		return;
 #ifdef ENABLE_IMAGES
 	image_grid_drop_lines(gd, 0, ny);
+#endif
+#ifdef HAVE_MALLOC_TRIM
+	xpool_note_bulk_retirement(ny);
 #endif
 	grid_rows_trim(gd, ny);
 }
@@ -1038,7 +1048,7 @@ grid_set_cells(struct grid *gd, u_int px, u_int py, const struct grid_cell *gc,
 	struct grid_line	*gl;
 	struct grid_cell_entry	*gce;
 	struct grid_extd_entry	*gee, entry;
-	struct grid_cell_entry	 empty = { 0 };
+	struct grid_cell_entry	 empty = { 0 }, compact;
 	u_int			 i;
 	int			 extended = slen != 0 &&
 	    grid_need_extended_cell(&empty, gc);
@@ -1064,18 +1074,47 @@ grid_set_cells(struct grid *gd, u_int px, u_int py, const struct grid_cell *gc,
 		entry.bg = gc->bg;
 		entry.us = gc->us;
 		entry.link = gc->link;
-		for (i = 0; i < slen; i++) {
-			gce = &gl->celldata[px + i];
-			if (~gce->flags & GRID_FLAG_EXTENDED)
-				grid_get_extended_cell(gl, gce, entry.flags);
-			else if (gce->offset >= gl->extdsize)
-				fatalx("offset too big");
-			entry.data = ascii | (u_char)s[i];
-			gl->extddata[gce->offset] = entry;
+		if (gl->extdsize == 0) {
+			u_int space = grid_extended_capacity(gl->extdallocated,
+			    slen);
+
+			if (space > gl->extdallocated) {
+				gl->extddata = xpool_reallocarray_private(gl->extddata,
+				    space, sizeof *gl->extddata);
+				gl->extdallocated = space;
+			}
+			gce = &gl->celldata[px];
+			for (i = 0; i < slen; i++) {
+				gce[i].offset = i;
+				gce[i].flags = entry.flags | GRID_FLAG_EXTENDED;
+				entry.data = ascii | (u_char)s[i];
+				gl->extddata[i] = entry;
+			}
+			gl->extdsize = slen;
+		} else {
+			for (i = 0; i < slen; i++) {
+				gce = &gl->celldata[px + i];
+				if (~gce->flags & GRID_FLAG_EXTENDED)
+					grid_get_extended_cell(gl, gce, entry.flags);
+				else if (gce->offset >= gl->extdsize)
+					fatalx("offset too big");
+				entry.data = ascii | (u_char)s[i];
+				gl->extddata[gce->offset] = entry;
+			}
 		}
 		gl->flags |= GRID_LINE_EXTENDED;
 		if (gc->link != 0)
 			gl->flags |= GRID_LINE_HYPERLINK;
+		return;
+	}
+
+	if ((gl->flags & GRID_LINE_EXTENDED) == 0) {
+		grid_store_cell(&compact, gc, 0);
+		gce = &gl->celldata[px];
+		for (i = 0; i < slen; i++) {
+			compact.data.data = s[i];
+			gce[i] = compact;
+		}
 		return;
 	}
 
@@ -2044,10 +2083,8 @@ grid_reflow_join(struct grid_reflow *rf, struct grid_line *dst, u_int *y,
 		grid_reflow_reserve(target, dst, dst->cellused + appended);
 		if (extd_new > UINT_MAX - dst->extdsize)
 			fatalx("too many extended cells");
-		capacity = dst->extdallocated;
-		while (capacity < dst->extdsize + extd_new)
-			capacity = capacity < 16 ? 16 :
-			    capacity > UINT_MAX / 2 ? UINT_MAX : capacity * 2;
+		capacity = grid_extended_capacity(dst->extdallocated,
+		    dst->extdsize + extd_new);
 		if (capacity > dst->extdallocated &&
 		    (dst->shared & GRID_SHARE_EXTD)) {
 			struct grid_extd_entry *old = dst->extddata;
@@ -2143,10 +2180,15 @@ grid_reflow(struct grid *gd, u_int sx)
 	const struct grid_line *src;
 	struct grid_line dst, empty = { 0 };
 	struct grid_cell gc;
-	u_int yy, i, at, width;
-	int over;
+	u_int yy, i, at, width, consumed = 0;
+	int over, consume = gd->hsize >= 4096 && grid_rows_exclusive(gd);
 
 	for (yy = 0; yy < gd->hsize + gd->sy; yy++) {
+		if (consume && yy <= gd->hsize && yy - consumed >= 1024) {
+			grid_rows_consume(gd, consumed, yy);
+			consumed = yy;
+			rf.reader.valid = 0;
+		}
 		src = grid_reflow_read(&rf, yy);
 #ifdef ENABLE_IMAGES
 		if (gd->images != NULL && image_grid_line_has_images(gd, yy)) {
@@ -2190,6 +2232,9 @@ grid_reflow(struct grid *gd, u_int sx)
 		xpool_release(gd->viewport[yy].celldata);
 		xpool_release(gd->viewport[yy].extddata);
 	}
+#ifdef HAVE_MALLOC_TRIM
+	xpool_note_bulk_retirement(gd->hsize);
+#endif
 	grid_rows_release(gd);
 	free(gd->viewport_base);
 #ifdef ENABLE_IMAGES

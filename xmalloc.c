@@ -25,6 +25,10 @@
 
 #include "tmux.h"
 
+#ifdef HAVE_MALLOC_TRIM
+#include <malloc.h>
+#endif
+
 void *
 xmalloc(size_t size)
 {
@@ -196,6 +200,65 @@ struct xpool_slab {
 };
 static struct xpool_class xpool_classes[44];
 static pthread_mutex_t xpool_mutex = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t slab_bytes, cached_bytes, slot_bytes, live_slots, large_bytes;
+
+#ifdef HAVE_MALLOC_TRIM
+/* Batch allocator maintenance after substantial slab turnover. */
+static uint64_t xpool_returned, xpool_activity;
+static int xpool_bulk_retired;
+
+int
+xpool_should_trim(void)
+{
+	return (__atomic_load_n(&xpool_bulk_retired, __ATOMIC_RELAXED) &&
+	    __atomic_load_n(&xpool_returned, __ATOMIC_RELAXED) >=
+	    64 * UINT64_C(1024) * 1024);
+}
+
+void
+xpool_note_bulk_retirement(u_int rows)
+{
+	/* Small rebuilds benefit from keeping free arena pages warm. */
+	if (rows >= 65536)
+		__atomic_store_n(&xpool_bulk_retired, 1, __ATOMIC_RELAXED);
+}
+
+uint64_t
+xpool_trim_activity(void)
+{
+	return (__atomic_load_n(&xpool_activity, __ATOMIC_RELAXED));
+}
+
+void
+xpool_trim(void)
+{
+	__atomic_store_n(&xpool_bulk_retired, 0, __ATOMIC_RELAXED);
+	__atomic_exchange_n(&xpool_returned, 0, __ATOMIC_RELAXED);
+	malloc_trim(0);
+}
+#endif
+
+static size_t
+xpool_slab_bytes(const struct xpool_slab *s)
+{
+	return (sizeof *s + s->count * (sizeof(union xpool_header) +
+	    s->capacity));
+}
+
+void
+xpool_memory(struct grid_memory *memory)
+{
+	if (pane_workers_enabled)
+		pthread_mutex_lock(&xpool_mutex);
+	memory->slab_bytes = slab_bytes;
+	memory->cached_bytes = cached_bytes;
+	memory->slot_bytes = slot_bytes;
+	memory->live_slots = live_slots;
+	memory->large_bytes = __atomic_load_n(&large_bytes, __ATOMIC_RELAXED);
+	if (pane_workers_enabled)
+		pthread_mutex_unlock(&xpool_mutex);
+}
+
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
 #define XPOOL_ASAN 1
@@ -234,7 +297,7 @@ xpool_alloc(size_t size)
 	struct xpool_class *bucket;
 	struct xpool_slab *s;
 	union xpool_header *h;
-	size_t capacity, stride, value;
+	size_t capacity, stride;
 	u_int bits, index, count, i;
 
 	if (grid_job_metrics != NULL)
@@ -246,14 +309,17 @@ xpool_alloc(size_t size)
 		h->h.slab = NULL;
 		h->h.u.capacity = size;
 		h->h.refs = 1;
+		if (grid_memory_enabled)
+			__atomic_add_fetch(&large_bytes, size + sizeof *h,
+			    __ATOMIC_RELAXED);
 		return h + 1;
 	}
 	if (size <= 64) {
 		index = (size - 1) / 16;
 		capacity = (index + 1) * 16;
 	} else {
-		for (bits = 0, value = size - 1; value > 1; value >>= 1)
-			bits++;
+		bits = sizeof(u_int) * CHAR_BIT - 1 -
+		    __builtin_clz((u_int)size - 1);
 		index = 4 + (bits - 6) * 4 + ((size - 1) >> (bits - 2)) - 4;
 		capacity = (((size - 1) >> (bits - 2)) + 1) << (bits - 2);
 	}
@@ -269,9 +335,14 @@ xpool_alloc(size_t size)
 		if (count > 64)
 			count = 64;
 		s = xmalloc(sizeof *s + count * stride);
+#ifdef HAVE_MALLOC_TRIM
+		__atomic_add_fetch(&xpool_activity, 1, __ATOMIC_RELAXED);
+#endif
 		s->bucket = bucket;
 		s->capacity = capacity;
 		s->count = s->remaining = count;
+		if (grid_memory_enabled)
+			slab_bytes += xpool_slab_bytes(s);
 		s->first = NULL;
 		for (i = 0; i < count; i++) {
 			h = (void *)((char *)(s + 1) + i * stride);
@@ -282,8 +353,15 @@ xpool_alloc(size_t size)
 		}
 		xpool_link(s);
 	}
-	if (bucket->empty == s)
+	if (bucket->empty == s) {
+		if (grid_memory_enabled)
+			cached_bytes -= xpool_slab_bytes(s);
 		bucket->empty = NULL;
+	}
+	if (grid_memory_enabled) {
+		slot_bytes += s->capacity + sizeof *h;
+		live_slots++;
+	}
 	h = s->first;
 	s->first = h->h.u.next;
 	if (--s->remaining == 0)
@@ -305,11 +383,18 @@ xpool_free_private(void *ptr)
 	h = (union xpool_header *)ptr - 1;
 	s = h->h.slab;
 	if (s == NULL) {
+		if (grid_memory_enabled)
+			__atomic_sub_fetch(&large_bytes, h->h.u.capacity + sizeof *h,
+			    __ATOMIC_RELAXED);
 		free(h);
 		return;
 	}
 	if (pane_workers_enabled)
 		pthread_mutex_lock(&xpool_mutex);
+	if (grid_memory_enabled) {
+		slot_bytes -= s->capacity + sizeof *h;
+		live_slots--;
+	}
 	XPOOL_POISON(ptr, s->capacity);
 	h->h.u.next = s->first;
 	s->first = h;
@@ -318,9 +403,18 @@ xpool_free_private(void *ptr)
 	if (s->remaining == s->count) {
 		if (s->bucket->empty != NULL) {
 			xpool_unlink(s);
+			if (grid_memory_enabled)
+				slab_bytes -= xpool_slab_bytes(s);
+#ifdef HAVE_MALLOC_TRIM
+			__atomic_add_fetch(&xpool_returned, xpool_slab_bytes(s),
+			    __ATOMIC_RELAXED);
+#endif
 			free(s);
-		} else
+		} else {
 			s->bucket->empty = s;
+			if (grid_memory_enabled)
+				cached_bytes += xpool_slab_bytes(s);
+		}
 	}
 	if (pane_workers_enabled)
 		pthread_mutex_unlock(&xpool_mutex);
@@ -352,7 +446,10 @@ xpool_release(void *ptr)
 	if (ptr == NULL)
 		return;
 	h = (union xpool_header *)ptr - 1;
-	if (__atomic_sub_fetch(&h->h.refs, 1, __ATOMIC_ACQ_REL) == 0)
+	/* A new retainer must already own a reference or borrow from an
+	 * owner that remains pinned. The last owner can free directly. */
+	if (__atomic_load_n(&h->h.refs, __ATOMIC_ACQUIRE) == 1 ||
+	    __atomic_sub_fetch(&h->h.refs, 1, __ATOMIC_ACQ_REL) == 0)
 		xpool_free_private(ptr);
 }
 
@@ -379,6 +476,14 @@ xpool_reallocarray_private(void *ptr, size_t nmemb, size_t size)
 			if (size > SIZE_MAX - sizeof *h)
 				fatalx("xpool_reallocarray: overflow");
 			h = xrealloc(h, sizeof *h + size);
+			if (grid_memory_enabled) {
+				if (size >= previous)
+					__atomic_add_fetch(&large_bytes,
+					    size - previous, __ATOMIC_RELAXED);
+				else
+					__atomic_sub_fetch(&large_bytes,
+					    previous - size, __ATOMIC_RELAXED);
+			}
 			h->h.u.capacity = size;
 			return h + 1;
 		}

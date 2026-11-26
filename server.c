@@ -25,6 +25,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -268,6 +269,64 @@ server_start(struct tmuxproc *client, uint64_t flags, struct event_base *base,
 	exit(0);
 }
 
+#ifdef HAVE_MALLOC_TRIM
+/* At most one trim may run. This thread owns no grid or event objects. */
+static int server_trimming;
+static struct event server_trim_timer;
+static uint64_t server_trim_activity;
+static const struct timeval server_trim_delay = { .tv_usec = 400000 };
+
+static void *
+server_trim_thread(__unused void *arg)
+{
+	xpool_trim();
+	__atomic_store_n(&server_trimming, 0, __ATOMIC_RELEASE);
+	return (NULL);
+}
+
+static void
+server_trim(__unused int fd, __unused short events, __unused void *arg)
+{
+	pthread_attr_t attr;
+	pthread_t thread;
+	uint64_t activity = xpool_trim_activity();
+
+	if (!xpool_should_trim())
+		return;
+	/* Keep reusable pages resident across a burst of slab allocation. */
+	if (activity != server_trim_activity) {
+		server_trim_activity = activity;
+		evtimer_add(&server_trim_timer, &server_trim_delay);
+		return;
+	}
+	if (__atomic_exchange_n(&server_trimming, 1, __ATOMIC_ACQUIRE))
+		return;
+	if (pthread_attr_init(&attr) == 0) {
+		if (pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) == 0 &&
+		    pthread_create(&thread, &attr, server_trim_thread, NULL) == 0) {
+			pthread_attr_destroy(&attr);
+			return;
+		}
+		pthread_attr_destroy(&attr);
+	}
+	__atomic_store_n(&server_trimming, 0, __ATOMIC_RELEASE);
+}
+
+static void
+server_schedule_trim(void)
+{
+	if (!xpool_should_trim() ||
+	    __atomic_load_n(&server_trimming, __ATOMIC_ACQUIRE))
+		return;
+	if (!event_initialized(&server_trim_timer))
+		evtimer_set(&server_trim_timer, server_trim, NULL);
+	if (!evtimer_pending(&server_trim_timer, NULL)) {
+		server_trim_activity = xpool_trim_activity();
+		evtimer_add(&server_trim_timer, &server_trim_delay);
+	}
+}
+#endif
+
 /* Reclaim abandoned history at a bounded rate on the event loop. */
 static struct event server_row_reclaim_timer;
 
@@ -276,8 +335,12 @@ server_row_reclaim(__unused int fd, __unused short events, __unused void *arg)
 {
 	struct timeval delay = { .tv_usec = 1000 };
 
-	if (grid_rows_reclaim(8))
+	if (grid_rows_reclaim(64))
 		evtimer_add(&server_row_reclaim_timer, &delay);
+#ifdef HAVE_MALLOC_TRIM
+	else
+		server_schedule_trim();
+#endif
 }
 
 /* Server loop callback. */

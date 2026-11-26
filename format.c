@@ -34,6 +34,10 @@
 
 #include "tmux.h"
 
+#ifdef HAVE_MALLINFO2
+#include <malloc.h>
+#endif
+
 /*
  * Build a list of key-value pairs and use them to expand #{key} entries in a
  * string.
@@ -1037,6 +1041,39 @@ format_cb_current_path(struct format_tree *ft)
 	if (cwd == NULL)
 		return (NULL);
 	return (xstrdup(cwd));
+}
+
+/* Diagnostic format. RSS includes free allocator pages as well. */
+static void *
+format_cb_grid_memory(__unused struct format_tree *ft)
+{
+	struct grid_memory m = { 0 };
+	size_t arena = 0, inuse = 0, free_bytes = 0, mapped = 0;
+#ifdef HAVE_MALLINFO2
+	struct mallinfo2 mi;
+#endif
+
+	if (!grid_memory_enabled)
+		return (NULL);
+	grid_rows_memory(&m);
+	xpool_memory(&m);
+#ifdef HAVE_MALLINFO2
+	mi = mallinfo2();
+	arena = mi.arena;
+	inuse = mi.uordblks;
+	free_bytes = mi.fordblks;
+	mapped = mi.hblkhd;
+#endif
+	return (format_printf("{\"nodes\":%llu,\"node_bytes\":%llu,"
+	    "\"retired\":%llu,\"slab_bytes\":%llu,\"cached_bytes\":%llu,"
+	    "\"slot_bytes\":%llu,\"live_slots\":%llu,\"large_bytes\":%llu,"
+	    "\"arena_bytes\":%zu,\"arena_inuse\":%zu,\"arena_free\":%zu,"
+	    "\"mapped\":%zu}",
+	    (unsigned long long)m.nodes, (unsigned long long)m.node_bytes,
+	    (unsigned long long)m.retired, (unsigned long long)m.slab_bytes,
+	    (unsigned long long)m.cached_bytes, (unsigned long long)m.slot_bytes,
+	    (unsigned long long)m.live_slots, (unsigned long long)m.large_bytes,
+	    arena, inuse, free_bytes, mapped));
 }
 
 /* Callback for history_bytes. */
@@ -3823,6 +3860,9 @@ static const struct format_table_entry format_table[] = {
 	},
 	{ "cursor_y", FORMAT_TABLE_STRING,
 	  format_cb_cursor_y
+	},
+	{ "grid_memory", FORMAT_TABLE_STRING,
+	  format_cb_grid_memory
 	},
 	{ "history_added", FORMAT_TABLE_STRING,
 	  format_cb_history_added

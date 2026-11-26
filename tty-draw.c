@@ -165,7 +165,8 @@ tty_draw_line(struct tty *tty, struct screen *s, u_int px, u_int py, u_int nx,
 	 * Clamp the width to cellsize - note this is not cellused, because
 	 * there may be empty background cells after it (from BCE).
 	 */
-	cellsize = grid_get_line(gd, gd->hsize + py)->cellsize;
+	gl = grid_get_line(gd, gd->hsize + py);
+	cellsize = gl->cellsize;
 	if (screen_size_x(s) > cellsize)
 		ex = cellsize;
 	else
@@ -192,7 +193,7 @@ tty_draw_line(struct tty *tty, struct screen *s, u_int px, u_int py, u_int nx,
 	 */
 	cx = 0;
 	for (i = px; i < px + nx; i++) {
-		grid_view_get_cell(gd, i, py, &gc);
+		grid_line_get_cell(gl, i, &gc);
 		if (~gc.flags & GRID_FLAG_PADDING)
 			break;
 #ifdef ENABLE_IMAGES
@@ -204,7 +205,7 @@ tty_draw_line(struct tty *tty, struct screen *s, u_int px, u_int py, u_int nx,
 	if (cx != 0) {
 		/* Find the previous cell for the background colour. */
 		for (i = px + 1; i > 0; i--) {
-			grid_view_get_cell(gd, i - 1, py, &gc);
+			grid_line_get_cell(gl, i - 1, &gc);
 			if (~gc.flags & GRID_FLAG_PADDING)
 				break;
 		}
@@ -235,8 +236,7 @@ tty_draw_line(struct tty *tty, struct screen *s, u_int px, u_int py, u_int nx,
 	    tty->cy != UINT_MAX &&
 	    tty->cy + 1 == aty &&
 	    nx == tty->sx) {
-		gl = grid_get_line(gd, gd->hsize + py - 1);
-		if (gl->flags & GRID_LINE_WRAPPED)
+		if (grid_get_line(gd, gd->hsize + py - 1)->flags & GRID_LINE_WRAPPED)
 			wrapped = 1;
 	}
 
@@ -280,7 +280,7 @@ tty_draw_line(struct tty *tty, struct screen *s, u_int px, u_int py, u_int nx,
 					empty = 0;
 			} else {
 				/* Get the current cell. */
-				grid_view_get_cell(gd, px + i, py, &gc);
+				grid_line_get_cell(gl, px + i, &gc);
 				gcp = &gc;
 
 #ifdef ENABLE_IMAGES
@@ -333,7 +333,6 @@ tty_draw_line(struct tty *tty, struct screen *s, u_int px, u_int py, u_int nx,
 		    && map_cell == NULL
 #endif
 		) {
-			gl = grid_get_line(gd, gd->hsize + py);
 			first = &gl->celldata[px + i];
 			if (!(first->flags & GRID_FLAG_EXTENDED)) {
 				for (run = 1; i + run < nx && px + i + run < ex;
@@ -408,7 +407,6 @@ tty_draw_line(struct tty *tty, struct screen *s, u_int px, u_int py, u_int nx,
 		    && map_cell == NULL
 #endif
 		) {
-			gl = grid_get_line(gd, gd->hsize + py);
 			first = &gl->celldata[px + i];
 			if (!(first->flags & GRID_FLAG_EXTENDED)) {
 				for (run = 1; i + run < nx && px + i + run < ex

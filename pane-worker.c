@@ -51,6 +51,7 @@ struct pane_worker {
 };
 
 int pane_workers_enabled;
+int grid_memory_enabled;
 __thread int pane_worker_thread;
 __thread time_t pane_worker_time;
 
@@ -60,6 +61,8 @@ pane_workers_init(void)
 	const char *value = getenv("TMUX_PANE_WORKERS");
 
 	pane_workers_enabled = value != NULL && strcmp(value, "1") == 0;
+	value = getenv("TMUX_GRID_MEMORY");
+	grid_memory_enabled = value != NULL && strcmp(value, "1") == 0;
 }
 
 void
