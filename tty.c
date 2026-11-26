@@ -987,11 +987,53 @@ tty_emulate_repeat(struct tty *tty, enum tty_code_code code,
 	}
 }
 
+static int
+tty_try_repeat(struct tty *tty, u_char c, u_int n)
+{
+	u_int	m = n, right = tty->sx;
+
+	if (n < 6 ||
+	    (tty->cell.attr & GRID_ATTR_CHARSET) ||
+	    !tty_term_has(tty->term, TTYC_REP))
+		return (0);
+
+	if ((tty->term->flags & TERM_NOAM) &&
+	    tty->cy == tty->sy - 1 &&
+	    tty->cx + n == tty->sx)
+		return (0);
+
+	if (tty_use_margin(tty) && tty->rright < right)
+		right = tty->rright + 1;
+	if (tty->cx >= right || n > right - tty->cx)
+		return (0);
+
+	if (n == right - tty->cx)
+		m--;
+	tty_putcode_ii(tty, TTYC_REP, c, m);
+	tty->cx += m;
+	if (m != n)
+		tty_putc(tty, c);
+	return (1);
+}
+
 void
 tty_repeat_space(struct tty *tty, u_int n)
 {
 	static char s[500];
 
+	switch (n) {
+	case 0:
+		return;
+	case 1:
+		tty_putc(tty, ' ');
+		return;
+	case 2:
+		tty_putn(tty, "  ", 2, 2);
+		return;
+	}
+
+	if (tty_try_repeat(tty, ' ', n))
+		return;
 	if (*s != ' ')
 		memset(s, ' ', sizeof s);
 
