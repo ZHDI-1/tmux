@@ -2225,6 +2225,81 @@ screen_write_scrollup(struct screen_write_ctx *ctx, u_int lines, u_int bg)
 	ctx->scrolled += lines;
 }
 
+/* Find the first lower-row span intersecting a printable write. */
+static const struct sized_text_span *
+screen_write_secondary_span(struct screen *s, u_int x, u_int width)
+{
+	struct grid			*gd = s->grid;
+	const struct sized_text_span	*span;
+
+	span = text_sizing_span_at(text_sizing_line_at(gd, gd->hsize + s->cy), x);
+	for (; span != NULL && span->x < x + width;
+	    span = TAILQ_NEXT(span, entry)) {
+		if (span->row_offset != 0)
+			return (span);
+	}
+	return (NULL);
+}
+
+/* Printing skips lower rows, even when normal right-margin wrap is off. */
+static void
+screen_write_skip_secondary(struct screen_write_ctx *ctx, u_int width,
+    u_int bg)
+{
+	struct screen			*s = ctx->s;
+	const struct sized_text_span	*span;
+	u_int				 sx = screen_size_x(s), x = s->cx;
+
+	while ((span = screen_write_secondary_span(s, x, width)) != NULL) {
+		x = span->x + span->block->bx;
+		if (x <= sx - width)
+			continue;
+		if (s->cy > s->rlower && s->cy == screen_size_y(s) - 1) {
+			/* The cursor cannot advance past the last screen row. */
+			x = sx - width;
+			break;
+		}
+		screen_write_linefeed(ctx, 1, bg);
+		x = 0;
+	}
+	if (x != s->cx)
+		screen_write_set_cursor(ctx, x, -1);
+}
+
+/* Fit a new block inside the screen or scroll region at the cursor. */
+static int
+screen_write_fit_osc66(struct screen_write_ctx *ctx, u_int bx, u_int by,
+    u_int bg)
+{
+	struct screen	*s = ctx->s;
+	u_int		 sx = screen_size_x(s), lower, scroll;
+
+	if (s->cx > sx - bx) {
+		if (s->mode & MODE_WRAP) {
+			screen_write_linefeed(ctx, 1, bg);
+			screen_write_set_cursor(ctx, 0, -1);
+		} else
+			screen_write_set_cursor(ctx, sx - bx, -1);
+	}
+	for (;;) {
+		if (s->grid->sized_text != NULL)
+			screen_write_skip_secondary(ctx, bx, bg);
+		if (s->cy < s->rupper)
+			lower = s->rupper - 1;
+		else if (s->cy > s->rlower)
+			lower = screen_size_y(s) - 1;
+		else
+			lower = s->rlower;
+		if (by - 1 <= lower - s->cy)
+			return (1);
+		if (lower != s->rlower)
+			return (0);
+		scroll = by - 1 - (lower - s->cy);
+		screen_write_scrollup(ctx, scroll, bg);
+		screen_write_set_cursor(ctx, -1, s->cy - scroll);
+	}
+}
+
 /* Lay out OSC 66 blocks, leaving the cursor on each block's top row. */
 void
 screen_write_osc66(struct screen_write_ctx *ctx, const struct grid_cell *gc,
@@ -2232,8 +2307,8 @@ screen_write_osc66(struct screen_write_ctx *ctx, const struct grid_cell *gc,
 {
 	struct screen *s = ctx->s;
 	struct grid *gd = s->grid;
-	u_int sx = screen_size_x(s), sy = screen_size_y(s);
-	u_int width, bx, by = meta->s, row, lower, scroll;
+	u_int sx = screen_size_x(s);
+	u_int width, bx, by = meta->s, row;
 	size_t left = strlen(text), size;
 
 	if (by > s->rlower - s->rupper + 1)
@@ -2248,28 +2323,8 @@ screen_write_osc66(struct screen_write_ctx *ctx, const struct grid_cell *gc,
 		} else
 			size = left;
 		bx = by * width;
-		if (bx > sx)
+		if (bx > sx || !screen_write_fit_osc66(ctx, bx, by, gc->bg))
 			continue;
-		if (s->cx > sx - bx) {
-			if (s->mode & MODE_WRAP) {
-				screen_write_linefeed(ctx, 1, gc->bg);
-				screen_write_set_cursor(ctx, 0, -1);
-			} else
-				screen_write_set_cursor(ctx, sx - bx, -1);
-		}
-		if (s->cy < s->rupper)
-			lower = s->rupper - 1;
-		else if (s->cy > s->rlower)
-			lower = sy - 1;
-		else
-			lower = s->rlower;
-		if (by - 1 > lower - s->cy) {
-			if (lower != s->rlower)
-				continue;
-			scroll = by - 1 - (lower - s->cy);
-			screen_write_scrollup(ctx, scroll, gc->bg);
-			screen_write_set_cursor(ctx, -1, s->cy - scroll);
-		}
 
 		if (gd->sized_text != NULL)
 			text_sizing_clear(gd, s->cx, gd->hsize + s->cy, bx, by,
@@ -3297,6 +3352,9 @@ screen_write_collect_add_utf8(struct screen_write_ctx *ctx,
 	    s->cx > limit - first;
 	if (!wrap && (s->cx >= limit || width > limit - s->cx))
 		return (0);
+	if (gd->sized_text != NULL && (wrap ||
+	    screen_write_secondary_span(s, s->cx, width) != NULL))
+		return (0);
 	if (s->cx != 0) {
 		grid_view_get_cell(gd, s->cx - 1, s->cy, &last);
 		if (s->cx > 1 && (last.flags & GRID_FLAG_PADDING))
@@ -3333,7 +3391,9 @@ screen_write_collect_ascii_limit(struct screen_write_ctx *ctx,
 {
 	struct screen *s = ctx->s;
 	struct screen_write_citem *ci = ctx->item;
+	const struct sized_text_span *span;
 	u_int limit = screen_size_x(s);
+	u_int x = s->cx + ci->used;
 	size_t available;
 
 	if ((s->mode & MODE_INSERT) || s->sel != NULL ||
@@ -3341,11 +3401,16 @@ screen_write_collect_ascii_limit(struct screen_write_ctx *ctx,
 		return (0);
 	if (~s->mode & MODE_WRAP)
 		limit--;
-	if (s->cx >= limit || ci->used >= limit - s->cx)
+	if (x >= limit)
 		return (0);
-	available = limit - s->cx - ci->used;
+	available = limit - x;
 	if (available > len)
 		available = len;
+	if (s->grid->sized_text != NULL) {
+		span = screen_write_secondary_span(s, x, available);
+		if (span != NULL)
+			available = span->x > x ? span->x - x : 0;
+	}
 	return (available);
 }
 
@@ -3416,6 +3481,9 @@ screen_write_collect_add(struct screen_write_ctx *ctx,
 	else if (s->mode & MODE_INSERT)
 		collect = 0;
 	else if (s->sel != NULL)
+		collect = 0;
+	else if (s->grid->sized_text != NULL &&
+	    screen_write_collect_ascii_limit(ctx, gc, 1) == 0)
 		collect = 0;
 	if (!collect) {
 		screen_write_collect_end(ctx);
@@ -3492,6 +3560,10 @@ screen_write_cell1(struct screen_write_ctx *ctx, const struct grid_cell *gc,
 	/* Sanity check cursor position. */
 	if (s->cx > sx - width || s->cy > sy - 1)
 		return;
+	if (old_width == 0 && gd->sized_text != NULL) {
+		screen_write_skip_secondary(ctx, width, 8);
+		screen_write_collect_flush(ctx, 1, __func__);
+	}
 
 	/* If in insert mode, make space for the new columns. */
 	if ((s->mode & MODE_INSERT) && ins_width != 0) {
