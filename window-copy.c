@@ -1286,6 +1286,8 @@ window_copy_worker_finish(struct window_pane *wp, struct pane_work *work)
 	screen_resize(&data->screen, screen_size_x(data->backing),
 	    screen_size_y(data->backing), 0);
 	window_copy_resize_done(wme, cx, cy);
+	/* Layout redraw may already have painted the old view while we reflowed. */
+	wp->flags |= PANE_REDRAW|PANE_REDRAWSCROLLBAR;
 	return (1);
 
 discard:
