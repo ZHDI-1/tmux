@@ -2225,17 +2225,14 @@ server_client_reset_state(struct client *c)
 	struct window_pane	*wp = w->active, *loop;
 	struct screen		*s = NULL;
 	struct options		*oo = c->session->options;
-	int			 mode = 0, cursor, flags, pane_mode = 0;
+	int			 mode = 0, cursor, pane_mode = 0;
 	u_int			 cx = 0, cy = 0, ox, oy, sx, sy, prompt = 0;
 	u_int			 sb_w;
 	struct visible_ranges	*r;
 
-	if (c->flags & (CLIENT_CONTROL|CLIENT_SUSPENDED))
+	if ((c->flags & (CLIENT_CONTROL|CLIENT_SUSPENDED)) ||
+	    (tty->flags & TTY_BLOCK))
 		return;
-
-	/* Disable the block flag. */
-	flags = (tty->flags & TTY_BLOCK);
-	tty->flags &= ~TTY_BLOCK;
 
 	/* Get mode from the menu if any, else from the screen. */
 	if (w->menu != NULL) {
@@ -2361,7 +2358,6 @@ server_client_reset_state(struct client *c)
 
 	/* All writing must be done, send a sync end (if it was started). */
 	tty_sync_end(tty);
-	tty->flags |= flags;
 }
 
 /* Repeat time callback. */
