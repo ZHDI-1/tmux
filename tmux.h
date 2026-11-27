@@ -3780,6 +3780,7 @@ void	 grid_rows_return_tail(struct grid *, struct grid *);
 void	 grid_clear_wrapped(struct grid *, u_int);
 void	 grid_rows_release(struct grid *);
 int	 grid_rows_reclaim(u_int);
+void	 grid_rows_reclaim_scrolled(u_int);
 void	 grid_scroll_history_resize(struct grid *);
 void	 grid_resize_viewport(struct grid *, u_int, u_int);
 void	 grid_clear(struct grid *, u_int, u_int, u_int, u_int, u_int);

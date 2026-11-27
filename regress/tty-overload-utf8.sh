@@ -4,6 +4,7 @@
 # tmux coalesces updates under output pressure and redraws the screen.
 
 PATH=/bin:/usr/bin:/usr/local/bin
+export PATH
 [ -z "$TEST_TMUX" ] && TEST_TMUX=../tmux
 command -v python3 >/dev/null || exit 101
 
@@ -28,6 +29,7 @@ env.pop("TMUX_PANE", None)
 
 with tempfile.TemporaryDirectory(prefix="tmux-utf8-") as temp:
     directory = Path(temp)
+    env["HOME"] = temp
     config = directory / "conf"
     config.write_text("set -g status off\nset -g window-size manual\n")
     base = [tmux, "-S", str(directory / "s"), "-f", str(config)]
@@ -57,16 +59,21 @@ time.sleep(10)
         received = bytearray()
         while marker not in received and time.monotonic() < deadline:
             if select.select([master], [], [], max(0, deadline-time.monotonic()))[0]:
-                received.extend(os.read(master, 65536))
+                try:
+                    received.extend(os.read(master, 65536))
+                except OSError as error:
+                    raise RuntimeError(f"PTY closed while waiting for {marker!r}: "
+                                       f"{bytes(received[-256:])!r}") from error
         if marker not in received:
             raise RuntimeError(f"missing live marker {marker!r}")
         return received
 
     try:
-        command("new-session", "-d", "-s", "bench", "-x", "120", "-y", "40",
+        command("new-session", "-d", "-s", "bench", "-c", temp, "-x", "120", "-y", "40",
                 "--", sys.executable, "-B", "-c", app)
         pid, master = pty.fork()
         if pid == 0:
+            os.chdir(temp)
             fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
             os.execve(tmux, base + ["attach-session", "-t", "bench"], env)
         stream = read_until(b"UTF8-READY", 5)

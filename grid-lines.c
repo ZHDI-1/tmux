@@ -106,6 +106,15 @@ grid_rows_reclaim(u_int budget)
 	return (retired_rows != NULL);
 }
 
+/* A published parse may retire both scrollback leaves and a copied path. */
+void
+grid_rows_reclaim_scrolled(u_int rows)
+{
+	if (retired_rows == NULL)
+		return;
+	grid_rows_reclaim(8 + 2 * (rows >> ROW_SHIFT));
+}
+
 static struct grid_row_branch *
 row_branch_private(struct grid_row_node **link, u_int level,
     int private_tree)
@@ -291,6 +300,12 @@ grid_rows_append(struct grid *gd, const struct grid_line *gl)
 	leaf->line[slot] = *gl;
 	__atomic_store_n(&leaf->occupied, occupied | bit, __ATOMIC_RELEASE);
 	gd->hsize++;
+
+	/* Under sustained scrolling the idle timer may fall behind. Reclaim
+	 * two nodes for each appended block, covering a leaf and its share
+	 * of the branch nodes. The thread owns this retirement queue. */
+	if (slot == ROW_MASK && retired_rows != NULL)
+		grid_rows_reclaim(2);
 }
 
 /* Detach complete nodes only. The partial first and last leaf are retained. */
@@ -313,8 +328,17 @@ row_erase(struct grid_row_node **link, uint64_t first, uint64_t last,
 	}
 	if (first / span >= ROW_COUNT || node->level == 0)
 		return;
-	branch = row_branch_private(link, node->level, private_tree);
+	branch = (struct grid_row_branch *)node;
 	for (i = first / span; i < ROW_COUNT; i++) {
+		if (span * i >= last)
+			return;
+		if (branch->child[i] != NULL)
+			break;
+	}
+	if (i == ROW_COUNT)
+		return;
+	branch = row_branch_private(link, node->level, private_tree);
+	for (; i < ROW_COUNT; i++) {
 		lower = span * i;
 		if (lower >= last)
 			break;
@@ -324,6 +348,12 @@ row_erase(struct grid_row_node **link, uint64_t first, uint64_t last,
 		row_erase(&branch->child[i], first > lower ? first - lower : 0,
 		    upper, private_tree);
 	}
+	for (i = 0; i < ROW_COUNT; i++) {
+		if (branch->child[i] != NULL)
+			return;
+	}
+	*link = NULL;
+	row_unref(&branch->node);
 }
 
 /*

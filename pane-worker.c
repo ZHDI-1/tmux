@@ -463,13 +463,16 @@ pane_worker_apply(struct pane_work *work, struct window_pane *wp, FILE *trace)
 	struct screen *dst = &wp->base;
 	struct window_mode_entry *wme;
 	size_t used = work->used;
+	u_int previous = dst->grid->scroll_added;
 
 	if (work->input == NULL || used != 0) {
 		pane_worker_swap_screen(dst, &work->screen);
 
-		if (work->input != NULL)
+		if (work->input != NULL) {
 			input_worker_commit(wp, work->input);
-		else {
+			/* Unpublishing the previous root retires it on main. */
+			grid_rows_reclaim_scrolled(dst->grid->scroll_added - previous);
+		} else {
 			/* A mode may have opened after layout changed. */
 			wme = TAILQ_FIRST(&wp->modes);
 			if (wme != NULL && wme->mode->resize != NULL &&
