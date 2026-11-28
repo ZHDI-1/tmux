@@ -592,8 +592,8 @@ if test "x$enable_images" = xyes; then
 					LIBS="-lz $LIBS"
 					AC_DEFINE(HAVE_LIBZ)
 					libz_version=on
-				])
-			])
+				], [AC_MSG_ERROR("libz not found")])
+			], [AC_MSG_ERROR("zlib.h not found")])
 		]
 	)
 	PKG_CHECK_MODULES(
