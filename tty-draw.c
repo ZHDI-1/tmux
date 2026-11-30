@@ -1,4 +1,4 @@
-/* $OpenBSD: tty-draw.c,v 1.19 2026/10/13 22:44:53 nicm Exp $ */
+/* $OpenBSD: tty-draw.c,v 1.27 2026/11/30 07:35:19 nicm Exp $ */
 
 /*
  * Copyright (c) 2026 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -101,7 +101,7 @@ tty_draw_line_get_empty(const struct grid_cell *gc,
 		empty = 1;
 	else if (gc->data.width == 0)
 		empty = 1;
-	else if (gc->flags & GRID_FLAG_SELECTED)
+	else if (gc->flags & (GRID_FLAG_SELECTED|GRID_FLAG_NOERASE))
 		empty = 0;
 	else if (gc->bg == last->bg && gc->attr == 0 && gc->link == 0) {
 		if (gc->flags & GRID_FLAG_CLEARED)

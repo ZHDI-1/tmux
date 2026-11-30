@@ -1,4 +1,4 @@
-/* $OpenBSD: grid.c,v 1.169 2026/11/24 09:37:06 nicm Exp $ */
+/* $OpenBSD: grid.c,v 1.174 2026/11/30 07:35:19 nicm Exp $ */
 
 /*
  * Copyright (c) 2008 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -83,7 +83,7 @@ grid_need_extended_cell(const struct grid_cell_entry *gce,
 {
 	if (gce->flags & GRID_FLAG_EXTENDED)
 		return (1);
-	if (gc->attr > 0xff)
+	if (gc->attr > 0xff || gc->flags > 0xff)
 		return (1);
 	if (gc->data.size > 1 || gc->data.width > 1)
 		return (1);
@@ -131,7 +131,7 @@ grid_get_extended_cell(struct grid_line *gl, struct grid_cell_entry *gce,
 	gl->extdsize = at;
 
 	gce->offset = at - 1;
-	gce->flags = (flags | GRID_FLAG_EXTENDED);
+	gce->flags = (flags & 0xff) | GRID_FLAG_EXTENDED;
 }
 
 /* Set cell as extended. */
@@ -1119,7 +1119,8 @@ grid_set_cells(struct grid *gd, u_int px, u_int py, const struct grid_cell *gc,
 			gce = &gl->celldata[px];
 			for (i = 0; i < slen; i++) {
 				gce[i].offset = i;
-				gce[i].flags = entry.flags | GRID_FLAG_EXTENDED;
+				gce[i].flags = (entry.flags & 0xff) |
+				    GRID_FLAG_EXTENDED;
 				entry.data = ascii | (u_char)s[i];
 				gl->extddata[i] = entry;
 			}
@@ -1148,7 +1149,7 @@ grid_set_cells(struct grid *gd, u_int px, u_int py, const struct grid_cell *gc,
 				if (~gce[i].flags & GRID_FLAG_EXTENDED) {
 					off = gl->extdsize++;
 					gce[i].offset = off;
-					gce[i].flags = entry.flags |
+					gce[i].flags = (entry.flags & 0xff) |
 					    GRID_FLAG_EXTENDED;
 				} else if (gce[i].offset >= gl->extdsize)
 					fatalx("offset too big");
@@ -1268,7 +1269,7 @@ grid_set_utf8_cells(struct grid *gd, u_int px, u_int py,
 		gce = &gl->celldata[x];
 		if (~gce->flags & GRID_FLAG_EXTENDED) {
 			gce->offset = gl->extdsize++;
-			gce->flags = GRID_FLAG_EXTENDED|entry.flags;
+			gce->flags = GRID_FLAG_EXTENDED | (entry.flags & 0xff);
 		} else if (gce->offset >= gl->extdsize)
 			fatalx("offset too big");
 		entry.data = data[i];
@@ -2758,6 +2759,8 @@ grid_cell_flags_string(int flags)
 		strlcat(s, "TAB,", sizeof s);
 	if (flags & GRID_FLAG_NOPALETTE)
 		strlcat(s, "NOPALETTE,", sizeof s);
+	if (flags & GRID_FLAG_NOERASE)
+		strlcat(s, "NOERASE,", sizeof s);
 	if (*s == '\0')
 		return ("NONE");
 	s[strlen(s) - 1] = '\0';
