@@ -1,4 +1,4 @@
-/* $OpenBSD: layout.c,v 1.104 2026/10/22 07:51:38 nicm Exp $ */
+/* $OpenBSD: layout.c,v 1.110 2026/12/01 05:55:55 nicm Exp $ */
 
 /*
  * Copyright (c) 2009 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -161,6 +161,8 @@ layout_search_by_border(struct layout_cell *lc, u_int x, u_int y)
 	struct layout_cell	*lcchild, *last = NULL;
 
 	TAILQ_FOREACH(lcchild, &lc->cells, entry) {
+		if (lcchild->flags & LAYOUT_CELL_FLOATING)
+			continue;
 		if ((int)x >= lcchild->g.xoff &&
 		    (int)x < lcchild->g.xoff + (int)lcchild->g.sx &&
 		    (int)y >= lcchild->g.yoff &&
