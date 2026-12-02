@@ -1,4 +1,4 @@
-/* $OpenBSD: input.c,v 1.293 2026/11/24 09:37:06 nicm Exp $ */
+/* $OpenBSD: input.c,v 1.297 2026/12/02 12:09:48 nicm Exp $ */
 
 /*
  * Copyright (c) 2007 Nicholas Marriott <nicholas.marriott@gmail.com>

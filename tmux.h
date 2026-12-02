@@ -1,4 +1,4 @@
-/* $OpenBSD: tmux.h,v 1.1511 2026/11/30 07:35:19 nicm Exp $ */
+/* $OpenBSD: tmux.h,v 1.1513 2026/12/02 12:09:48 nicm Exp $ */
 
 /*
  * Copyright (c) 2007 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -3928,6 +3928,7 @@ void	 screen_write_start(struct screen_write_ctx *, struct screen *);
 void	 screen_write_start_callback(struct screen_write_ctx *, struct screen *,
 	     screen_write_init_ctx_cb, void *);
 void	 screen_write_stop(struct screen_write_ctx *);
+void	 screen_write_flush(struct screen_write_ctx *);
 void	 screen_write_reset(struct screen_write_ctx *);
 size_t printflike(1, 2) screen_write_strlen(const char *, ...);
 int printflike(7, 8) screen_write_text(struct screen_write_ctx *, u_int, u_int,
@@ -4041,7 +4042,8 @@ void	 screen_set_progress_bar(struct screen *, enum progress_bar_state, int);
 void	 screen_resize(struct screen *, u_int, u_int, int);
 void	 screen_resize_cursor(struct screen *, u_int, u_int, int, int, int);
 void	 screen_set_selection(struct screen *, u_int, u_int, u_int, u_int,
-	     u_int, u_int, int, struct grid_cell *);
+	     u_int, int, struct grid_cell *);
+void	 screen_set_selection_offset(struct screen *, u_int, u_int);
 void	 screen_clear_selection(struct screen *);
 void	 screen_hide_selection(struct screen *);
 int	 screen_check_selection(struct screen *, u_int, u_int);

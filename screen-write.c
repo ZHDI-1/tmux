@@ -1,4 +1,4 @@
-/* $OpenBSD: screen-write.c,v 1.315 2026/11/22 10:29:25 nicm Exp $ */
+/* $OpenBSD: screen-write.c,v 1.327 2026/12/02 12:09:48 nicm Exp $ */
 
 /*
  * Copyright (c) 2007 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -570,6 +570,72 @@ screen_write_stop(struct screen_write_ctx *ctx)
 	screen_write_collect_flush(ctx, 0, __func__);
 
 	screen_write_free_citem(ctx->item);
+<<<<<<< HEAD
+=======
+
+	if (wp == NULL ||
+	    (~ctx->flags & SCREEN_WRITE_INPUT) ||
+	    (ctx->s->mode & MODE_SYNC))
+		return;
+	if (!screen_write_can_batch(wp))
+		screen_write_flush_batch(wp);
+	else {
+		if (!event_initialized(&wp->write_timer) ||
+		    !evtimer_pending(&wp->write_timer, NULL))
+			screen_write_flush_pending(wp);
+		screen_write_start_batch(wp);
+	}
+}
+
+/* Flush a batch. */
+void
+screen_write_flush_batch(struct window_pane *wp)
+{
+	if (event_initialized(&wp->write_timer))
+		evtimer_del(&wp->write_timer);
+
+	if (wp->screen != &wp->base)
+		screen_write_clear_pending(wp);
+	else if (~wp->base.mode & MODE_SYNC)
+		screen_write_flush_pending(wp);
+}
+
+/* Flush batch on timer. */
+static void
+screen_write_batch_callback(__unused int fd, __unused short events, void *arg)
+{
+	struct window_pane	*wp = arg;
+	struct screen		*s = &wp->base;
+	int			 pending = 0;
+
+	if (s->write_start != s->write_end || s->scroll_lines != 0)
+		pending = 1;
+	screen_write_flush_batch(wp);
+	if (pending && (~s->mode & MODE_SYNC) && screen_write_can_batch(wp))
+		screen_write_start_batch(wp);
+}
+
+/* Start batch timer. */
+static void
+screen_write_start_batch(struct window_pane *wp)
+{
+	struct timeval	 tv = { .tv_usec = 5000 };
+
+	if (!event_initialized(&wp->write_timer))
+		evtimer_set(&wp->write_timer, screen_write_batch_callback, wp);
+	if (!evtimer_pending(&wp->write_timer, NULL))
+		evtimer_add(&wp->write_timer, &tv);
+}
+
+/* Flush before operations which cannot be collected. */
+void
+screen_write_flush(struct screen_write_ctx *ctx)
+{
+	screen_write_collect_end(ctx);
+	screen_write_collect_flush(ctx, 0, __func__);
+	if (ctx->wp != NULL)
+		screen_write_flush_batch(ctx->wp);
+>>>>>>> ee32dee84 (Pan copy mode if line numbers are on, GitHub issue 5919.)
 }
 
 /* Reset screen state. */
