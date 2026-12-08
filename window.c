@@ -33,6 +33,7 @@
 #include <unistd.h>
 
 #include "tmux.h"
+#include "pane-runtime.h"
 
 /*
  * Each window is attached to a number of panes, each of which is a pty. This
@@ -1837,6 +1838,23 @@ window_pane_error_callback(__unused struct bufferevent *bufev,
 
 	if (window_pane_destroy_ready(wp))
 		server_destroy_pane(wp, 1);
+}
+
+void
+window_pane_attach_restored_io(struct window_pane *wp)
+{
+	setblocking(wp->fd, 0);
+	if (wp->input == NULL) {
+		wp->input = evbuffer_new();
+		if (wp->input == NULL)
+			fatalx("out of memory");
+	}
+	wp->event = bufferevent_new(wp->fd, window_pane_read_callback,
+	    NULL, window_pane_error_callback, wp);
+	if (wp->event == NULL)
+		fatalx("out of memory");
+	if (wp->ictx == NULL)
+		wp->ictx = input_init(wp, &wp->palette);
 }
 
 void

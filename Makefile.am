@@ -89,6 +89,8 @@ endif
 # List of sources.
 dist_tmux_SOURCES = \
 	pane-io.c \
+	pane-runtime.c \
+	pane-runtime.h \
 	pane-worker.c \
 	alerts.c \
 	arguments.c \

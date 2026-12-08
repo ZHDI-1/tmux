@@ -35,6 +35,7 @@
 #include <unistd.h>
 
 #include "tmux.h"
+#include "pane-runtime.h"
 
 /*
  * Main server functions.
@@ -271,7 +272,10 @@ server_start(struct tmuxproc *client, uint64_t flags, struct event_base *base,
 
 #ifdef HAVE_MALLOC_TRIM
 /* At most one trim may run. This thread owns no grid or event objects. */
+static pthread_mutex_t server_trim_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t server_trim_cond = PTHREAD_COND_INITIALIZER;
 static int server_trimming;
+static int server_trim_quiesced;
 static struct event server_trim_timer;
 static uint64_t server_trim_activity;
 static const struct timeval server_trim_delay = { .tv_usec = 400000 };
@@ -280,7 +284,10 @@ static void *
 server_trim_thread(__unused void *arg)
 {
 	xpool_trim();
-	__atomic_store_n(&server_trimming, 0, __ATOMIC_RELEASE);
+	pthread_mutex_lock(&server_trim_mutex);
+	server_trimming = 0;
+	pthread_cond_broadcast(&server_trim_cond);
+	pthread_mutex_unlock(&server_trim_mutex);
 	return (NULL);
 }
 
@@ -291,7 +298,7 @@ server_trim(__unused int fd, __unused short events, __unused void *arg)
 	pthread_t thread;
 	uint64_t activity = xpool_trim_activity();
 
-	if (!xpool_should_trim())
+	if (server_trim_quiesced || !xpool_should_trim())
 		return;
 	/* Keep reusable pages resident across a burst of slab allocation. */
 	if (activity != server_trim_activity) {
@@ -299,8 +306,13 @@ server_trim(__unused int fd, __unused short events, __unused void *arg)
 		evtimer_add(&server_trim_timer, &server_trim_delay);
 		return;
 	}
-	if (__atomic_exchange_n(&server_trimming, 1, __ATOMIC_ACQUIRE))
+	pthread_mutex_lock(&server_trim_mutex);
+	if (server_trimming || server_trim_quiesced) {
+		pthread_mutex_unlock(&server_trim_mutex);
 		return;
+	}
+	server_trimming = 1;
+	pthread_mutex_unlock(&server_trim_mutex);
 	if (pthread_attr_init(&attr) == 0) {
 		if (pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) == 0 &&
 		    pthread_create(&thread, &attr, server_trim_thread, NULL) == 0) {
@@ -309,14 +321,23 @@ server_trim(__unused int fd, __unused short events, __unused void *arg)
 		}
 		pthread_attr_destroy(&attr);
 	}
-	__atomic_store_n(&server_trimming, 0, __ATOMIC_RELEASE);
+	pthread_mutex_lock(&server_trim_mutex);
+	server_trimming = 0;
+	pthread_cond_broadcast(&server_trim_cond);
+	pthread_mutex_unlock(&server_trim_mutex);
 }
 
 static void
 server_schedule_trim(void)
 {
-	if (!xpool_should_trim() ||
-	    __atomic_load_n(&server_trimming, __ATOMIC_ACQUIRE))
+	int running;
+
+	if (server_trim_quiesced || !xpool_should_trim())
+		return;
+	pthread_mutex_lock(&server_trim_mutex);
+	running = server_trimming;
+	pthread_mutex_unlock(&server_trim_mutex);
+	if (running)
 		return;
 	if (!event_initialized(&server_trim_timer))
 		evtimer_set(&server_trim_timer, server_trim, NULL);
@@ -343,6 +364,52 @@ server_row_reclaim(__unused int fd, __unused short events, __unused void *arg)
 		server_schedule_trim();
 #endif
 	}
+}
+
+void
+server_reclaim_quiesce(void)
+{
+	if (event_initialized(&server_row_reclaim_timer) &&
+	    evtimer_pending(&server_row_reclaim_timer, NULL))
+		evtimer_del(&server_row_reclaim_timer);
+#ifdef HAVE_MALLOC_TRIM
+	if (event_initialized(&server_trim_timer) &&
+	    evtimer_pending(&server_trim_timer, NULL))
+		evtimer_del(&server_trim_timer);
+	pthread_mutex_lock(&server_trim_mutex);
+	server_trim_quiesced = 1;
+	while (server_trimming)
+		pthread_cond_wait(&server_trim_cond, &server_trim_mutex);
+	pthread_mutex_unlock(&server_trim_mutex);
+#endif
+	while (grid_rows_reclaim(64))
+		;
+	xpool_worker_drain();
+}
+
+void
+server_reclaim_resume(void)
+{
+#ifdef HAVE_MALLOC_TRIM
+	pthread_mutex_lock(&server_trim_mutex);
+	server_trim_quiesced = 0;
+	pthread_mutex_unlock(&server_trim_mutex);
+#endif
+}
+
+u_int
+server_reclaim_active_threads(void)
+{
+#ifdef HAVE_MALLOC_TRIM
+	u_int n;
+
+	pthread_mutex_lock(&server_trim_mutex);
+	n = server_trimming ? 1 : 0;
+	pthread_mutex_unlock(&server_trim_mutex);
+	return (n);
+#else
+	return (0);
+#endif
 }
 
 /* Server loop callback. */

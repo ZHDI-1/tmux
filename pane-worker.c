@@ -16,6 +16,7 @@
 #endif
 
 #include "tmux.h"
+#include "pane-runtime.h"
 
 struct pane_retired_grid {
 	struct grid			*grid;
@@ -48,16 +49,23 @@ struct pane_worker {
 	struct event	 event;	/* Coordinator only. */
 	int		 busy;	/* Coordinator only. */
 
+	pthread_t	 thread;
 	int		 notify[2];
 	pthread_mutex_t	 mutex;
 	pthread_cond_t	 work;
+	pthread_cond_t	 done;
 	int		 stop;
+	int		 detached;
 	int		 cancel_resize;
 	void		*retired_buffer;
 	struct pane_retired_grid *retired_grids;
 	struct pane_work *pending;
 	struct pane_work *complete;
 };
+
+static pthread_mutex_t pane_worker_count_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pane_worker_count_cond = PTHREAD_COND_INITIALIZER;
+static u_int pane_worker_live_threads;
 
 int grid_memory_enabled;
 __thread int pane_worker_thread;
@@ -192,6 +200,7 @@ pane_worker_run(void *arg)
 	struct pane_worker *worker = arg;
 	struct pane_work *work;
 	struct pane_retired_grid *retired;
+	int detached;
 	uint64_t cpu = 0;
 
 	pane_worker_thread = 1;
@@ -268,6 +277,7 @@ pane_worker_run(void *arg)
 
 		pthread_mutex_lock(&worker->mutex);
 		worker->complete = work;
+		pthread_cond_broadcast(&worker->done);
 		if (!worker->stop)
 			pane_worker_notify(worker);
 		pthread_mutex_unlock(&worker->mutex);
@@ -281,6 +291,7 @@ pane_worker_run(void *arg)
 
 	retired = worker->retired_grids;
 	worker->retired_grids = NULL;
+	detached = worker->detached;
 	pthread_mutex_unlock(&worker->mutex);
 	pane_worker_discard(worker->pending);
 	pane_worker_discard(worker->complete);
@@ -290,11 +301,19 @@ pane_worker_run(void *arg)
 		;
 	screen_write_worker_cleanup();
 	xpool_worker_cleanup();
-	close(worker->notify[0]);
-	close(worker->notify[1]);
-	pthread_cond_destroy(&worker->work);
-	pthread_mutex_destroy(&worker->mutex);
-	free(worker);
+	if (detached) {
+		close(worker->notify[0]);
+		close(worker->notify[1]);
+		pthread_cond_destroy(&worker->done);
+		pthread_cond_destroy(&worker->work);
+		pthread_mutex_destroy(&worker->mutex);
+		free(worker);
+	}
+	pthread_mutex_lock(&pane_worker_count_mutex);
+	pane_worker_live_threads--;
+	if (pane_worker_live_threads == 0)
+		pthread_cond_broadcast(&pane_worker_count_cond);
+	pthread_mutex_unlock(&pane_worker_count_mutex);
 	return (NULL);
 }
 
@@ -313,8 +332,6 @@ struct pane_worker *
 pane_worker_create(struct window_pane *wp)
 {
 	struct pane_worker *worker;
-	pthread_attr_t attr;
-	pthread_t thread;
 	sigset_t all, saved;
 	int i, error;
 
@@ -331,17 +348,24 @@ pane_worker_create(struct window_pane *wp)
 	}
 	if (pthread_mutex_init(&worker->mutex, NULL) != 0 ||
 	    pthread_cond_init(&worker->work, NULL) != 0 ||
-	    pthread_attr_init(&attr) != 0 ||
-	    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) != 0)
+	    pthread_cond_init(&worker->done, NULL) != 0)
 		fatalx("pane worker synchronization init failed");
+	pthread_mutex_lock(&pane_worker_count_mutex);
+	pane_worker_live_threads++;
+	pthread_mutex_unlock(&pane_worker_count_mutex);
 	sigfillset(&all);
 	pthread_sigmask(SIG_BLOCK, &all, &saved);
-	error = pthread_create(&thread, &attr, pane_worker_run, worker);
+	error = pthread_create(&worker->thread, NULL, pane_worker_run, worker);
 	pthread_sigmask(SIG_SETMASK, &saved, NULL);
-	pthread_attr_destroy(&attr);
 	if (error != 0) {
+		pthread_mutex_lock(&pane_worker_count_mutex);
+		pane_worker_live_threads--;
+		if (pane_worker_live_threads == 0)
+			pthread_cond_broadcast(&pane_worker_count_cond);
+		pthread_mutex_unlock(&pane_worker_count_mutex);
 		close(worker->notify[0]);
 		close(worker->notify[1]);
+		pthread_cond_destroy(&worker->done);
 		pthread_cond_destroy(&worker->work);
 		pthread_mutex_destroy(&worker->mutex);
 		free(worker);
@@ -364,10 +388,74 @@ pane_worker_destroy(struct pane_worker *worker, void *buffer)
 	}
 	event_del(&worker->event);
 	pthread_mutex_lock(&worker->mutex);
+	/* Detach before releasing the worker to exit and free itself. */
+	pthread_detach(worker->thread);
 	worker->retired_buffer = buffer;
+	worker->detached = 1;
 	worker->stop = 1;
 	pthread_cond_signal(&worker->work);
 	pthread_mutex_unlock(&worker->mutex);
+}
+
+struct pane_work *
+pane_worker_wait_complete(struct pane_worker *worker)
+{
+	struct pane_work *work;
+
+	if (!pane_worker_busy(worker))
+		return (NULL);
+	pthread_mutex_lock(&worker->mutex);
+	while (worker->complete == NULL)
+		pthread_cond_wait(&worker->done, &worker->mutex);
+	work = worker->complete;
+	worker->complete = NULL;
+	pthread_mutex_unlock(&worker->mutex);
+	worker->busy = 0;
+	if (work->trace)
+		work->taken_ns = pane_worker_clock(CLOCK_MONOTONIC);
+	return (work);
+}
+
+void
+pane_worker_quiesce_join(struct pane_worker *worker)
+{
+	if (worker == NULL)
+		return;
+	event_del(&worker->event);
+	pthread_mutex_lock(&worker->mutex);
+	worker->detached = 0;
+	worker->stop = 1;
+	pthread_cond_signal(&worker->work);
+	pthread_mutex_unlock(&worker->mutex);
+	if (pthread_join(worker->thread, NULL) != 0)
+		fatalx("pane worker join failed");
+	close(worker->notify[0]);
+	close(worker->notify[1]);
+	pthread_cond_destroy(&worker->done);
+	pthread_cond_destroy(&worker->work);
+	pthread_mutex_destroy(&worker->mutex);
+	free(worker);
+}
+
+void
+pane_worker_wait_all_zero(void)
+{
+	pthread_mutex_lock(&pane_worker_count_mutex);
+	while (pane_worker_live_threads != 0)
+		pthread_cond_wait(&pane_worker_count_cond,
+		    &pane_worker_count_mutex);
+	pthread_mutex_unlock(&pane_worker_count_mutex);
+}
+
+u_int
+pane_worker_active_threads(void)
+{
+	u_int n;
+
+	pthread_mutex_lock(&pane_worker_count_mutex);
+	n = pane_worker_live_threads;
+	pthread_mutex_unlock(&pane_worker_count_mutex);
+	return (n);
 }
 
 int
