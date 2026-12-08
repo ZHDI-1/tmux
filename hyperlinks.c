@@ -53,7 +53,7 @@ struct hyperlinks_uri {
 
 	u_int			 inner;
 	const char		*internal_id;
-	const char		*external_id;
+	char			 external_id[24];
 	const char		*uri;
 
 	TAILQ_ENTRY(hyperlinks_uri) list_entry;
@@ -121,9 +121,8 @@ RB_PROTOTYPE_STATIC(hyperlinks_by_inner_tree, hyperlinks_uri, by_inner_entry,
 RB_GENERATE_STATIC(hyperlinks_by_inner_tree, hyperlinks_uri, by_inner_entry,
     hyperlinks_by_inner_cmp);
 
-/* Remove a hyperlink. */
 static void
-hyperlinks_remove(struct hyperlinks_uri *hlu)
+hyperlinks_unlink(struct hyperlinks_uri *hlu)
 {
 	struct hyperlinks	*hl = hlu->tree;
 
@@ -132,11 +131,22 @@ hyperlinks_remove(struct hyperlinks_uri *hlu)
 
 	RB_REMOVE(hyperlinks_by_inner_tree, &hl->by_inner, hlu);
 	RB_REMOVE(hyperlinks_by_uri_tree, &hl->by_uri, hlu);
+}
 
+static void
+hyperlinks_free_uri(struct hyperlinks_uri *hlu)
+{
 	free((void *)hlu->internal_id);
-	free((void *)hlu->external_id);
 	free((void *)hlu->uri);
 	free(hlu);
+}
+
+/* Remove a hyperlink. */
+static void
+hyperlinks_remove(struct hyperlinks_uri *hlu)
+{
+	hyperlinks_unlink(hlu);
+	hyperlinks_free_uri(hlu);
 }
 
 /* Store a new hyperlink or return if it already exists. */
@@ -144,8 +154,10 @@ u_int
 hyperlinks_put(struct hyperlinks *hl, const char *uri_in,
     const char *internal_id_in)
 {
-	struct hyperlinks_uri	 find, *hlu;
-	char			*uri, *internal_id, *external_id;
+	struct hyperlinks_uri	 find, *hlu, *evict;
+	struct hyperlinks_list	 doomed = TAILQ_HEAD_INITIALIZER(doomed);
+	char			*uri, *internal_id;
+	long long		 ext_id;
 	u_int			 inner;
 
 	if (hl == NULL)
@@ -167,26 +179,30 @@ hyperlinks_put(struct hyperlinks *hl, const char *uri_in,
 
 	utf8_stravis(&internal_id, internal_id_in, VIS_OCTAL|VIS_CSTYLE);
 
+	hlu = xcalloc(1, sizeof *hlu);
+	ext_id = __atomic_fetch_add(&hyperlinks_next_external_id, 1,
+	    __ATOMIC_RELAXED);
+	xsnprintf(hlu->external_id, sizeof hlu->external_id, "tmux%llX",
+	    ext_id);
+
 	pthread_mutex_lock(&hyperlinks_mutex);
 	if (*internal_id != '\0') {
 		find.uri = uri;
 		find.internal_id = internal_id;
 
-		hlu = RB_FIND(hyperlinks_by_uri_tree, &hl->by_uri, &find);
-		if (hlu != NULL) {
-			inner = hlu->inner;
+		evict = RB_FIND(hyperlinks_by_uri_tree, &hl->by_uri, &find);
+		if (evict != NULL) {
+			inner = evict->inner;
 			pthread_mutex_unlock(&hyperlinks_mutex);
+			free(hlu);
 			free(uri);
 			free(internal_id);
 			return (inner);
 		}
 	}
-	xasprintf(&external_id, "tmux%llX", hyperlinks_next_external_id++);
 
-	hlu = xcalloc(1, sizeof *hlu);
 	hlu->inner = hl->next_inner++;
 	hlu->internal_id = internal_id;
-	hlu->external_id = external_id;
 	hlu->uri = uri;
 	hlu->tree = hl;
 	RB_INSERT(hyperlinks_by_uri_tree, &hl->by_uri, hlu);
@@ -200,11 +216,19 @@ hyperlinks_put(struct hyperlinks *hl, const char *uri_in,
 	 */
 	if (!pane_worker_thread) {
 		while (__atomic_load_n(&global_hyperlinks_count,
-		    __ATOMIC_RELAXED) > MAX_HYPERLINKS)
-			hyperlinks_remove(TAILQ_FIRST(&global_hyperlinks));
+		    __ATOMIC_RELAXED) > MAX_HYPERLINKS) {
+			evict = TAILQ_FIRST(&global_hyperlinks);
+			hyperlinks_unlink(evict);
+			TAILQ_INSERT_TAIL(&doomed, evict, list_entry);
+		}
 	}
 	inner = hlu->inner;
 	pthread_mutex_unlock(&hyperlinks_mutex);
+
+	while ((evict = TAILQ_FIRST(&doomed)) != NULL) {
+		TAILQ_REMOVE(&doomed, evict, list_entry);
+		hyperlinks_free_uri(evict);
+	}
 
 	return (inner);
 }
@@ -213,14 +237,24 @@ hyperlinks_put(struct hyperlinks *hl, const char *uri_in,
 void
 hyperlinks_gc(void)
 {
+	struct hyperlinks_list	 doomed = TAILQ_HEAD_INITIALIZER(doomed);
+	struct hyperlinks_uri	*evict;
+
 	if (__atomic_load_n(&global_hyperlinks_count, __ATOMIC_RELAXED) <=
 	    MAX_HYPERLINKS)
 		return;
 	pthread_mutex_lock(&hyperlinks_mutex);
 	while (__atomic_load_n(&global_hyperlinks_count, __ATOMIC_RELAXED) >
-	    MAX_HYPERLINKS)
-		hyperlinks_remove(TAILQ_FIRST(&global_hyperlinks));
+	    MAX_HYPERLINKS) {
+		evict = TAILQ_FIRST(&global_hyperlinks);
+		hyperlinks_unlink(evict);
+		TAILQ_INSERT_TAIL(&doomed, evict, list_entry);
+	}
 	pthread_mutex_unlock(&hyperlinks_mutex);
+	while ((evict = TAILQ_FIRST(&doomed)) != NULL) {
+		TAILQ_REMOVE(&doomed, evict, list_entry);
+		hyperlinks_free_uri(evict);
+	}
 }
 
 /* Get hyperlink by inner number (main thread only). */
