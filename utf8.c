@@ -214,7 +214,6 @@ static struct utf8_width_item utf8_default_width_cache[] = {
 };
 
 struct utf8_item {
-	RB_ENTRY(utf8_item)	index_entry;
 	u_int			index;
 
 	RB_ENTRY(utf8_item)	data_entry;
@@ -235,18 +234,26 @@ RB_HEAD(utf8_data_tree, utf8_item);
 RB_GENERATE_STATIC(utf8_data_tree, utf8_item, data_entry, utf8_data_cmp);
 static struct utf8_data_tree utf8_data_tree = RB_INITIALIZER(utf8_data_tree);
 
-static int
-utf8_index_cmp(struct utf8_item *ui1, struct utf8_item *ui2)
-{
-	if (ui1->index < ui2->index)
-		return (-1);
-	if (ui1->index > ui2->index)
-		return (1);
-	return (0);
-}
-RB_HEAD(utf8_index_tree, utf8_item);
-RB_GENERATE_STATIC(utf8_index_tree, utf8_item, index_entry, utf8_index_cmp);
-static struct utf8_index_tree utf8_index_tree = RB_INITIALIZER(utf8_index_tree);
+/*
+ * Lock-free 2-level index table (4096 chunks x 4096 items = 2^24 entries).
+ * Published items are immutable and live for the server lifetime, so
+ * release-store on publish paired with acquire-load on read allows 0-lock
+ * O(1) utf8_to_data() across all pane workers and the main thread.
+ */
+#define UTF8_INDEX_SHIFT	12
+#define UTF8_INDEX_CHUNK_SIZE	(1U << UTF8_INDEX_SHIFT)
+#define UTF8_INDEX_CHUNK_MASK	(UTF8_INDEX_CHUNK_SIZE - 1)
+#define UTF8_INDEX_CHUNKS	(0x1000000U >> UTF8_INDEX_SHIFT)
+static struct utf8_item	**utf8_index_chunks[UTF8_INDEX_CHUNKS];
+
+struct utf8_tls_cache_entry {
+	u_int	index;
+	u_char	size;
+	u_char	data[UTF8_SIZE];
+};
+#define UTF8_TLS_CACHE_SIZE	256
+#define UTF8_TLS_CACHE_MASK	(UTF8_TLS_CACHE_SIZE - 1)
+static __thread struct utf8_tls_cache_entry utf8_tls_cache[UTF8_TLS_CACHE_SIZE];
 
 static pthread_mutex_t utf8_items_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t utf8_width_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -254,6 +261,19 @@ static __thread int utf8_no_width;
 static u_int	utf8_next_index;
 /* Zero means unknown; a cached width is stored plus one. */
 static u_char	utf8_width_memo[0x110000];
+
+static u_int
+utf8_data_hash(const u_char *data, size_t size)
+{
+	u_int	h = 2166136261U;
+	size_t	i;
+
+	for (i = 0; i < size; i++) {
+		h ^= data[i];
+		h *= 16777619U;
+	}
+	return (h);
+}
 
 /* Get a UTF-8 item from data. */
 static struct utf8_item *
@@ -267,15 +287,18 @@ utf8_item_by_data(const u_char *data, size_t size)
 	return (RB_FIND(utf8_data_tree, &utf8_data_tree, &ui));
 }
 
-/* Get a UTF-8 item from data. */
+/* Get a UTF-8 item by index (lock-free O(1)). */
 static struct utf8_item *
 utf8_item_by_index(u_int index)
 {
-	struct utf8_item	ui;
+	struct utf8_item	**chunk;
 
-	ui.index = index;
-
-	return (RB_FIND(utf8_index_tree, &utf8_index_tree, &ui));
+	chunk = __atomic_load_n(&utf8_index_chunks[index >> UTF8_INDEX_SHIFT],
+	    __ATOMIC_ACQUIRE);
+	if (chunk == NULL)
+		return (NULL);
+	return (__atomic_load_n(&chunk[index & UTF8_INDEX_CHUNK_MASK],
+	    __ATOMIC_ACQUIRE));
 }
 
 /* Find a codepoint in the cache. */
@@ -442,7 +465,8 @@ utf8_update_width_cache(void)
 static int
 utf8_put_item_locked(const u_char *data, size_t size, u_int *index)
 {
-	struct utf8_item	*ui;
+	struct utf8_item	 *ui, **chunk;
+	u_int			  cidx, slot;
 
 	ui = utf8_item_by_data(data, size);
 	if (ui != NULL) {
@@ -457,10 +481,18 @@ utf8_put_item_locked(const u_char *data, size_t size, u_int *index)
 
 	ui = xcalloc(1, sizeof *ui);
 	ui->index = utf8_next_index++;
-	RB_INSERT(utf8_index_tree, &utf8_index_tree, ui);
-
 	memcpy(ui->data, data, size);
 	ui->size = size;
+
+	cidx = ui->index >> UTF8_INDEX_SHIFT;
+	slot = ui->index & UTF8_INDEX_CHUNK_MASK;
+	chunk = utf8_index_chunks[cidx];
+	if (chunk == NULL) {
+		chunk = xcalloc(UTF8_INDEX_CHUNK_SIZE, sizeof *chunk);
+		__atomic_store_n(&utf8_index_chunks[cidx], chunk,
+		    __ATOMIC_RELEASE);
+	}
+	__atomic_store_n(&chunk[slot], ui, __ATOMIC_RELEASE);
 	RB_INSERT(utf8_data_tree, &utf8_data_tree, ui);
 
 	*index = ui->index;
@@ -471,11 +503,23 @@ utf8_put_item_locked(const u_char *data, size_t size, u_int *index)
 static int
 utf8_put_item(const u_char *data, size_t size, u_int *index)
 {
-	int result;
+	struct utf8_tls_cache_entry	*ent;
+	int				 result;
+
+	ent = &utf8_tls_cache[utf8_data_hash(data, size) & UTF8_TLS_CACHE_MASK];
+	if (ent->size == size && memcmp(ent->data, data, size) == 0) {
+		*index = ent->index;
+		return (0);
+	}
 
 	pthread_mutex_lock(&utf8_items_mutex);
 	result = utf8_put_item_locked(data, size, index);
 	pthread_mutex_unlock(&utf8_items_mutex);
+	if (result == 0) {
+		memcpy(ent->data, data, size);
+		ent->size = size;
+		ent->index = *index;
+	}
 	return (result);
 }
 
@@ -528,9 +572,7 @@ utf8_to_data(utf8_char uc, struct utf8_data *ud)
 		ud->data[0] = (uc & 0xff);
 	} else {
 		index = (uc & 0xffffff);
-		pthread_mutex_lock(&utf8_items_mutex);
 		ui = utf8_item_by_index(index);
-		pthread_mutex_unlock(&utf8_items_mutex);
 		/* Published items are immutable and live for the server lifetime. */
 		if (ui == NULL)
 			memset(ud->data, ' ', ud->size);
