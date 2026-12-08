@@ -30,6 +30,7 @@ struct pane_work {
 	uint64_t	 copy_token;
 	u_int		 anchor_x, anchor_y;
 	u_int		 mapped_x, mapped_y;
+	int		 cancelled;
 	int		 trace;
 	uint64_t	 snapshot_ns, snapshot_bytes, snapshot_retains;
 	uint64_t	 queued_ns, started_ns, completed_ns, parse_cpu_ns, taken_ns;
@@ -45,6 +46,7 @@ struct pane_worker {
 	pthread_mutex_t	 mutex;
 	pthread_cond_t	 work;
 	int		 stop;
+	int		 cancel_resize;
 	void		*retired_buffer;
 	struct pane_work *pending;
 	struct pane_work *complete;
@@ -180,12 +182,21 @@ pane_worker_run(void *arg)
 			if (reflow)
 				grid_wrap_position(s->grid, work->anchor_x,
 				    work->anchor_y, &wx, &wy);
+			grid_reflow_cancel_ptr = &worker->cancel_resize;
 			screen_resize_cursor(s, work->sx, work->sy, 1, 0, 0);
-			if (reflow)
+			grid_reflow_cancel_ptr = NULL;
+			if (grid_reflow_cancelled)
+				work->cancelled = 1;
+			else if (reflow)
 				grid_unwrap_position(s->grid,
 				    &work->mapped_x, &work->mapped_y, wx, wy);
-		} else
+		} else {
+			grid_reflow_cancel_ptr = &worker->cancel_resize;
 			screen_resize(&work->screen, work->sx, work->sy, 1);
+			grid_reflow_cancel_ptr = NULL;
+			if (grid_reflow_cancelled)
+				work->cancelled = 1;
+		}
 
 		pthread_mutex_lock(&worker->mutex);
 		worker->complete = work;
@@ -294,6 +305,19 @@ pane_worker_busy(struct pane_worker *worker)
 	return (worker != NULL && worker->busy);
 }
 
+void
+pane_worker_cancel_resize(struct pane_worker *worker)
+{
+	if (worker != NULL)
+		__atomic_store_n(&worker->cancel_resize, 1, __ATOMIC_RELEASE);
+}
+
+int
+pane_worker_cancelled(const struct pane_work *work)
+{
+	return (work != NULL && work->cancelled);
+}
+
 static struct pane_work *
 pane_worker_snapshot(struct screen *src)
 {
@@ -375,6 +399,8 @@ pane_worker_submit(struct pane_worker *worker, struct window_pane *wp,
 		    options_get_number(wp->options, "scroll-on-clear");
 	}
 
+	if (bytes == NULL)
+		__atomic_store_n(&worker->cancel_resize, 0, __ATOMIC_RELAXED);
 	if (trace)
 		work->queued_ns = pane_worker_clock(CLOCK_MONOTONIC);
 	pane_worker_queue(worker, work);
@@ -395,6 +421,7 @@ pane_worker_submit_copy(struct pane_worker *worker, struct screen *src,
 	work->anchor_x = cx;
 	work->anchor_y = cy;
 	work->copy_token = token;
+	__atomic_store_n(&worker->cancel_resize, 0, __ATOMIC_RELAXED);
 	pane_worker_queue(worker, work);
 	return (1);
 }

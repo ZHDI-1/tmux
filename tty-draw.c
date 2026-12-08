@@ -165,6 +165,8 @@ tty_draw_text(struct tty *tty, struct screen *s, u_int px, u_int py, u_int nx,
 	 * Clamp the width to cellsize - note this is not cellused, because
 	 * there may be empty background cells after it (from BCE).
 	 */
+	if (py >= gd->sy)
+		return;
 	gl = grid_get_line(gd, gd->hsize + py);
 	cellsize = gl->cellsize;
 	if (screen_size_x(s) > cellsize)

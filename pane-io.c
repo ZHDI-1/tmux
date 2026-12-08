@@ -33,7 +33,8 @@ struct pane_io {
  pthread_t thread;
  pthread_mutex_t mutex;
  pthread_cond_t space;
- struct event event;
+ struct event event, resize_timer;
+ int resize_timer_armed;
  size_t capacity, slot_capacity, lens[8], slot_off;
  size_t head;
  char head_pad[64];
@@ -403,12 +404,22 @@ pane_io_invalidate(struct window_pane *wp)
   wp->io->revision++;
 }
 
-/* The layout changes now, while expensive width reflow uses a snapshot. */
+static void
+pane_io_resize_timer_cb(__unused int fd, __unused short events, void *arg)
+{
+ struct pane_io *p = arg;
+
+ p->resize_timer_armed = 0;
+ pane_io_notify(p);
+}
+
+/* The layout changes now, while expensive width reflow uses a debounced snapshot. */
 int
 pane_io_resize(struct window_pane *wp)
 {
  struct pane_io *p = wp->io;
  struct screen *s = &wp->base;
+ struct timeval tv = { .tv_sec = 0, .tv_usec = 50000 };
 
  if (p == NULL || !grid_worker_eligible(s->grid) ||
      s->grid->hsize < 4096 || SCREEN_IS_ALTERNATE(s))
@@ -418,8 +429,17 @@ pane_io_resize(struct window_pane *wp)
   return (0);
  if (!pane_io_get_worker(p))
   return (0);
+ if (pane_worker_busy(p->worker) && p->work_type == PANE_WORK_RESIZE)
+  pane_worker_cancel_resize(p->worker);
  p->resize_requested = 1;
- pane_io_notify(p);
+ if (!event_initialized(&p->resize_timer))
+  evtimer_set(&p->resize_timer, pane_io_resize_timer_cb, p);
+ if (evtimer_add(&p->resize_timer, &tv) == 0)
+  p->resize_timer_armed = 1;
+ else {
+  p->resize_timer_armed = 0;
+  pane_io_notify(p);
+ }
  return (1);
 }
 
@@ -436,6 +456,8 @@ pane_io_resize_copy(struct window_pane *wp)
 
  if (p == NULL || !pane_io_get_worker(p))
   return (0);
+ if (pane_worker_busy(p->worker) && p->work_type == PANE_WORK_COPY)
+  pane_worker_cancel_resize(p->worker);
  p->copy_resize_requested = 1;
  pane_io_notify(p);
  return (1);
@@ -448,7 +470,7 @@ pane_io_start_resize(struct pane_io *p)
  struct screen *s = &wp->base;
  u_int old_width = screen_size_x(s);
 
- if (!p->resize_requested)
+ if (!p->resize_requested || p->resize_timer_armed)
   return (0);
  if (old_width == wp->sx && screen_size_y(s) == wp->sy) {
   p->resize_requested = 0;
@@ -524,7 +546,10 @@ pane_io_callback(__unused int fd, __unused short events, void *arg)
   if (work == NULL)
    return; /* Completion will wake us, even if the PTY stopped writing. */
   finished_parse = p->work_type == PANE_WORK_PARSE;
-  if (p->work_type == PANE_WORK_COPY) {
+  if (pane_worker_cancelled(work)) {
+   p->worker_rejected++;
+   pane_worker_reject(work, p->wp, p->job_trace);
+  } else if (p->work_type == PANE_WORK_COPY) {
    if (window_copy_worker_finish(p->wp, work))
     p->worker_copy_resizes++;
    else
@@ -639,7 +664,8 @@ pane_io_callback(__unused int fd, __unused short events, void *arg)
   }
  }
  if (IO_LOAD(&p->head) != IO_LOAD(&p->tail) ||
-     p->resize_requested || p->copy_resize_requested)
+     (p->resize_requested && !p->resize_timer_armed) ||
+     p->copy_resize_requested)
   pane_io_notify(p);
  if (pane_io_finished(p->wp)) {
   window_pane_io_eof(p->wp); /* May destroy p and wp. Do not access either. */
@@ -655,6 +681,10 @@ pane_io_destroy(struct window_pane *wp)
  char *path;
  if (p == NULL) return;
  wp->io = NULL;
+ if (p->resize_timer_armed) {
+  evtimer_del(&p->resize_timer);
+  p->resize_timer_armed = 0;
+ }
  event_del(&p->event);
  pane_io_stop_thread(p);
  pane_worker_destroy(p->worker, p->data);

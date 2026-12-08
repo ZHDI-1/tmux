@@ -883,6 +883,7 @@ struct colour_palette {
 #define GRID_LINE_START_OUTPUT 0x40
 #define GRID_LINE_END_OUTPUT 0x80
 #define GRID_LINE_HYPERLINK 0x100
+#define GRID_LINE_NON_UNIT_WIDTH 0x200
 
 /* All OSC 133 flags. */
 #define GRID_LINE_OSC133_FLAGS \
@@ -1107,6 +1108,8 @@ struct grid_job_metrics {
 	uint64_t wrap_materializations;
 };
 extern __thread struct grid_job_metrics *grid_job_metrics;
+extern __thread const int *grid_reflow_cancel_ptr;
+extern __thread int grid_reflow_cancelled;
 
 /* Virtual cursor in a grid. */
 struct grid_reader {
@@ -4038,6 +4041,8 @@ void		 pane_workers_init(void);
 struct pane_worker *pane_worker_create(struct window_pane *);
 void		 pane_worker_destroy(struct pane_worker *, void *);
 int		 pane_worker_busy(struct pane_worker *);
+void		 pane_worker_cancel_resize(struct pane_worker *);
+int		 pane_worker_cancelled(const struct pane_work *);
 int		 pane_worker_submit(struct pane_worker *, struct window_pane *,
 		     const u_char *, size_t, u_int, u_int, int);
 int		 pane_worker_submit_copy(struct pane_worker *, struct screen *,
