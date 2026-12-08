@@ -28,9 +28,13 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "tmux.h"
+#include "restart-exec.h"
+
+#define CLIENT_ENV_REATTACH_MS	"TMUX_RESTART_REATTACH_MS"
 
 static struct tmuxproc	*client_proc;
 static struct tmuxpeer	*client_peer;
@@ -55,9 +59,16 @@ static char		*client_exitmessage;
 static const char	*client_execshell;
 static const char	*client_execcmd;
 static int		 client_attached;
+static uint32_t		 client_restart_sid;
+static uint64_t		 client_restart_flags;
+static uint32_t		 client_restart_timeout_ms;
+static char		*client_restart_sname;
+static char		*client_restart_target;
+static uint32_t		 client_reattach_wait_ms;
 static struct client_files client_files = RB_INITIALIZER(&client_files);
 
 static __dead void	 client_exec(const char *,const char *);
+static void		 client_try_exec_reattach(void);
 static int		 client_get_lock(char *);
 static int		 client_connect(struct event_base *, const char *,
 			     uint64_t);
@@ -108,6 +119,8 @@ client_connect(struct event_base *base, const char *path, uint64_t flags)
 	size_t			size;
 	int			fd, lockfd = -1, locked = 0;
 	char		       *lockfile = NULL;
+	uint64_t		deadline = 0;
+	u_int			backoff_ms = 15;
 
 	memset(&sa, 0, sizeof sa);
 	sa.sun_family = AF_UNIX;
@@ -117,6 +130,8 @@ client_connect(struct event_base *base, const char *path, uint64_t flags)
 		return (-1);
 	}
 	log_debug("socket is %s", path);
+	if ((flags & CLIENT_NOSTARTSERVER) && client_reattach_wait_ms != 0)
+		deadline = get_timer() + client_reattach_wait_ms;
 
 retry:
 	if ((fd = socket(AF_UNIX, SOCK_STREAM, 0)) == -1)
@@ -125,6 +140,19 @@ retry:
 	log_debug("trying connect");
 	if (connect(fd, (struct sockaddr *)&sa, sizeof sa) == -1) {
 		log_debug("connect failed: %s", strerror(errno));
+		if (deadline != 0 &&
+		    (errno == ECONNREFUSED || errno == ENOENT ||
+		    errno == EAGAIN) && get_timer() < deadline) {
+			struct timespec	ts;
+
+			close(fd);
+			ts.tv_sec = backoff_ms / 1000;
+			ts.tv_nsec = (long)(backoff_ms % 1000) * 1000000L;
+			nanosleep(&ts, NULL);
+			if (backoff_ms < 100)
+				backoff_ms = backoff_ms < 50 ? 30 : 100;
+			goto retry;
+		}
 		if (errno != ECONNREFUSED && errno != ENOENT)
 			goto failed;
 		if (flags & CLIENT_NOSTARTSERVER)
@@ -235,7 +263,7 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 	struct cmd_parse_result	*pr;
 	struct msg_command	*data;
 	int			 fd, i;
-	const char		*ttynam, *termname, *cwd;
+	const char		*ttynam, *termname, *cwd, *reattach_env;
 	pid_t			 ppid;
 	enum msgtype		 msg;
 	struct termios		 tio, saved_tio;
@@ -243,6 +271,16 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 	char			**caps = NULL, *cause;
 	u_int			 ncaps = 0;
 	struct args_value	*values;
+
+	if ((reattach_env = getenv(CLIENT_ENV_REATTACH_MS)) != NULL) {
+		const char	*errstr;
+		long long	 ms;
+
+		ms = strtonum(reattach_env, 1, 60000, &errstr);
+		if (errstr == NULL)
+			client_reattach_wait_ms = (uint32_t)ms;
+		unsetenv(CLIENT_ENV_REATTACH_MS);
+	}
 
 	/* Set up the initial command. */
 	if (shell_command != NULL) {
@@ -275,8 +313,11 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 	client_proc = proc_start("client");
 	proc_set_signals(client_proc, client_signal);
 
-	/* Save the flags. */
+	/* Save the flags and advertise auto-reattach for interactive tty. */
 	client_flags = flags|CLIENT_WRITE_ACK;
+	if (isatty(STDIN_FILENO) &&
+	    !(flags & (CLIENT_CONTROL|CLIENT_CONTROLCONTROL)))
+		client_flags |= CLIENT_CAP_RESTART_REATTACH;
 	log_debug("flags are %#llx", (unsigned long long)client_flags);
 
 	/* Initialize the client socket and start the server. */
@@ -397,8 +438,81 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 	} else if (msg == MSG_SHELL)
 		proc_send(client_peer, msg, -1, NULL, 0);
 
-	/* Start main loop. */
-	proc_loop(client_proc, NULL);
+	/* Start main loop (loops only on in-process fallback reattach). */
+	for (;;) {
+		proc_loop(client_proc, NULL);
+
+		if (client_exittype != MSG_RESTARTING)
+			break;
+
+		/* Decision 1-A: execv into upgraded client binary if valid. */
+		client_try_exec_reattach();
+
+		/* Fallback: in-process reconnect without starting a server. */
+		log_debug("execv reattach unavailable, falling back in-process");
+		if (client_peer != NULL) {
+			proc_remove_peer(client_peer);
+			client_peer = NULL;
+		}
+		proc_reset_exit(client_proc);
+		client_attached = 0;
+		client_exitflag = 0;
+		client_exitval = 0;
+		client_exitreason = CLIENT_EXIT_NONE;
+		client_exittype = 0;
+		client_reattach_wait_ms = client_restart_timeout_ms != 0 ?
+		    client_restart_timeout_ms : 10000;
+
+		fd = client_connect(base, socket_path, CLIENT_NOSTARTSERVER);
+		if (fd == -1) {
+			fprintf(stderr,
+			    "[server restart reattach failed: %s]\n",
+			    strerror(errno));
+			client_exitval = 1;
+			break;
+		}
+		client_peer = proc_add_peer(client_proc, fd, client_dispatch,
+		    NULL);
+
+		caps = NULL;
+		ncaps = 0;
+		if (isatty(STDIN_FILENO) && *termname != '\0')
+			tty_term_read_list(termname, STDIN_FILENO, &caps,
+			    &ncaps, &cause);
+		client_flags = (flags & ~CLIENT_STARTSERVER) |
+		    CLIENT_WRITE_ACK | CLIENT_CAP_RESTART_REATTACH |
+		    client_restart_flags;
+		client_send_identify(ttynam, termname, caps, ncaps, cwd, feat);
+		tty_term_free_list(caps, ncaps);
+		proc_flush_peer(client_peer);
+
+		{
+			char	*rargv[8];
+			char	 sidbuf[32];
+			int	 rargc = 0;
+
+			xsnprintf(sidbuf, sizeof sidbuf, "$%u",
+			    client_restart_sid);
+			rargv[rargc++] = (char *)"attach-session";
+			rargv[rargc++] = (char *)"-t";
+			rargv[rargc++] = sidbuf;
+			if (client_restart_flags & CLIENT_READONLY)
+				rargv[rargc++] = (char *)"-r";
+			if (client_restart_flags & CLIENT_IGNORESIZE) {
+				rargv[rargc++] = (char *)"-f";
+				rargv[rargc++] = (char *)"ignore-size";
+			}
+			size = 0;
+			for (i = 0; i < rargc; i++)
+				size += strlen(rargv[i]) + 1;
+			data = xmalloc(sizeof *data + size);
+			data->argc = rargc;
+			cmd_pack_argv(rargc, rargv, (char *)(data + 1), size);
+			size += sizeof *data;
+			proc_send(client_peer, MSG_COMMAND, -1, data, size);
+			free(data);
+		}
+	}
 
 	/* Run command if user requested exec, instead of exiting. */
 	if (client_exittype == MSG_EXEC) {
@@ -486,6 +600,66 @@ client_send_identify(const char *ttynam, const char *termname, char **caps,
 	}
 
 	proc_send(client_peer, MSG_IDENTIFY_DONE, -1, NULL, 0);
+}
+
+/* Attempt to execv() into the replacement client binary for seamless reattach. */
+static void
+client_try_exec_reattach(void)
+{
+	const char	*target;
+	char		*argv[16];
+	char		 sidbuf[32], msbuf[32];
+	int		 argc = 0;
+
+	target = (client_restart_target != NULL &&
+	    *client_restart_target != '\0' &&
+	    access(client_restart_target, X_OK) == 0) ?
+	    client_restart_target : restart_exec_default_binary_path();
+	if (target == NULL || *target == '\0' || access(target, X_OK) != 0)
+		return;
+
+	xsnprintf(sidbuf, sizeof sidbuf, "$%u", client_restart_sid);
+	xsnprintf(msbuf, sizeof msbuf, "%u",
+	    client_restart_timeout_ms != 0 ? client_restart_timeout_ms : 10000);
+	setenv(CLIENT_ENV_REATTACH_MS, msbuf, 1);
+
+	argv[argc++] = (char *)target;
+	argv[argc++] = (char *)"-N";
+	if (client_restart_flags & CLIENT_UTF8)
+		argv[argc++] = (char *)"-u";
+	if (socket_path != NULL) {
+		argv[argc++] = (char *)"-S";
+		argv[argc++] = (char *)socket_path;
+	}
+	argv[argc++] = (char *)"attach-session";
+	argv[argc++] = (char *)"-t";
+	argv[argc++] = sidbuf;
+	if (client_restart_flags & CLIENT_READONLY)
+		argv[argc++] = (char *)"-r";
+	if (client_restart_flags & CLIENT_IGNORESIZE) {
+		argv[argc++] = (char *)"-f";
+		argv[argc++] = (char *)"ignore-size";
+	}
+	argv[argc] = NULL;
+
+	/*
+	 * Note: only close extra fds and reset signals right before execv;
+	 * if execv somehow fails we return cleanly and fall back in-process.
+	 */
+	log_debug("%s: execv %s attach-session -t %s", __func__, target,
+	    sidbuf);
+	if (client_peer != NULL) {
+		proc_remove_peer(client_peer);
+		client_peer = NULL;
+	}
+	proc_clear_signals(client_proc, 1);
+	setblocking(STDIN_FILENO, 1);
+	setblocking(STDOUT_FILENO, 1);
+	setblocking(STDERR_FILENO, 1);
+	log_close();
+	execv(target, argv);
+	log_open("client");
+	proc_set_signals(client_proc, client_signal);
 }
 
 /* Run command in shell; used for -c. */
@@ -752,6 +926,37 @@ client_dispatch_attached(struct imsg *imsg)
 			client_exitreason = CLIENT_EXIT_DETACHED;
 		proc_send(client_peer, MSG_EXITING, -1, NULL, 0);
 		break;
+	case MSG_RESTARTING: {
+		struct msg_restarting	 mr;
+		const char		*p, *end, *sname, *tpath = "";
+		size_t			 slen;
+
+		if ((size_t)datalen < sizeof mr + 2 || data[datalen - 1] != '\0')
+			fatalx("bad MSG_RESTARTING payload");
+		memcpy(&mr, data, sizeof mr);
+		p = data + sizeof mr;
+		end = data + datalen;
+		sname = p;
+		slen = strnlen(sname, (size_t)(end - p));
+		if (p + slen >= end)
+			fatalx("bad MSG_RESTARTING session name");
+		p += slen + 1;
+		if (p < end)
+			tpath = p;
+
+		client_restart_sid = mr.session_id;
+		client_restart_flags = mr.reattach_flags;
+		client_restart_timeout_ms = mr.timeout_ms;
+		free(client_restart_sname);
+		client_restart_sname = xstrdup(sname);
+		free(client_restart_target);
+		client_restart_target = xstrdup(tpath);
+
+		client_exittype = MSG_RESTARTING;
+		client_exitflag = 1;
+		proc_send(client_peer, MSG_EXITING, -1, NULL, 0);
+		break;
+	}
 	case MSG_EXEC:
 		if (datalen == 0 || data[datalen - 1] != '\0' ||
 		    strlen(data) + 1 == (size_t)datalen)

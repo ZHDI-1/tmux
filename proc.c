@@ -246,6 +246,12 @@ proc_exit(struct tmuxproc *tp)
 }
 
 void
+proc_reset_exit(struct tmuxproc *tp)
+{
+	tp->exit = 0;
+}
+
+void
 proc_set_signals(struct tmuxproc *tp, void (*signalcb)(int))
 {
 	struct sigaction	sa;
