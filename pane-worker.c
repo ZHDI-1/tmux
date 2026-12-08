@@ -17,7 +17,13 @@
 
 #include "tmux.h"
 
+struct pane_retired_grid {
+	struct grid			*grid;
+	struct pane_retired_grid	*next;
+};
+
 struct pane_work {
+	struct pane_worker *worker;
 	struct screen	 screen;
 	struct input_ctx *input;
 	const u_char	*bytes; /* Borrowed from the held gather slot. */
@@ -48,6 +54,7 @@ struct pane_worker {
 	int		 stop;
 	int		 cancel_resize;
 	void		*retired_buffer;
+	struct pane_retired_grid *retired_grids;
 	struct pane_work *pending;
 	struct pane_work *complete;
 };
@@ -117,11 +124,54 @@ pane_worker_record(struct pane_work *work, FILE *f, int accepted)
 	    m->branch_allocations, m->wrap_materializations);
 }
 
+static int
+pane_worker_retire_grid(struct pane_worker *worker, struct grid *gd)
+{
+	struct pane_retired_grid *node;
+
+	if (worker == NULL || gd == NULL || gd->hsize < 4096 ||
+	    gd->sized_text != NULL)
+		return (0);
+#ifdef ENABLE_IMAGES
+	if (gd->images != NULL)
+		return (0);
+#endif
+	node = xmalloc(sizeof *node);
+	node->grid = gd;
+	pthread_mutex_lock(&worker->mutex);
+	if (worker->stop) {
+		pthread_mutex_unlock(&worker->mutex);
+		free(node);
+		return (0);
+	}
+	node->next = worker->retired_grids;
+	worker->retired_grids = node;
+	pthread_cond_signal(&worker->work);
+	pthread_mutex_unlock(&worker->mutex);
+	return (1);
+}
+
+static void
+pane_worker_drain_retired(struct pane_retired_grid *list)
+{
+	struct pane_retired_grid *next;
+
+	while (list != NULL) {
+		next = list->next;
+		grid_destroy(list->grid);
+		free(list);
+		list = next;
+	}
+}
+
 void
 pane_worker_reject(struct pane_work *work, struct window_pane *wp, FILE *trace)
 {
 	if (work->input != NULL)
 		grid_rows_return_tail(wp->base.grid, work->screen.grid);
+	else if (work->screen.grid != NULL &&
+	    pane_worker_retire_grid(work->worker, work->screen.grid))
+		work->screen.grid = NULL;
 	pane_worker_record(work, trace, 0);
 	pane_worker_discard(work);
 }
@@ -141,6 +191,7 @@ pane_worker_run(void *arg)
 {
 	struct pane_worker *worker = arg;
 	struct pane_work *work;
+	struct pane_retired_grid *retired;
 	uint64_t cpu = 0;
 
 	pane_worker_thread = 1;
@@ -149,13 +200,26 @@ pane_worker_run(void *arg)
 #endif
 	pthread_mutex_lock(&worker->mutex);
 	for (;;) {
-		while (!worker->stop && worker->pending == NULL)
+		while (!worker->stop && worker->pending == NULL &&
+		    worker->retired_grids == NULL)
 			pthread_cond_wait(&worker->work, &worker->mutex);
 		if (worker->stop)
 			break;
 		work = worker->pending;
-		worker->pending = NULL;
-		pthread_mutex_unlock(&worker->mutex);
+		if (work != NULL) {
+			worker->pending = NULL;
+			pthread_mutex_unlock(&worker->mutex);
+		} else {
+			retired = worker->retired_grids;
+			worker->retired_grids = NULL;
+			pthread_mutex_unlock(&worker->mutex);
+			pane_worker_drain_retired(retired);
+			while (grid_rows_reclaim(64))
+				;
+			xpool_worker_drain();
+			pthread_mutex_lock(&worker->mutex);
+			continue;
+		}
 
 		pane_worker_time = work->time;
 		if (work->input != NULL) {
@@ -211,9 +275,12 @@ pane_worker_run(void *arg)
 		pthread_mutex_lock(&worker->mutex);
 	}
 
+	retired = worker->retired_grids;
+	worker->retired_grids = NULL;
 	pthread_mutex_unlock(&worker->mutex);
 	pane_worker_discard(worker->pending);
 	pane_worker_discard(worker->complete);
+	pane_worker_drain_retired(retired);
 	free(worker->retired_buffer);
 	while (grid_rows_reclaim(64))
 		;
@@ -349,6 +416,7 @@ pane_worker_snapshot(struct screen *src)
 static void
 pane_worker_queue(struct pane_worker *worker, struct pane_work *work)
 {
+	work->worker = worker;
 	worker->busy = 1;
 	pthread_mutex_lock(&worker->mutex);
 	worker->pending = work;
@@ -452,13 +520,15 @@ pane_worker_take(struct pane_worker *worker)
 }
 
 static void
-pane_worker_swap_screen(struct screen *dst, struct screen *src)
+pane_worker_swap_screen(struct pane_worker *worker, struct screen *dst,
+    struct screen *src, int async_retire)
 {
 	if (dst->write_list != NULL &&
 	    (screen_size_x(src) != screen_size_x(dst) ||
 	    screen_size_y(src) != screen_size_y(dst)))
 		screen_write_free_list(dst);
-	grid_destroy(dst->grid);
+	if (!async_retire || !pane_worker_retire_grid(worker, dst->grid))
+		grid_destroy(dst->grid);
 	dst->grid = src->grid;
 	src->grid = NULL;
 	dst->cx = src->cx;
@@ -484,7 +554,7 @@ pane_worker_apply_copy(struct pane_work *work, struct screen *dst,
 		grid_wrap_position(dst->grid, *cx, *cy, &wx, &wy);
 		grid_unwrap_position(work->screen.grid, cx, cy, wx, wy);
 	}
-	pane_worker_swap_screen(dst, &work->screen);
+	pane_worker_swap_screen(work->worker, dst, &work->screen, 1);
 	pane_worker_discard(work);
 }
 
@@ -497,7 +567,8 @@ pane_worker_apply(struct pane_work *work, struct window_pane *wp, FILE *trace)
 	u_int previous = dst->grid->scroll_added;
 
 	if (work->input == NULL || used != 0) {
-		pane_worker_swap_screen(dst, &work->screen);
+		pane_worker_swap_screen(work->worker, dst, &work->screen,
+		    work->input == NULL);
 
 		if (work->input != NULL) {
 			input_worker_commit(wp, work->input);

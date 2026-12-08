@@ -2078,9 +2078,22 @@ static void
 grid_reflow_retain(struct grid_reflow *rf, struct grid_line *dst,
     const struct grid_line *src)
 {
-	if (src == &rf->pending)
-		grid_copy_line_data(dst, src);
-	else
+	if (src == &rf->pending) {
+		*dst = *src;
+		dst->shared = 0;
+		dst->job_flags = 0;
+		if (src->cellsize != 0) {
+			dst->celldata = xpool_reallocarray_private(NULL,
+			    src->cellsize, sizeof *dst->celldata);
+			memcpy(dst->celldata, src->celldata,
+			    src->cellsize * sizeof *dst->celldata);
+		} else
+			dst->celldata = NULL;
+		if (src->extddata != NULL) {
+			xpool_retain(src->extddata);
+			dst->shared |= GRID_SHARE_EXTD;
+		}
+	} else
 		grid_retain_line(dst, src);
 }
 
@@ -2158,22 +2171,25 @@ grid_reflow_cells(struct grid *target, struct grid_line *dst,
 		return;
 	}
 	sc = src->celldata + start;
-	for (i = 0; i < n; i++) {
-		if ((sc[i].flags & GRID_FLAG_EXTENDED) &&
-		    sc[i].offset < src->extdsize)
-			need_extd++;
-	}
-	if (need_extd != 0) {
-		if (need_extd > UINT_MAX - dst->extdsize)
-			fatalx("too many extended cells");
-		space = grid_extended_capacity(dst->extdallocated,
-		    dst->extdsize + need_extd);
-		if (space > dst->extdallocated) {
-			dst->extddata = xpool_reallocarray_private(
-			    dst->extddata, space, sizeof *dst->extddata);
-			dst->extdallocated = space;
+	if (n > dst->extdallocated - dst->extdsize) {
+		for (i = 0; i < n; i++) {
+			if ((sc[i].flags & GRID_FLAG_EXTENDED) &&
+			    sc[i].offset < src->extdsize)
+				need_extd++;
 		}
-		dst->flags |= GRID_LINE_EXTENDED;
+		if (need_extd != 0) {
+			if (need_extd > UINT_MAX - dst->extdsize)
+				fatalx("too many extended cells");
+			space = grid_extended_capacity(dst->extdallocated,
+			    dst->extdsize + need_extd);
+			if (space > dst->extdallocated) {
+				dst->extddata = xpool_reallocarray_private(
+				    dst->extddata, space,
+				    sizeof *dst->extddata);
+				dst->extdallocated = space;
+			}
+			dst->flags |= GRID_LINE_EXTENDED;
+		}
 	}
 	for (i = 0; i < n; i++, to++) {
 		if (~sc[i].flags & GRID_FLAG_EXTENDED) {
@@ -2189,6 +2205,7 @@ grid_reflow_cells(struct grid *target, struct grid_line *dst,
 			de->flags &= ~GRID_FLAG_CLEARED;
 			to->offset = off;
 			to->flags = de->flags | GRID_FLAG_EXTENDED;
+			dst->flags |= GRID_LINE_EXTENDED;
 			if (de->link != 0)
 				dst->flags |= GRID_LINE_HYPERLINK;
 		}
@@ -2387,6 +2404,11 @@ grid_reflow_split(struct grid_reflow *rf, const struct grid_line *src,
 		if (line != NULL)
 			text_sizing_reflow_copy(target, 0, grid_reflow_count(rf),
 			    line, offset + start, n);
+		if (start + n == src->cellused && width < target->sx &&
+		    (src->flags & GRID_LINE_WRAPPED)) {
+			/* Pre-size celldata for the immediate grid_reflow_join(). */
+			grid_reflow_reserve(target, &dst, target->sx);
+		}
 		grid_reflow_cells(target, &dst, src, start, n);
 		start += n;
 		lines++;
@@ -2479,6 +2501,10 @@ grid_reflow(struct grid *gd, u_int sx)
 				if (at == 0 && width + w > sx) {
 					at = i;
 					over = 1;
+					width += w;
+					if (i > 0)
+						break;
+					continue;
 				}
 				width += w;
 			}
