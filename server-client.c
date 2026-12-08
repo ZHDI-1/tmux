@@ -28,6 +28,7 @@
 #include <unistd.h>
 
 #include "tmux.h"
+#include "restart-staging.h"
 
 static void	server_client_free(int, short, void *);
 static void	server_client_check_pane_resize(struct window_pane *);
@@ -382,6 +383,7 @@ server_client_set_session(struct client *c, struct session *s)
 	if (old != NULL && old->curw != NULL)
 		window_update_focus(old->curw->window);
 	if (s != NULL) {
+		server_restart_note_client_attached();
 		s->curw->window->latest = c;
 		recalculate_sizes();
 		window_update_focus(s->curw->window);
@@ -1933,6 +1935,16 @@ server_client_handle_key_after(struct client *c, struct key_event *event,
 	return (server_client_handle_key0(c, event, after, next, 0));
 }
 
+/* Drain exiting clients during committed server restart without touching panes. */
+void
+server_client_exit_loop(void)
+{
+	struct client	*c, *c1;
+
+	TAILQ_FOREACH_SAFE(c, &clients, entry, c1)
+		server_client_check_exit(c, 0);
+}
+
 /* Client functions that need to happen every loop. */
 void
 server_client_loop(void)
@@ -2484,6 +2496,31 @@ server_client_check_exit(struct client *c, int force)
 	case CLIENT_EXIT_DETACH:
 		proc_send(c->peer, c->exit_msgtype, -1, name, strlen(name) + 1);
 		break;
+	case CLIENT_EXIT_RESTART: {
+		struct msg_restarting	 mr;
+		const char		*sname = name != NULL ? name : "";
+		const char		*tpath = server_restart_target_path();
+		size_t			 slen, plen;
+
+		if (tpath == NULL)
+			tpath = "";
+		slen = strlen(sname) + 1;
+		plen = strlen(tpath) + 1;
+		memset(&mr, 0, sizeof mr);
+		mr.session_id = c->exit_session_id;
+		mr.generation = server_restart_generation() + 1;
+		mr.reattach_flags = c->flags &
+		    (CLIENT_READONLY|CLIENT_IGNORESIZE|CLIENT_UTF8);
+		mr.timeout_ms = 10000;
+		size = sizeof mr + slen + plen;
+		data = xmalloc(size);
+		memcpy(data, &mr, sizeof mr);
+		memcpy(data + sizeof mr, sname, slen);
+		memcpy(data + sizeof mr + slen, tpath, plen);
+		proc_send(c->peer, MSG_RESTARTING, -1, data, size);
+		free(data);
+		break;
+	}
 	}
 }
 

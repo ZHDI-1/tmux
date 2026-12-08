@@ -22,6 +22,7 @@
 #include <string.h>
 
 #include "tmux.h"
+#include "restart-staging.h"
 
 /*
  * Grid data. This is the basic data structure that represents what is shown on
@@ -2792,4 +2793,65 @@ grid_cell_attr_string(int attr)
 		return ("NONE");
 	s[strlen(s) - 1] = '\0';
 	return (s);
+}
+
+/*
+ * Firewall 2 restore helper: populate one history or viewport line using
+ * grid.c's own xpool/radix primitives without leaking internals to codecs.
+ */
+void
+grid_restore_line(struct grid *gd, int is_history, u_int vp_y,
+    const struct grid_cell *cells, u_int ncells, u_int cellused,
+    u_short rflags, u_int rtime, const struct osc133_data *osc)
+{
+	struct grid_line	 gl;
+	struct grid_line	*dst;
+	u_int			 x;
+
+	memset(&gl, 0, sizeof gl);
+	gl.time = rtime;
+	gl.flags = rflags & ~(GRID_LINE_EXTENDED|GRID_LINE_HYPERLINK|
+	    GRID_LINE_NON_UNIT_WIDTH);
+	if (osc != NULL)
+		gl.osc133_data = *osc;
+
+	if (ncells != 0) {
+		gl.celldata = xpool_reallocarray_private(NULL, ncells,
+		    sizeof *gl.celldata);
+		gl.cellsize = (u_short)ncells;
+		gl.cellused = (u_short)(cellused <= ncells ? cellused : ncells);
+		for (x = 0; x < ncells; x++) {
+			struct grid_cell_entry	*gce = &gl.celldata[x];
+			const struct grid_cell	*gc = &cells[x];
+
+			gce->flags = 0;
+			if (grid_need_extended_cell(gce, gc)) {
+				grid_extended_cell(&gl, gce, gc);
+			} else if (gc->flags & GRID_FLAG_PADDING) {
+				gce->flags = GRID_FLAG_PADDING;
+				gce->data.attr = 0;
+				gce->data.fg = 8;
+				gce->data.bg = 8;
+				gce->data.data = '!';
+				gl.flags |= GRID_LINE_NON_UNIT_WIDTH;
+			} else {
+				grid_store_cell(gce, gc, gc->data.size > 0 ?
+				    gc->data.data[0] : ' ');
+				if (gc->flags & GRID_FLAG_CLEARED)
+					gce->flags |= GRID_FLAG_CLEARED;
+				if (gc->data.width != 1)
+					gl.flags |= GRID_LINE_NON_UNIT_WIDTH;
+			}
+		}
+	}
+
+	if (is_history) {
+		grid_rows_append(gd, &gl);
+	} else {
+		if (vp_y >= gd->sy)
+			fatalx("grid_restore_line viewport y out of range");
+		dst = &gd->viewport[vp_y];
+		grid_release_line(dst);
+		*dst = gl;
+	}
 }

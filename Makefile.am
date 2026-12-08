@@ -139,6 +139,7 @@ dist_tmux_SOURCES = \
 	cmd-resize-window.c \
 	cmd-respawn-pane.c \
 	cmd-respawn-window.c \
+	cmd-restart-server.c \
 	cmd-rotate-window.c \
 	cmd-run-shell.c \
 	cmd-save-buffer.c \
@@ -201,12 +202,22 @@ dist_tmux_SOURCES = \
 	prompt.c \
 	regsub.c \
 	resize.c \
+	restart-apply.c \
+	restart-codec-core.c \
+	restart-codec-ext.c \
+	restart-codec-grid.c \
+	restart-exec.c \
+	restart-exec.h \
+	restart-format.c \
+	restart-format.h \
+	restart-staging.h \
 	screen-redraw.c \
 	screen-write.c \
 	screen.c \
 	server-acl.c \
 	server-client.c \
 	server-fn.c \
+	server-restart.c \
 	server.c \
 	session.c \
 	sort.c \

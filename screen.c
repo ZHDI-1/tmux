@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include "tmux.h"
+#include "restart-staging.h"
 
 /* Selected area in screen. */
 struct screen_sel {
@@ -861,4 +862,45 @@ screen_print(struct screen *s, int line)
 out:
 	buf[last] = '\0';
 	return (buf);
+}
+
+void
+screen_titles_copy_out(const struct screen *s, char ***out, size_t *out_count)
+{
+	struct screen_title_entry	*te;
+	size_t				 count = 0, idx = 0;
+	char				**arr = NULL;
+
+	*out = NULL;
+	*out_count = 0;
+	if (s->titles == NULL)
+		return;
+	TAILQ_FOREACH(te, s->titles, entry)
+		count++;
+	if (count == 0)
+		return;
+	arr = xcalloc(count, sizeof *arr);
+	TAILQ_FOREACH(te, s->titles, entry)
+		arr[idx++] = xstrdup(te->text);
+	*out = arr;
+	*out_count = count;
+}
+
+void
+screen_titles_restore(struct screen *s, char *const *titles, size_t count)
+{
+	struct screen_title_entry	*te;
+	size_t				 i;
+
+	screen_free_titles(s);
+	if (count == 0)
+		return;
+	s->titles = xcalloc(1, sizeof *s->titles);
+	TAILQ_INIT(s->titles);
+	for (i = 0; i < count; i++) {
+		te = xcalloc(1, sizeof *te);
+		te->text = xstrdup(titles[i]);
+		TAILQ_INSERT_TAIL(s->titles, te, entry);
+		s->ntitles++;
+	}
 }

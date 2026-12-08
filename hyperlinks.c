@@ -24,6 +24,7 @@
 #include <string.h>
 
 #include "tmux.h"
+#include "restart-staging.h"
 
 /*
  * OSC 8 hyperlinks, described at:
@@ -342,4 +343,27 @@ hyperlinks_free(struct hyperlinks *hl)
 	pthread_mutex_unlock(&hyperlinks_mutex);
 	if (drop)
 		free(hl);
+}
+
+int
+hyperlinks_get_entry(struct hyperlinks *hl, u_int inner,
+    const char **internal_id, const char **uri)
+{
+	struct hyperlinks_uri	find, *hlu;
+	int			found = 0;
+
+	if (hl == NULL || inner == 0)
+		return (0);
+	find.inner = inner;
+	pthread_mutex_lock(&hyperlinks_mutex);
+	hlu = RB_FIND(hyperlinks_by_inner_tree, &hl->by_inner, &find);
+	if (hlu != NULL) {
+		if (internal_id != NULL)
+			*internal_id = hlu->internal_id;
+		if (uri != NULL)
+			*uri = hlu->uri;
+		found = 1;
+	}
+	pthread_mutex_unlock(&hyperlinks_mutex);
+	return (found);
 }

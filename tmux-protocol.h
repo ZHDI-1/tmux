@@ -59,6 +59,7 @@ enum msgtype {
 	MSG_WAKEUP,
 	MSG_EXEC,
 	MSG_FLAGS,
+	MSG_RESTARTING,
 
 	MSG_READ_OPEN = 300,
 	MSG_READ,
@@ -79,6 +80,14 @@ enum msgtype {
 struct msg_command {
 	int	argc;
 }; /* followed by packed argv */
+
+struct msg_restarting {
+	uint32_t	session_id;
+	uint32_t	generation;
+	uint64_t	reattach_flags;
+	uint32_t	timeout_ms;
+	uint32_t	reserved;
+}; /* followed by session_name\0 and optional target_binary_path\0 */
 
 struct msg_read_open {
 	int	stream;

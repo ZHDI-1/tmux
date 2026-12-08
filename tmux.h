@@ -2522,6 +2522,7 @@ struct client {
 #define CLIENT_NO_DETACH_ON_DESTROY 0x8000000000ULL
 #define CLIENT_CONTROL_DISCARD 0x10000000000ULL
 #define CLIENT_SIDESTATUSOFF 0x20000000000ULL
+#define CLIENT_CAP_RESTART_REATTACH 0x1000000000000000ULL
 #define CLIENT_ALLREDRAWFLAGS		\
 	(CLIENT_REDRAWWINDOW|		\
 	 CLIENT_REDRAWSTATUS|		\
@@ -2544,10 +2545,12 @@ struct client {
 	enum {
 		CLIENT_EXIT_RETURN,
 		CLIENT_EXIT_SHUTDOWN,
-		CLIENT_EXIT_DETACH
+		CLIENT_EXIT_DETACH,
+		CLIENT_EXIT_RESTART
 	}			 exit_type;
 	enum msgtype		 exit_msgtype;
 	char			*exit_session;
+	u_int			 exit_session_id;
 	char			*exit_message;
 
 	struct key_table	*keytable;
@@ -3553,6 +3556,7 @@ void	 server_client_suspend(struct client *);
 void	 server_client_detach(struct client *, enum msgtype);
 void	 server_client_exec(struct client *, const char *);
 void	 server_client_loop(void);
+void	 server_client_exit_loop(void);
 const char *server_client_get_cwd(struct client *, struct session *);
 void	 server_client_set_flags(struct client *, const char *);
 void	 server_client_size_changed(struct client *, u_int, u_int);

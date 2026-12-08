@@ -36,6 +36,8 @@
 
 #include "tmux.h"
 #include "pane-runtime.h"
+#include "restart-exec.h"
+#include "restart-staging.h"
 
 /*
  * Main server functions.
@@ -179,11 +181,14 @@ int
 server_start(struct tmuxproc *client, uint64_t flags, struct event_base *base,
     int lockfd, char *lockfile)
 {
-	int		 fd;
-	sigset_t	 set, oldset;
-	struct client	*c = NULL;
-	char		*cause = NULL;
-	struct timeval	 tv = { .tv_sec = 3600 };
+	int					 fd;
+	sigset_t				 set, oldset;
+	struct client				*c = NULL;
+	char					*cause = NULL;
+	struct timeval				 tv = { .tv_sec = 3600 };
+	const struct restart_transport_ops	*rtr = restart_exec_get_ops();
+	struct restart_activation		*act = NULL;
+	int					 restored = 0;
 
 	sigfillset(&set);
 	sigprocmask(SIG_BLOCK, &set, &oldset);
@@ -194,7 +199,8 @@ server_start(struct tmuxproc *client, uint64_t flags, struct event_base *base,
 			return (fd);
 		}
 	}
-	proc_clear_signals(client, 0);
+	if (client != NULL)
+		proc_clear_signals(client, 0);
 	server_client_flags = flags;
 
 	if (event_reinit(base) != 0)
@@ -223,20 +229,39 @@ server_start(struct tmuxproc *client, uint64_t flags, struct event_base *base,
 	TAILQ_INIT(&message_log);
 	gettimeofday(&start_time, NULL);
 
-#ifdef HAVE_KEYCTL
-	fork_session_keyring();
-#endif
+	server_acl_init();
 
 #ifdef HAVE_SYSTEMD
-	server_fd = systemd_create_socket(flags, &cause);
-#else
-	server_fd = server_create_socket(flags, &cause);
+	if (!restart_exec_activated())
+		server_fd = systemd_create_socket(flags, &cause);
+	else
 #endif
+	if (rtr->detect_activation(flags, &act, &server_fd, &cause) == 0 &&
+	    act != NULL && act->kind == RESTART_ACT_RESTORE) {
+		restored = 1;
+		if (server_restart_restore(act, &cause) != 0) {
+			restart_activation_free(act);
+			fprintf(stderr,
+			    "tmux live upgrade restore failed: %s\n",
+			    cause != NULL ? cause : "unknown error");
+			exit(1);
+		}
+		act = NULL;
+	} else if (act != NULL) {
+		restart_activation_free(act);
+		act = NULL;
+	}
+
+#ifdef HAVE_KEYCTL
+	if (!restored)
+		fork_session_keyring();
+#endif
+
 	if (server_fd != -1)
 		server_update_socket();
 	if (~flags & CLIENT_NOFORK)
 		c = server_client_create(fd);
-	else
+	else if (!restored)
 		options_set_number(global_options, "exit-empty", 0);
 
 	if (lockfd >= 0) {
@@ -259,10 +284,19 @@ server_start(struct tmuxproc *client, uint64_t flags, struct event_base *base,
 	evtimer_set(&server_ev_tidy, server_tidy_event, NULL);
 	evtimer_add(&server_ev_tidy, &tv);
 
-	server_acl_init();
-
 	server_add_accept(0);
-	proc_loop(server_proc, server_loop);
+	for (;;) {
+		proc_loop(server_proc, server_loop);
+		if (!server_restart_is_committed())
+			break;
+		if (server_restart_exec_finish(server_fd, &cause) == 0)
+			break;
+		server_add_message("restart-server failed: %s",
+		    cause != NULL ? cause : "exec error");
+		free(cause);
+		cause = NULL;
+		server_restart_resume_after_exec_fail();
+	}
 
 	job_kill_all();
 	prompt_save_history();
@@ -421,6 +455,11 @@ server_loop(void)
 
 	current_time = time(NULL);
 
+	if (server_restart_is_committed()) {
+		server_client_exit_loop();
+		return (TAILQ_EMPTY(&clients));
+	}
+
 	do {
 		items = cmdq_next(NULL);
 		TAILQ_FOREACH(c, &clients, entry) {
@@ -436,6 +475,9 @@ server_loop(void)
 		evtimer_set(&server_row_reclaim_timer, server_row_reclaim, NULL);
 	if (!evtimer_pending(&server_row_reclaim_timer, NULL))
 		server_row_reclaim(-1, 0, NULL);
+
+	if (server_restart_in_grace_period() && !server_exit)
+		return (0);
 
 	if (!options_get_number(global_options, "exit-empty") && !server_exit)
 		return (0);
@@ -574,6 +616,8 @@ server_add_accept(int timeout)
 
 	if (event_initialized(&server_ev_accept))
 		event_del(&server_ev_accept);
+	if (timeout < 0)
+		return;
 
 	if (timeout == 0) {
 		event_set(&server_ev_accept, server_fd, EV_READ, server_accept,
@@ -643,6 +687,12 @@ server_child_signal(void)
 		else if (WIFEXITED(status) || WIFSIGNALED(status))
 			server_child_exited(pid, status);
 	}
+}
+
+void
+server_child_sweep(void)
+{
+	server_child_signal();
 }
 
 /* Handle exited children. */
