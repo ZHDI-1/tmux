@@ -3664,6 +3664,20 @@ screen_write_cell1(struct screen_write_ctx *ctx, const struct grid_cell *gc,
 	if (selected)
 		skip = 0;
 
+	/*
+	 * Move the cursor. If not wrapping, stick at the last character and
+	 * replace it. Headless workers never emit TTY commands, so skip
+	 * visible-range calculation and TTY draws.
+	 */
+	if (ctx->flags & SCREEN_WRITE_HEADLESS) {
+		not_wrap = !(s->mode & MODE_WRAP);
+		if (width <= sx - not_wrap && s->cx <= sx - not_wrap - width)
+			screen_write_set_cursor(ctx, s->cx + width, -1);
+		else
+			screen_write_set_cursor(ctx, sx - not_wrap, -1);
+		return;
+	}
+
 	/* Get visible ranges for the character before moving the cursor. */
 	if (wp != NULL) {
 		xoff = wp->xoff;

@@ -90,7 +90,8 @@ window_visible_ranges(struct window_pane *base_wp, int px, int py, u_int width,
 	struct window_pane		*wp;
 	struct window			*w;
 	struct menu_data		*md;
-	static struct visible_ranges	 sr = { NULL, 0, 0 };
+	static __thread struct visible_range	 sr_range;
+	static __thread struct visible_ranges	 sr;
 	int				 found_self, sb_w, sb_pos;
 	int				 lb, rb, tb, bb, no_border;
 
@@ -106,10 +107,9 @@ window_visible_ranges(struct window_pane *base_wp, int px, int py, u_int width,
 	if (base_wp == NULL) {
 		if (r != NULL)
 			return (r);
-		if (sr.ranges == NULL)
-			sr.ranges = xcalloc(1, sizeof *sr.ranges);
-		sr.ranges[0].px = px;
-		sr.ranges[0].nx = width;
+		sr_range.px = px;
+		sr_range.nx = width;
+		sr.ranges = &sr_range;
 		sr.size = 1;
 		sr.used = 1;
 		return (&sr);
