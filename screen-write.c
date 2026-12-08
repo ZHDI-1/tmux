@@ -207,17 +207,19 @@ screen_write_set_client_cb(struct tty_ctx *ttyctx, struct client *c)
 	if (wp->layout_cell == NULL)
 		return (0);
 
-	if (wp->flags & (PANE_REDRAW|PANE_DROP))
-		return (-1);
-	if (c->flags & CLIENT_REDRAWWINDOW) {
-		/*
-		 * Redraw is already deferred to redraw the window - redraw this
-		 * one also when that happens.
-		 */
-		log_debug("%s: adding %%%u to deferred redraw", __func__,
-		    wp->id);
-		wp->flags |= (PANE_REDRAW|PANE_REDRAWSCROLLBAR);
-		return (-1);
+	if (!(ttyctx->flags & TTY_CTX_ALLOW_REDRAW)) {
+		if (wp->flags & (PANE_REDRAW|PANE_DROP))
+			return (-1);
+		if (c->flags & CLIENT_REDRAWWINDOW) {
+			/*
+			 * Redraw is already deferred to redraw the window - redraw this
+			 * one also when that happens.
+			 */
+			log_debug("%s: adding %%%u to deferred redraw", __func__,
+			    wp->id);
+			wp->flags |= (PANE_REDRAW|PANE_REDRAWSCROLLBAR);
+			return (-1);
+		}
 	}
 
 	if (tty_window_offset(&c->tty, &ttyctx->wox, &ttyctx->woy, &ttyctx->wsx,
@@ -3900,6 +3902,7 @@ screen_write_setselection(struct screen_write_ctx *ctx, const char *clip,
 	struct tty_ctx	ttyctx;
 
 	screen_write_initctx(ctx, &ttyctx, 0, 0);
+	ttyctx.flags |= TTY_CTX_ALLOW_REDRAW;
 	ttyctx.sel.clip = clip;
 	ttyctx.sel.data = str;
 	ttyctx.sel.size = len;
@@ -3915,6 +3918,7 @@ screen_write_rawstring(struct screen_write_ctx *ctx, u_char *str, u_int len,
 	struct tty_ctx	ttyctx;
 
 	screen_write_initctx(ctx, &ttyctx, 0, 0);
+	ttyctx.flags |= TTY_CTX_ALLOW_REDRAW;
 	if (allow_invisible_panes)
 		ttyctx.flags |= TTY_CTX_INVISIBLE_PANES;
 	ttyctx.data.data = str;

@@ -2069,6 +2069,7 @@ struct tty_ctx {
 #define TTY_CTX_SYNC 0x8
 #define TTY_CTX_CELL_INVALIDATE 0x20
 #define TTY_CTX_PANE_OBSCURED 0x40
+#define TTY_CTX_ALLOW_REDRAW 0x80
 
 	union {
 		u_int			 n;
