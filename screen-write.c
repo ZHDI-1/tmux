@@ -1631,6 +1631,15 @@ screen_write_redraw_pane(struct screen_write_ctx *ctx, struct tty_ctx *ttyctx)
 	struct screen	*s = ctx->s;
 	u_int		 yy;
 
+	/*
+	 * Defer full-pane redraws (e.g., obscured pane scrolling beneath a
+	 * floating popup or menu) to a single clipped redraw_pane() pass per
+	 * event-loop tick instead of streaming all rows synchronously per LF.
+	 */
+	if (ctx->wp != NULL) {
+		ctx->wp->flags |= PANE_REDRAW;
+		return;
+	}
 	for (yy = 0; yy < screen_size_y(s); yy++)
 		screen_write_redraw_line(ctx, ttyctx, yy);
 }
