@@ -328,13 +328,11 @@ pane_io_start(struct window_pane *wp)
   char *path;
   int trace_fd;
   p->trace = xstrdup(trace);
-  if (pane_workers_enabled) {
-   xasprintf(&path, "%s.%ld.%u.jobs", trace, (long)getpid(), wp->id);
-   trace_fd = open(path, O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC, 0600);
-   if (trace_fd != -1 && (p->job_trace = fdopen(trace_fd, "w")) == NULL)
-    close(trace_fd);
-   free(path);
-  }
+  xasprintf(&path, "%s.%ld.%u.jobs", trace, (long)getpid(), wp->id);
+  trace_fd = open(path, O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC, 0600);
+  if (trace_fd != -1 && (p->job_trace = fdopen(trace_fd, "w")) == NULL)
+   close(trace_fd);
+  free(path);
  }
  if (pthread_mutex_init(&p->mutex, NULL) || pthread_cond_init(&p->space, NULL))
   fatalx("pane io synchronization init failed");
@@ -380,7 +378,7 @@ pane_io_finished(struct window_pane *wp)
 static int
 pane_io_get_worker(struct pane_io *p)
 {
- if (!pane_workers_enabled || p->worker_unavailable)
+ if (p->worker_unavailable)
   return (0);
  if (p->worker == NULL) {
   p->worker = pane_worker_create(p->wp);
@@ -412,7 +410,7 @@ pane_io_resize(struct window_pane *wp)
  struct pane_io *p = wp->io;
  struct screen *s = &wp->base;
 
- if (!pane_workers_enabled || p == NULL || !grid_worker_eligible(s->grid) ||
+ if (p == NULL || !grid_worker_eligible(s->grid) ||
      s->grid->hsize < 4096 || SCREEN_IS_ALTERNATE(s))
   return (0);
  if (screen_size_x(s) == wp->sx && !p->resize_requested &&
@@ -539,7 +537,7 @@ pane_io_callback(__unused int fd, __unused short events, void *arg)
    pthread_mutex_unlock(&p->mutex);
   }
   if (!finished_parse && p->mode != 1 && first >= 4096 &&
-      first <= 65536 && pane_workers_enabled && !p->resize_requested &&
+      first <= 65536 && !p->resize_requested &&
       !p->copy_resize_requested &&
       grid_worker_eligible(p->wp->base.grid) && window_pane_io_direct(p->wp) &&
       pane_io_get_worker(p) &&

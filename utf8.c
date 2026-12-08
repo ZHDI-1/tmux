@@ -412,15 +412,11 @@ utf8_update_width_cache(void)
 	struct options_array_item	*a;
 	u_int				 i;
 
-	if (pane_workers_enabled)
-		pthread_mutex_lock(&utf8_width_mutex);
+	pthread_mutex_lock(&utf8_width_mutex);
 	/* Width values can be read outside the mutex. Invalidation and
 	 * cache fills are serialized with updates to the override tree. */
-	if (pane_workers_enabled) {
-		for (i = 0; i < nitems(utf8_width_memo); i++)
-			__atomic_store_n(&utf8_width_memo[i], 0, __ATOMIC_RELAXED);
-	} else
-		memset(utf8_width_memo, 0, sizeof utf8_width_memo);
+	for (i = 0; i < nitems(utf8_width_memo); i++)
+		__atomic_store_n(&utf8_width_memo[i], 0, __ATOMIC_RELAXED);
 
 	RB_FOREACH_SAFE (uw, utf8_width_cache, &utf8_width_cache, uw1) {
 		RB_REMOVE(utf8_width_cache, &utf8_width_cache, uw);
@@ -439,8 +435,7 @@ utf8_update_width_cache(void)
 		utf8_add_to_width_cache(options_array_item_value(a)->string);
 		a = options_array_next(a);
 	}
-	if (pane_workers_enabled)
-		pthread_mutex_unlock(&utf8_width_mutex);
+	pthread_mutex_unlock(&utf8_width_mutex);
 }
 
 /* Add a UTF-8 item. */
@@ -478,11 +473,9 @@ utf8_put_item(const u_char *data, size_t size, u_int *index)
 {
 	int result;
 
-	if (pane_workers_enabled)
-		pthread_mutex_lock(&utf8_items_mutex);
+	pthread_mutex_lock(&utf8_items_mutex);
 	result = utf8_put_item_locked(data, size, index);
-	if (pane_workers_enabled)
-		pthread_mutex_unlock(&utf8_items_mutex);
+	pthread_mutex_unlock(&utf8_items_mutex);
 	return (result);
 }
 
@@ -535,11 +528,9 @@ utf8_to_data(utf8_char uc, struct utf8_data *ud)
 		ud->data[0] = (uc & 0xff);
 	} else {
 		index = (uc & 0xffffff);
-		if (pane_workers_enabled)
-			pthread_mutex_lock(&utf8_items_mutex);
+		pthread_mutex_lock(&utf8_items_mutex);
 		ui = utf8_item_by_index(index);
-		if (pane_workers_enabled)
-			pthread_mutex_unlock(&utf8_items_mutex);
+		pthread_mutex_unlock(&utf8_items_mutex);
 		/* Published items are immutable and live for the server lifetime. */
 		if (ui == NULL)
 			memset(ud->data, ' ', ud->size);
@@ -633,9 +624,6 @@ utf8_width_wc(wchar_t wc, int *width)
 	enum utf8_state result;
 	u_int at = (u_int)wc;
 	u_char value;
-
-	if (!pane_workers_enabled)
-		return (utf8_width_wc_locked(wc, width));
 
 	if (!log_debug_active() && at < nitems(utf8_width_memo)) {
 		value = __atomic_load_n(&utf8_width_memo[at], __ATOMIC_RELAXED);
