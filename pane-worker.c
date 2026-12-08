@@ -454,7 +454,9 @@ pane_worker_take(struct pane_worker *worker)
 static void
 pane_worker_swap_screen(struct screen *dst, struct screen *src)
 {
-	if (dst->write_list != NULL && screen_size_y(src) != screen_size_y(dst))
+	if (dst->write_list != NULL &&
+	    (screen_size_x(src) != screen_size_x(dst) ||
+	    screen_size_y(src) != screen_size_y(dst)))
 		screen_write_free_list(dst);
 	grid_destroy(dst->grid);
 	dst->grid = src->grid;

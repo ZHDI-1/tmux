@@ -128,7 +128,7 @@ hyperlinks_remove(struct hyperlinks_uri *hlu)
 	struct hyperlinks	*hl = hlu->tree;
 
 	TAILQ_REMOVE(&global_hyperlinks, hlu, list_entry);
-	global_hyperlinks_count--;
+	__atomic_sub_fetch(&global_hyperlinks_count, 1, __ATOMIC_RELAXED);
 
 	RB_REMOVE(hyperlinks_by_inner_tree, &hl->by_inner, hlu);
 	RB_REMOVE(hyperlinks_by_uri_tree, &hl->by_uri, hlu);
@@ -193,13 +193,14 @@ hyperlinks_put(struct hyperlinks *hl, const char *uri_in,
 	RB_INSERT(hyperlinks_by_inner_tree, &hl->by_inner, hlu);
 
 	TAILQ_INSERT_TAIL(&global_hyperlinks, hlu, list_entry);
-	global_hyperlinks_count++;
+	__atomic_add_fetch(&global_hyperlinks_count, 1, __ATOMIC_RELAXED);
 	/*
 	 * Only evict on the main thread so pointers returned by hyperlinks_get()
 	 * remain valid for the duration of a main-thread draw/capture step.
 	 */
 	if (!pane_worker_thread) {
-		while (global_hyperlinks_count > MAX_HYPERLINKS)
+		while (__atomic_load_n(&global_hyperlinks_count,
+		    __ATOMIC_RELAXED) > MAX_HYPERLINKS)
 			hyperlinks_remove(TAILQ_FIRST(&global_hyperlinks));
 	}
 	inner = hlu->inner;
@@ -216,7 +217,8 @@ hyperlinks_gc(void)
 	    MAX_HYPERLINKS)
 		return;
 	pthread_mutex_lock(&hyperlinks_mutex);
-	while (global_hyperlinks_count > MAX_HYPERLINKS)
+	while (__atomic_load_n(&global_hyperlinks_count, __ATOMIC_RELAXED) >
+	    MAX_HYPERLINKS)
 		hyperlinks_remove(TAILQ_FIRST(&global_hyperlinks));
 	pthread_mutex_unlock(&hyperlinks_mutex);
 }
