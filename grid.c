@@ -101,9 +101,13 @@ grid_need_extended_cell(const struct grid_cell_entry *gce,
 static u_int
 grid_extended_capacity(u_int capacity, u_int need)
 {
-	while (capacity < need)
-		capacity = capacity < 16 ? 16 :
-		    capacity > UINT_MAX / 2 ? UINT_MAX : capacity * 2;
+	if (capacity < 16)
+		capacity = 16;
+	while (capacity < need) {
+		if (capacity >= UINT_MAX / 2)
+			return (UINT_MAX);
+		capacity += capacity < 64 ? capacity : capacity / 2;
+	}
 	return (capacity);
 }
 
@@ -190,15 +194,9 @@ grid_compact_line(struct grid_line *gl)
 			new_extdsize++;
 	}
 
-	if (new_extdsize == gl->extdsize) {
-		for (px = 0, idx = 0; px < gl->cellsize; px++) {
-			gce = &gl->celldata[px];
-			if ((gce->flags & GRID_FLAG_EXTENDED) && gce->offset != idx++)
-				break;
-		}
-		if (px == gl->cellsize && gl->extdallocated == gl->extdsize)
-			return;
-	}
+	if (new_extdsize == gl->extdsize &&
+	    gl->extdallocated <= new_extdsize + (new_extdsize >> 1) + 16)
+		return;
 	if (new_extdsize == 0) {
 		grid_release_payload(gl->extddata, gl->shared & GRID_SHARE_EXTD);
 		gl->shared &= ~GRID_SHARE_EXTD;
@@ -882,7 +880,10 @@ grid_expand_line(struct grid *gd, struct grid_line *gl, u_int sx, u_int bg)
 		gl->celldata = gd->spare.celldata;
 		gl->extddata = gd->spare.extddata;
 		gl->extdallocated = gd->spare.extdallocated;
-		if (gd->spare.cellsize != sx)
+		if (gd->spare.cellsize >= sx && gd->spare.cellsize <= gd->sx &&
+		    !(bg & (COLOUR_FLAG_RGB|COLOUR_FLAG_THEME)))
+			sx = gd->spare.cellsize;
+		else if (gd->spare.cellsize != sx)
 			gl->celldata = xpool_reallocarray_private(gl->celldata, sx,
 			    sizeof *gl->celldata);
 		memset(&gd->spare, 0, sizeof gd->spare);
@@ -1121,14 +1122,35 @@ grid_set_cells(struct grid *gd, u_int px, u_int py, const struct grid_cell *gc,
 			}
 			gl->extdsize = slen;
 		} else {
+			u_int need = 0, space, off;
+
+			gce = &gl->celldata[px];
 			for (i = 0; i < slen; i++) {
-				gce = &gl->celldata[px + i];
-				if (~gce->flags & GRID_FLAG_EXTENDED)
-					grid_get_extended_cell(gl, gce, entry.flags);
-				else if (gce->offset >= gl->extdsize)
+				if (~gce[i].flags & GRID_FLAG_EXTENDED)
+					need++;
+			}
+			if (need != 0) {
+				if (need > UINT_MAX - gl->extdsize)
+					fatalx("too many extended cells");
+				space = grid_extended_capacity(gl->extdallocated,
+				    gl->extdsize + need);
+				if (space > gl->extdallocated) {
+					gl->extddata = xpool_reallocarray_private(
+					    gl->extddata, space,
+					    sizeof *gl->extddata);
+					gl->extdallocated = space;
+				}
+			}
+			for (i = 0; i < slen; i++) {
+				if (~gce[i].flags & GRID_FLAG_EXTENDED) {
+					off = gl->extdsize++;
+					gce[i].offset = off;
+					gce[i].flags = entry.flags |
+					    GRID_FLAG_EXTENDED;
+				} else if (gce[i].offset >= gl->extdsize)
 					fatalx("offset too big");
 				entry.data = ascii | (u_char)s[i];
-				gl->extddata[gce->offset] = entry;
+				gl->extddata[gce[i].offset] = entry;
 			}
 		}
 		gl->flags |= GRID_LINE_EXTENDED;

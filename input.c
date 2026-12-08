@@ -146,6 +146,7 @@ struct input_ctx {
 	int				 since_ground_pending;
 	struct event			 ground_timer;
 	int				 ground_timer_armed;
+	int				 worker_prompt_seen;
 #ifdef ENABLE_IMAGES
 	void				*kitty_state;
 #endif
@@ -1508,7 +1509,8 @@ input_local_osc(const u_char *buf, size_t len)
 	if (buf[2] == '8' && buf[3] == ';')
 		ok = 1;
 	else if (len >= 7 && buf[2] == '1' && buf[3] == '3' && buf[4] == '3' &&
-	    buf[5] == ';' && (buf[6] == 'B' || buf[6] == 'I' || buf[6] == 'P'))
+	    buf[5] == ';' && (buf[6] == 'A' || buf[6] == 'N' ||
+	    buf[6] == 'B' || buf[6] == 'I' || buf[6] == 'P'))
 		ok = 1;
 	if (!ok)
 		return (0);
@@ -1846,6 +1848,10 @@ void
 input_worker_commit(struct window_pane *wp, const struct input_ctx *ictx)
 {
 	input_worker_state(wp->ictx, ictx);
+	if (ictx->worker_prompt_seen) {
+		wp->last_prompt_time = time(NULL);
+		events_fire_pane("pane-shell-prompt", wp);
+	}
 	input_pane_activity(wp);
 }
 
@@ -4233,7 +4239,8 @@ input_osc_133(struct input_ctx *ictx, const char *p)
 		if (wp != NULL) {
 			wp->last_prompt_time = time(NULL);
 			events_fire_pane("pane-shell-prompt", wp);
-		}
+		} else
+			ictx->worker_prompt_seen = 1;
 		break;
 	case 'P':
 		if (gl != NULL) {
