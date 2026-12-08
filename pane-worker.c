@@ -69,6 +69,8 @@ pane_worker_discard(struct pane_work *work)
 		return;
 	if (work->screen.grid != NULL)
 		grid_destroy(work->screen.grid);
+	if (work->screen.hyperlinks != NULL)
+		hyperlinks_free(work->screen.hyperlinks);
 	free(work->screen.tabs);
 	input_worker_free(work->input);
 	free(work);
@@ -312,6 +314,7 @@ pane_worker_snapshot(struct screen *src)
 	dst->grid->scroll_generation = src->grid->scroll_generation;
 	dst->grid->scroll_added = src->grid->scroll_added;
 	dst->grid->scroll_collected = src->grid->scroll_collected;
+	dst->hyperlinks = hyperlinks_copy(src->hyperlinks);
 
 	tabs_size = bitstr_size(screen_size_x(src)) * sizeof *src->tabs;
 	dst->tabs = xmalloc(tabs_size);
@@ -469,6 +472,7 @@ pane_worker_apply(struct pane_work *work, struct window_pane *wp, FILE *trace)
 
 		if (work->input != NULL) {
 			input_worker_commit(wp, work->input);
+			hyperlinks_gc();
 			/* Unpublishing the previous root retires it on main. */
 			grid_rows_reclaim_scrolled(dst->grid->scroll_added - previous);
 		} else {

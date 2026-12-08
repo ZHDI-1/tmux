@@ -4596,6 +4596,7 @@ struct hyperlinks	*hyperlinks_init(void);
 struct hyperlinks	*hyperlinks_copy(struct hyperlinks *);
 void			 hyperlinks_reset(struct hyperlinks *);
 void			 hyperlinks_free(struct hyperlinks *);
+void			 hyperlinks_gc(void);
 
 /* json.c */
 struct json_node	*json_parse(const char *, char **);

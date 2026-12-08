@@ -34,7 +34,7 @@ struct pane_io {
  pthread_mutex_t mutex;
  pthread_cond_t space;
  struct event event;
- size_t capacity, slot_capacity, lens[8];
+ size_t capacity, slot_capacity, lens[8], slot_off;
  size_t head;
  char head_pad[64];
  size_t tail;
@@ -471,12 +471,49 @@ pane_io_start_resize(struct pane_io *p)
  return (0);
 }
 
+static size_t
+pane_io_coordinator_step(const unsigned char *buf, size_t len)
+{
+ size_t i;
+
+ if (len == 0)
+  return (0);
+ if (len < 4096)
+  return (len);
+ if (buf[0] == '\033' && len >= 2) {
+  if (buf[1] == '[' ) {
+   for (i = 2; i < len; i++) {
+    if (buf[i] >= 0x40 && buf[i] <= 0x7e)
+     return (i + 1);
+   }
+   return (len);
+  }
+  if (buf[1] == ']' || buf[1] == 'P' || buf[1] == '_' || buf[1] == '^') {
+   for (i = 2; i < len; i++) {
+    if (buf[i] == '\007')
+     return (i + 1);
+    if (buf[i] == '\033' && i + 1 < len && buf[i + 1] == '\\')
+     return (i + 2);
+   }
+   return (len);
+  }
+  return (2);
+ }
+ if (buf[0] >= 0x80) {
+  i = 1;
+  while (i < len && i < 4 && (buf[i] & 0xc0) == 0x80)
+   i++;
+  return (i);
+ }
+ return (1);
+}
+
 static void
 pane_io_callback(__unused int fd, __unused short events, void *arg)
 {
  struct pane_io *p = arg;
  struct pane_work *work;
- size_t head, tail, end, available, first, total = 0, used = 0;
+ size_t head, tail, end, available, first, off, rem, step, total = 0, used = 0;
  const unsigned char *a, *b;
  int wake, finished_parse = 0;
  pane_io_drain_fd(p->notify[0]);
@@ -529,19 +566,23 @@ pane_io_callback(__unused int fd, __unused short events, void *arg)
    if (available > 64 * 1024 - total) available = 64 * 1024 - total;
    first = p->capacity - (tail & (p->capacity - 1));
    if (first > available) first = available;
+   rem = first;
    a = p->data + (tail & (p->capacity - 1));
    if (first < available) b = p->data;
   } else {
-   available = first = p->lens[tail % p->slots];
-   a = p->data + (tail % p->slots) * p->slot_capacity;
+   available = p->lens[tail % p->slots];
+   off = p->slot_off;
+   rem = available - off;
+   first = rem;
+   a = p->data + (tail % p->slots) * p->slot_capacity + off;
    pthread_mutex_unlock(&p->mutex);
   }
-  if (!finished_parse && p->mode != 1 && first >= 4096 &&
-      first <= 65536 && !p->resize_requested &&
+  if (!finished_parse && p->mode != 1 && rem >= 4096 &&
+      rem <= 65536 && !p->resize_requested &&
       !p->copy_resize_requested &&
       grid_worker_eligible(p->wp->base.grid) && window_pane_io_direct(p->wp) &&
       pane_io_get_worker(p) &&
-      pane_worker_submit(p->worker, p->wp, a, first, 0, 0,
+      pane_worker_submit(p->worker, p->wp, a, rem, 0, 0,
       p->job_trace != NULL)) {
    p->work_type = PANE_WORK_PARSE;
    p->work_revision = p->revision;
@@ -549,16 +590,45 @@ pane_io_callback(__unused int fd, __unused short events, void *arg)
    return; /* Keep the original slot until its committed offset is known. */
   }
   /* Producer cannot reuse these bytes until the coordinator advances tail. */
-  if (used != 0)
+  if (used != 0) {
    window_pane_io_advance(p->wp, used);
-  if (available != used)
-   window_pane_io_data(p->wp, a + used, first - used, b,
-       available - first);
-  used = 0;
-  finished_parse = 0;
-  IO_TRACE(p, parsed, available);
-  total += available;
-  if (p->mode == 1) {
+   if (p->mode != 1) {
+    p->slot_off += used;
+    a += used;
+    rem -= used;
+    first = rem;
+   }
+   IO_TRACE(p, parsed, used);
+   total += used;
+  }
+  if (p->mode != 1) {
+   if (rem != 0) {
+    step = finished_parse ? pane_io_coordinator_step(a, rem) : rem;
+    window_pane_io_data(p->wp, a, step, NULL, 0);
+    p->slot_off += step;
+    rem -= step;
+    IO_TRACE(p, parsed, step);
+    total += step;
+   }
+   used = 0;
+   finished_parse = 0;
+   if (rem != 0)
+    continue; /* Remaining >=4 KiB in slot can return to worker immediately. */
+   p->slot_off = 0;
+   pthread_mutex_lock(&p->mutex);
+   IO_STORE(&p->tail, tail + 1);
+   wake = IO_LOAD(&p->head) == tail + 1 && p->bridging;
+   pthread_cond_signal(&p->space);
+   pthread_mutex_unlock(&p->mutex);
+   if (wake) pane_io_wake(p);
+  } else {
+   if (available != used)
+    window_pane_io_data(p->wp, a + used, first - used, b,
+        available - first);
+   used = 0;
+   finished_parse = 0;
+   IO_TRACE(p, parsed, available - used);
+   total += available;
    /* SC waiter/tail handshake closes the full->sleep lost-wakeup window. */
    IO_SC_STORE(&p->tail, tail + available);
    if (IO_SC_LOAD(&p->waiting)) {
@@ -566,13 +636,6 @@ pane_io_callback(__unused int fd, __unused short events, void *arg)
     pthread_cond_signal(&p->space);
     pthread_mutex_unlock(&p->mutex);
    }
-  } else {
-   pthread_mutex_lock(&p->mutex);
-   IO_STORE(&p->tail, tail + 1);
-   wake = IO_LOAD(&p->head) == tail + 1 && p->bridging;
-   pthread_cond_signal(&p->space);
-   pthread_mutex_unlock(&p->mutex);
-   if (wake) pane_io_wake(p);
   }
  }
  if (IO_LOAD(&p->head) != IO_LOAD(&p->tail) ||

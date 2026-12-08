@@ -19,6 +19,7 @@
 
 #include <sys/types.h>
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -45,6 +46,7 @@
 
 static long long hyperlinks_next_external_id = 1;
 static u_int global_hyperlinks_count;
+static pthread_mutex_t hyperlinks_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 struct hyperlinks_uri {
 	struct hyperlinks	*tree;
@@ -144,6 +146,10 @@ hyperlinks_put(struct hyperlinks *hl, const char *uri_in,
 {
 	struct hyperlinks_uri	 find, *hlu;
 	char			*uri, *internal_id, *external_id;
+	u_int			 inner;
+
+	if (hl == NULL)
+		return (0);
 
 	/*
 	 * Anonymous URI are stored with an empty internal ID and the tree
@@ -160,15 +166,19 @@ hyperlinks_put(struct hyperlinks *hl, const char *uri_in,
 	}
 
 	utf8_stravis(&internal_id, internal_id_in, VIS_OCTAL|VIS_CSTYLE);
+
+	pthread_mutex_lock(&hyperlinks_mutex);
 	if (*internal_id != '\0') {
 		find.uri = uri;
 		find.internal_id = internal_id;
 
 		hlu = RB_FIND(hyperlinks_by_uri_tree, &hl->by_uri, &find);
 		if (hlu != NULL) {
-			free (uri);
-			free (internal_id);
-			return (hlu->inner);
+			inner = hlu->inner;
+			pthread_mutex_unlock(&hyperlinks_mutex);
+			free(uri);
+			free(internal_id);
+			return (inner);
 		}
 	}
 	xasprintf(&external_id, "tmux%llX", hyperlinks_next_external_id++);
@@ -183,29 +193,57 @@ hyperlinks_put(struct hyperlinks *hl, const char *uri_in,
 	RB_INSERT(hyperlinks_by_inner_tree, &hl->by_inner, hlu);
 
 	TAILQ_INSERT_TAIL(&global_hyperlinks, hlu, list_entry);
-	if (++global_hyperlinks_count == MAX_HYPERLINKS)
-		hyperlinks_remove(TAILQ_FIRST(&global_hyperlinks));
+	global_hyperlinks_count++;
+	/*
+	 * Only evict on the main thread so pointers returned by hyperlinks_get()
+	 * remain valid for the duration of a main-thread draw/capture step.
+	 */
+	if (!pane_worker_thread) {
+		while (global_hyperlinks_count > MAX_HYPERLINKS)
+			hyperlinks_remove(TAILQ_FIRST(&global_hyperlinks));
+	}
+	inner = hlu->inner;
+	pthread_mutex_unlock(&hyperlinks_mutex);
 
-	return (hlu->inner);
+	return (inner);
 }
 
-/* Get hyperlink by inner number. */
+/* Reclaim excess hyperlinks accumulated by pane workers (main thread only). */
+void
+hyperlinks_gc(void)
+{
+	if (__atomic_load_n(&global_hyperlinks_count, __ATOMIC_RELAXED) <=
+	    MAX_HYPERLINKS)
+		return;
+	pthread_mutex_lock(&hyperlinks_mutex);
+	while (global_hyperlinks_count > MAX_HYPERLINKS)
+		hyperlinks_remove(TAILQ_FIRST(&global_hyperlinks));
+	pthread_mutex_unlock(&hyperlinks_mutex);
+}
+
+/* Get hyperlink by inner number (main thread only). */
 int
 hyperlinks_get(struct hyperlinks *hl, u_int inner, const char **uri_out,
     const char **internal_id_out, const char **external_id_out)
 {
 	struct hyperlinks_uri	find, *hlu;
 
+	if (hl == NULL || inner == 0)
+		return (0);
 	find.inner = inner;
 
+	pthread_mutex_lock(&hyperlinks_mutex);
 	hlu = RB_FIND(hyperlinks_by_inner_tree, &hl->by_inner, &find);
-	if (hlu == NULL)
+	if (hlu == NULL) {
+		pthread_mutex_unlock(&hyperlinks_mutex);
 		return (0);
+	}
 	if (internal_id_out != NULL)
 		*internal_id_out = hlu->internal_id;
 	if (external_id_out != NULL)
 		*external_id_out = hlu->external_id;
 	*uri_out = hlu->uri;
+	pthread_mutex_unlock(&hyperlinks_mutex);
 	return (1);
 }
 
@@ -227,7 +265,11 @@ hyperlinks_init(void)
 struct hyperlinks *
 hyperlinks_copy(struct hyperlinks *hl)
 {
+	if (hl == NULL)
+		return (NULL);
+	pthread_mutex_lock(&hyperlinks_mutex);
 	hl->references++;
+	pthread_mutex_unlock(&hyperlinks_mutex);
 	return (hl);
 }
 
@@ -237,16 +279,31 @@ hyperlinks_reset(struct hyperlinks *hl)
 {
 	struct hyperlinks_uri	*hlu, *hlu1;
 
+	if (hl == NULL)
+		return;
+	pthread_mutex_lock(&hyperlinks_mutex);
 	RB_FOREACH_SAFE(hlu, hyperlinks_by_inner_tree, &hl->by_inner, hlu1)
 		hyperlinks_remove(hlu);
+	pthread_mutex_unlock(&hyperlinks_mutex);
 }
 
 /* Free hyperlink set. */
 void
 hyperlinks_free(struct hyperlinks *hl)
 {
-	if (--hl->references == 0) {
-		hyperlinks_reset(hl);
-		free(hl);
+	struct hyperlinks_uri	*hlu, *hlu1;
+	int			 drop;
+
+	if (hl == NULL)
+		return;
+	pthread_mutex_lock(&hyperlinks_mutex);
+	drop = (--hl->references == 0);
+	if (drop) {
+		RB_FOREACH_SAFE(hlu, hyperlinks_by_inner_tree, &hl->by_inner,
+		    hlu1)
+			hyperlinks_remove(hlu);
 	}
+	pthread_mutex_unlock(&hyperlinks_mutex);
+	if (drop)
+		free(hl);
 }

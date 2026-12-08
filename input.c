@@ -855,6 +855,8 @@ input_start_ground_timer(struct input_ctx *ictx)
 {
 	struct timeval	tv = { .tv_sec = 5, .tv_usec = 0 };
 
+	if (ictx->ctx.flags & SCREEN_WRITE_HEADLESS)
+		return;
 	event_add(&ictx->ground_timer, &tv);
 	ictx->ground_timer_armed = 1;
 }
@@ -1491,6 +1493,64 @@ input_local_csi(const u_char *buf, size_t len)
 	return (0);
 }
 
+/*
+ * Screen-local OSC operations that carry a complete terminator inside buf.
+ * Currently handles OSC 8 (hyperlinks) and OSC 133 B/I/P (grid-only marks).
+ */
+static size_t
+input_local_osc(const u_char *buf, size_t len)
+{
+	size_t	i, limit;
+	int	ok = 0;
+
+	if (len < 5 || buf[0] != '\033' || buf[1] != ']')
+		return (0);
+	if (buf[2] == '8' && buf[3] == ';')
+		ok = 1;
+	else if (len >= 7 && buf[2] == '1' && buf[3] == '3' && buf[4] == '3' &&
+	    buf[5] == ';' && (buf[6] == 'B' || buf[6] == 'I' || buf[6] == 'P'))
+		ok = 1;
+	if (!ok)
+		return (0);
+	limit = len < 4096 ? len : 4096;
+	for (i = 3; i < limit; i++) {
+		if (buf[i] == '\007')
+			return (i + 1);
+		if (buf[i] == '\033') {
+			if (i + 1 < limit && buf[i + 1] == '\\')
+				return (i + 2);
+			return (0);
+		}
+		if (buf[i] == 0x18 || buf[i] == 0x1a)
+			return (0);
+	}
+	return (0);
+}
+
+/* Complete UTF-8 sequence (including combining/ZWJ/VS16) stays screen-local. */
+static size_t
+input_local_utf8(const u_char *buf, size_t len)
+{
+	u_char	b = buf[0];
+	size_t	need, i;
+
+	if (b < 0xc2 || b > 0xf4)
+		return (1);
+	if (b <= 0xdf)
+		need = 2;
+	else if (b <= 0xef)
+		need = 3;
+	else
+		need = 4;
+	if (len < need)
+		return (0);
+	for (i = 1; i < need; i++) {
+		if ((buf[i] & 0xc0) != 0x80)
+			return (0);
+	}
+	return (need);
+}
+
 /* Parse data. A headless run stops before the first external effect. */
 static size_t
 input_parse(struct input_ctx* ictx, const u_char* buf, size_t len)
@@ -1553,7 +1613,15 @@ input_parse(struct input_ctx* ictx, const u_char* buf, size_t len)
 		if (headless && off >= local_end) {
 			if (buf[off] == '\033') {
 				used = input_local_csi(buf + off, len - off);
-				/* OSC, including sized text, belongs to the coordinator. */
+				if (used == 0)
+					used = input_local_osc(buf + off,
+					    len - off);
+				/* Other OSCs (e.g. title, OSC 66) stay on coordinator. */
+				if (used == 0)
+					break;
+				local_end = off + used;
+			} else if (buf[off] >= 0x80) {
+				used = input_local_utf8(buf + off, len - off);
 				if (used == 0)
 					break;
 				local_end = off + used;
