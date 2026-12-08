@@ -197,6 +197,7 @@ pane_worker_run(void *arg)
 		/* Every tree here is already unreachable from the worker screen. */
 		while (grid_rows_reclaim(64))
 			;
+		xpool_worker_drain();
 		pthread_mutex_lock(&worker->mutex);
 	}
 
@@ -207,6 +208,7 @@ pane_worker_run(void *arg)
 	while (grid_rows_reclaim(64))
 		;
 	screen_write_worker_cleanup();
+	xpool_worker_cleanup();
 	close(worker->notify[0]);
 	close(worker->notify[1]);
 	pthread_cond_destroy(&worker->work);

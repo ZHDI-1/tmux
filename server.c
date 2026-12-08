@@ -337,10 +337,12 @@ server_row_reclaim(__unused int fd, __unused short events, __unused void *arg)
 
 	if (grid_rows_reclaim(64))
 		evtimer_add(&server_row_reclaim_timer, &delay);
+	else {
+		xpool_worker_drain();
 #ifdef HAVE_MALLOC_TRIM
-	else
 		server_schedule_trim();
 #endif
+	}
 }
 
 /* Server loop callback. */

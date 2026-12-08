@@ -4028,6 +4028,8 @@ void		xpool_free_private(void *);
 void		xpool_release(void *);
 int		xpool_unique(void *);
 void		*xpool_reallocarray_private(void *, size_t, size_t);
+void		xpool_worker_drain(void);
+void		xpool_worker_cleanup(void);
 
 extern int pane_workers_enabled;
 extern __thread int pane_worker_thread;

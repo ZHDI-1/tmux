@@ -170,12 +170,16 @@ xvsnprintf(char *str, size_t len, const char *fmt, va_list ap)
 }
 
 /*
- * Private size-class slabs. Four classes per doubling bound internal waste
- * to 25%; keep at most one entirely empty slab per class.
- * Shared grid rows retain payload allocations. A writer first makes them
- * private. The slab lock only covers the free lists and slab bookkeeping.
+ * Per-thread owned size-class slabs with lock-free MPSC remote-free stacks.
+ * Four classes per doubling bound internal waste to 25%; keep at most one
+ * entirely empty slab per class per thread. Shared grid rows retain payload
+ * allocations. A writer first makes them private.
  */
+#define XPOOL_NCLASSES 44
+#define XPOOL_REMOTE_ORPHAN ((union xpool_header *)(uintptr_t)1)
+
 struct xpool_slab;
+struct xpool_thread;
 union xpool_header {
 	struct {
 		struct xpool_slab *slab;
@@ -193,13 +197,21 @@ struct xpool_class {
 struct xpool_slab {
 	struct xpool_slab *prev, *next;
 	struct xpool_class *bucket;
+	struct xpool_thread *owner;
 	union xpool_header *first;
 	size_t capacity;
 	u_int count, remaining;
-	long double align;
+} __attribute__((aligned(__alignof__(long double))));
+struct xpool_thread {
+	struct xpool_class classes[XPOOL_NCLASSES];
+	u_int local_ops;
+	char pad[64];
+	union xpool_header *remote;
+	u_int refs;
 };
-static struct xpool_class xpool_classes[44];
-static pthread_mutex_t xpool_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct xpool_thread xpool_main_thread = { .refs = 1 };
+static __thread struct xpool_thread *xpool_tls;
+static pthread_mutex_t xpool_orphan_mutex = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t slab_bytes, cached_bytes, slot_bytes, live_slots, large_bytes;
 
 #ifdef HAVE_MALLOC_TRIM
@@ -245,20 +257,6 @@ xpool_slab_bytes(const struct xpool_slab *s)
 	    s->capacity));
 }
 
-void
-xpool_memory(struct grid_memory *memory)
-{
-	if (pane_workers_enabled)
-		pthread_mutex_lock(&xpool_mutex);
-	memory->slab_bytes = slab_bytes;
-	memory->cached_bytes = cached_bytes;
-	memory->slot_bytes = slot_bytes;
-	memory->live_slots = live_slots;
-	memory->large_bytes = __atomic_load_n(&large_bytes, __ATOMIC_RELAXED);
-	if (pane_workers_enabled)
-		pthread_mutex_unlock(&xpool_mutex);
-}
-
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
 #define XPOOL_ASAN 1
@@ -272,6 +270,7 @@ xpool_memory(struct grid_memory *memory)
 #define XPOOL_POISON(p, n) ((void)0)
 #define XPOOL_UNPOISON(p, n) ((void)0)
 #endif
+
 static void
 xpool_unlink(struct xpool_slab *s)
 {
@@ -282,6 +281,7 @@ xpool_unlink(struct xpool_slab *s)
 	if (s->next != NULL)
 		s->next->prev = s->prev;
 }
+
 static void
 xpool_link(struct xpool_slab *s)
 {
@@ -291,9 +291,180 @@ xpool_link(struct xpool_slab *s)
 		s->next->prev = s;
 	s->bucket->available = s;
 }
+
+static struct xpool_thread *
+xpool_thread_get(void)
+{
+	struct xpool_thread *t = xpool_tls;
+
+	if (t != NULL)
+		return (t);
+	if (!pane_worker_thread) {
+		xpool_tls = &xpool_main_thread;
+		return (&xpool_main_thread);
+	}
+	t = xcalloc(1, sizeof *t);
+	t->refs = 1;
+	xpool_tls = t;
+	return (t);
+}
+
+static void
+xpool_thread_unref(struct xpool_thread *t)
+{
+	if (t == &xpool_main_thread)
+		return;
+	if (__atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL) == 0)
+		free(t);
+}
+
+static void
+xpool_free_slab(struct xpool_slab *s, struct xpool_thread *owner)
+{
+	size_t bytes = xpool_slab_bytes(s);
+
+	if (grid_memory_enabled)
+		__atomic_sub_fetch(&slab_bytes, bytes, __ATOMIC_RELAXED);
+#ifdef HAVE_MALLOC_TRIM
+	__atomic_add_fetch(&xpool_returned, bytes, __ATOMIC_RELAXED);
+#endif
+	free(s);
+	xpool_thread_unref(owner);
+}
+
+static void
+xpool_return_local(struct xpool_thread *t, union xpool_header *h,
+    struct xpool_slab *s, int free_empty)
+{
+	struct xpool_class *bucket = s->bucket;
+
+	h->h.u.next = s->first;
+	s->first = h;
+	if (s->remaining++ == 0)
+		xpool_link(s);
+	if (s->remaining == s->count) {
+		if (free_empty || bucket->empty != NULL) {
+			xpool_unlink(s);
+			xpool_free_slab(s, t);
+		} else {
+			bucket->empty = s;
+			if (grid_memory_enabled)
+				__atomic_add_fetch(&cached_bytes,
+				    xpool_slab_bytes(s), __ATOMIC_RELAXED);
+		}
+	}
+}
+
+static void
+xpool_drain_list(struct xpool_thread *t, union xpool_header *list,
+    int free_empty)
+{
+	union xpool_header *h, *next;
+
+	for (h = list; h != NULL; h = next) {
+		next = h->h.u.next;
+		xpool_return_local(t, h, h->h.slab, free_empty);
+	}
+}
+
+static void
+xpool_thread_drain(struct xpool_thread *t)
+{
+	union xpool_header *list;
+
+	if (__atomic_load_n(&t->remote, __ATOMIC_RELAXED) == NULL)
+		return;
+	list = __atomic_exchange_n(&t->remote, NULL, __ATOMIC_ACQ_REL);
+	if (list != NULL)
+		xpool_drain_list(t, list, 0);
+}
+
+static void
+xpool_free_orphan(union xpool_header *h, struct xpool_slab *s,
+    struct xpool_thread *owner)
+{
+	int destroy_slab;
+
+	pthread_mutex_lock(&xpool_orphan_mutex);
+	h->h.u.next = s->first;
+	s->first = h;
+	s->remaining++;
+	destroy_slab = (s->remaining == s->count);
+	pthread_mutex_unlock(&xpool_orphan_mutex);
+
+	if (destroy_slab)
+		xpool_free_slab(s, owner);
+}
+
+void
+xpool_worker_drain(void)
+{
+	struct xpool_thread *t;
+
+	if (!pane_workers_enabled)
+		return;
+	t = pane_worker_thread ? xpool_tls : &xpool_main_thread;
+	if (t != NULL)
+		xpool_thread_drain(t);
+}
+
+void
+xpool_worker_cleanup(void)
+{
+	struct xpool_thread *t = xpool_tls;
+	struct xpool_class *bucket;
+	struct xpool_slab *s, *next;
+	union xpool_header *list;
+	u_int i;
+
+	if (t == NULL || t == &xpool_main_thread)
+		return;
+	xpool_tls = NULL;
+
+	pthread_mutex_lock(&xpool_orphan_mutex);
+	list = __atomic_exchange_n(&t->remote, XPOOL_REMOTE_ORPHAN,
+	    __ATOMIC_ACQ_REL);
+	if (list != NULL)
+		xpool_drain_list(t, list, 1);
+	for (i = 0; i < XPOOL_NCLASSES; i++) {
+		bucket = &t->classes[i];
+		if (bucket->empty != NULL) {
+			s = bucket->empty;
+			bucket->empty = NULL;
+			if (grid_memory_enabled)
+				__atomic_sub_fetch(&cached_bytes,
+				    xpool_slab_bytes(s), __ATOMIC_RELAXED);
+			xpool_unlink(s);
+			xpool_free_slab(s, t);
+		}
+		for (s = bucket->available; s != NULL; s = next) {
+			next = s->next;
+			s->prev = s->next = NULL;
+			s->bucket = NULL;
+		}
+		bucket->available = NULL;
+	}
+	pthread_mutex_unlock(&xpool_orphan_mutex);
+
+	xpool_thread_unref(t);
+}
+
+void
+xpool_memory(struct grid_memory *memory)
+{
+	if (pane_workers_enabled && !pane_worker_thread)
+		xpool_thread_drain(&xpool_main_thread);
+	memory->slab_bytes = __atomic_load_n(&slab_bytes, __ATOMIC_RELAXED);
+	memory->cached_bytes = __atomic_load_n(&cached_bytes, __ATOMIC_RELAXED);
+	memory->slot_bytes = __atomic_load_n(&slot_bytes, __ATOMIC_RELAXED);
+	memory->live_slots = __atomic_load_n(&live_slots, __ATOMIC_RELAXED);
+	memory->large_bytes = __atomic_load_n(&large_bytes, __ATOMIC_RELAXED);
+}
+
 static void *
 xpool_alloc(size_t size)
 {
+	struct xpool_thread *t;
 	struct xpool_class *bucket;
 	struct xpool_slab *s;
 	union xpool_header *h;
@@ -323,10 +494,13 @@ xpool_alloc(size_t size)
 		index = 4 + (bits - 6) * 4 + ((size - 1) >> (bits - 2)) - 4;
 		capacity = (((size - 1) >> (bits - 2)) + 1) << (bits - 2);
 	}
-	if (pane_workers_enabled)
-		pthread_mutex_lock(&xpool_mutex);
-	bucket = &xpool_classes[index];
+	t = pane_workers_enabled ? xpool_thread_get() : &xpool_main_thread;
+	bucket = &t->classes[index];
 	s = bucket->available;
+	if (s == NULL && pane_workers_enabled) {
+		xpool_thread_drain(t);
+		s = bucket->available;
+	}
 	if (s == NULL) {
 		stride = sizeof *h + capacity;
 		count = 65536 / stride;
@@ -339,10 +513,14 @@ xpool_alloc(size_t size)
 		__atomic_add_fetch(&xpool_activity, 1, __ATOMIC_RELAXED);
 #endif
 		s->bucket = bucket;
+		s->owner = t;
+		if (t != &xpool_main_thread)
+			__atomic_add_fetch(&t->refs, 1, __ATOMIC_RELAXED);
 		s->capacity = capacity;
 		s->count = s->remaining = count;
 		if (grid_memory_enabled)
-			slab_bytes += xpool_slab_bytes(s);
+			__atomic_add_fetch(&slab_bytes, xpool_slab_bytes(s),
+			    __ATOMIC_RELAXED);
 		s->first = NULL;
 		for (i = 0; i < count; i++) {
 			h = (void *)((char *)(s + 1) + i * stride);
@@ -355,12 +533,14 @@ xpool_alloc(size_t size)
 	}
 	if (bucket->empty == s) {
 		if (grid_memory_enabled)
-			cached_bytes -= xpool_slab_bytes(s);
+			__atomic_sub_fetch(&cached_bytes, xpool_slab_bytes(s),
+			    __ATOMIC_RELAXED);
 		bucket->empty = NULL;
 	}
 	if (grid_memory_enabled) {
-		slot_bytes += s->capacity + sizeof *h;
-		live_slots++;
+		__atomic_add_fetch(&slot_bytes, s->capacity + sizeof *h,
+		    __ATOMIC_RELAXED);
+		__atomic_add_fetch(&live_slots, 1, __ATOMIC_RELAXED);
 	}
 	h = s->first;
 	s->first = h->h.u.next;
@@ -369,55 +549,60 @@ xpool_alloc(size_t size)
 	h->h.u.capacity = size;
 	h->h.refs = 1;
 	XPOOL_UNPOISON(h + 1, size);
-	if (pane_workers_enabled)
-		pthread_mutex_unlock(&xpool_mutex);
 	return h + 1;
 }
+
 void
 xpool_free_private(void *ptr)
 {
-	union xpool_header *h;
+	union xpool_header *h, *head;
 	struct xpool_slab *s;
+	struct xpool_thread *owner, *self;
+	size_t capacity;
+
 	if (ptr == NULL)
 		return;
 	h = (union xpool_header *)ptr - 1;
 	s = h->h.slab;
 	if (s == NULL) {
 		if (grid_memory_enabled)
-			__atomic_sub_fetch(&large_bytes, h->h.u.capacity + sizeof *h,
-			    __ATOMIC_RELAXED);
+			__atomic_sub_fetch(&large_bytes,
+			    h->h.u.capacity + sizeof *h, __ATOMIC_RELAXED);
 		free(h);
 		return;
 	}
-	if (pane_workers_enabled)
-		pthread_mutex_lock(&xpool_mutex);
+	capacity = s->capacity;
 	if (grid_memory_enabled) {
-		slot_bytes -= s->capacity + sizeof *h;
-		live_slots--;
+		__atomic_sub_fetch(&slot_bytes, capacity + sizeof *h,
+		    __ATOMIC_RELAXED);
+		__atomic_sub_fetch(&live_slots, 1, __ATOMIC_RELAXED);
 	}
-	XPOOL_POISON(ptr, s->capacity);
-	h->h.u.next = s->first;
-	s->first = h;
-	if (s->remaining++ == 0)
-		xpool_link(s);
-	if (s->remaining == s->count) {
-		if (s->bucket->empty != NULL) {
-			xpool_unlink(s);
-			if (grid_memory_enabled)
-				slab_bytes -= xpool_slab_bytes(s);
-#ifdef HAVE_MALLOC_TRIM
-			__atomic_add_fetch(&xpool_returned, xpool_slab_bytes(s),
-			    __ATOMIC_RELAXED);
-#endif
-			free(s);
-		} else {
-			s->bucket->empty = s;
-			if (grid_memory_enabled)
-				cached_bytes += xpool_slab_bytes(s);
+	XPOOL_POISON(ptr, capacity);
+	if (!pane_workers_enabled) {
+		xpool_return_local(&xpool_main_thread, h, s, 0);
+		return;
+	}
+	owner = s->owner;
+	self = pane_worker_thread ? xpool_tls : &xpool_main_thread;
+	if (owner == self) {
+		xpool_return_local(self, h, s, 0);
+		if (++self->local_ops >= 256) {
+			self->local_ops = 0;
+			xpool_thread_drain(self);
 		}
+		return;
 	}
-	if (pane_workers_enabled)
-		pthread_mutex_unlock(&xpool_mutex);
+	head = __atomic_load_n(&owner->remote, __ATOMIC_ACQUIRE);
+	for (;;) {
+		if (head == XPOOL_REMOTE_ORPHAN) {
+			xpool_free_orphan(h, s, owner);
+			return;
+		}
+		h->h.u.next = head;
+		if (__atomic_compare_exchange_n(&owner->remote, &head, h, 1,
+		    __ATOMIC_RELEASE, __ATOMIC_ACQUIRE))
+			return;
+	}
 }
 void
 xpool_retain(void *ptr)
