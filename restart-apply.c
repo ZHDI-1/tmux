@@ -624,13 +624,6 @@ restart_staging_publish(struct restart_staging *st,
 		s->flags = ss->flags;
 		status_update_cache(s);
 
-		if (ss->group_name != NULL) {
-			sg = session_group_find(ss->group_name);
-			if (sg == NULL)
-				sg = session_group_new(ss->group_name);
-			session_group_add(sg, s);
-		}
-
 		for (j = 0; j < ss->winlink_count; j++) {
 			w = window_find_by_id(ss->winlinks[j].window_id);
 			if (w == NULL)
@@ -654,6 +647,13 @@ restart_staging_publish(struct restart_staging *st,
 			    ss->lastw_idxs[j - 1]);
 			if (wl != NULL)
 				winlink_stack_push(&s->lastw, wl);
+		}
+
+		if (ss->group_name != NULL) {
+			sg = session_group_find(ss->group_name);
+			if (sg == NULL)
+				sg = session_group_new(ss->group_name);
+			session_group_restore_add(sg, s);
 		}
 	}
 

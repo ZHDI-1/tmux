@@ -490,6 +490,9 @@ server_client_lost(struct client *c)
 	}
 	server_client_unref(c);
 
+	if (server_restart_is_committed())
+		return;
+
 	server_add_accept(0); /* may be more file descriptors now */
 
 	recalculate_sizes();

@@ -532,6 +532,19 @@ job_still_running(void)
 	return (0);
 }
 
+/* Are any user-initiated jobs (including run-shell -b) running? */
+int
+job_has_user_running(void)
+{
+	struct job	*job;
+
+	LIST_FOREACH(job, &all_jobs, entry) {
+		if ((~job->flags & JOB_TRANSIENT) && job->state == JOB_RUNNING)
+			return (1);
+	}
+	return (0);
+}
+
 /* Print job summary. */
 void
 job_print_summary(struct cmdq_item *item, int blank)

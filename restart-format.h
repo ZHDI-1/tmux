@@ -124,6 +124,8 @@ int		 ckpt_reader_finish_chunk(struct ckpt_reader *, char **);
 int		 ckpt_reader_skip_chunk(struct ckpt_reader *, char **);
 int		 ckpt_reader_verify_end(struct ckpt_reader *, char **);
 uint64_t	 ckpt_reader_chunk_remaining(const struct ckpt_reader *);
+size_t		 ckpt_reader_peek(struct ckpt_reader *, const u_char **);
+void		 ckpt_reader_consume(struct ckpt_reader *, size_t);
 void		 ckpt_reader_close(struct ckpt_reader *);
 
 int		 ckpt_get_bytes(struct ckpt_reader *, void *, size_t, char **);

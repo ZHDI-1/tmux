@@ -3,10 +3,10 @@
 /*
  * High-speed streaming GRID checkpoint codec (Firewall 2).
  *
- * Uses only logical row iteration (grid_read_line / grid_get_cell) on encode
- * and logical line append (grid_restore_line) on decode, completely decoupled
- * from grid-lines.c radix internals, xpool slabs, and process-local utf8_items
- * indices.
+ * Uses only logical compact row iteration (grid_read_row_cells) on encode and
+ * logical run-based row building (grid_builder_*) on decode, completely
+ * decoupled from grid-lines.c radix internals, xpool slabs, and process-local
+ * utf8_items indices.
  *
  * Wire opcodes per row:
  *   0x01 OP_SET_STYLE   : slot(u8), attr(u16), flags(u8), fg(i32), bg(i32),
@@ -43,7 +43,7 @@
 #define GRID_OP_TAB_CELL	0x0a
 
 #define GRID_STYLE_SLOTS	16
-#define GRID_BLOCK_ROWS		256
+#define GRID_BLOCK_ROWS		4096
 #define GRID_MAX_ROWS		(2U * 1024U * 1024U)
 
 struct grid_style_key {
@@ -126,6 +126,125 @@ u32_map_get_or_add(struct u32_map *m, u_int key, int *is_new)
 	return (m->slots[idx].val);
 }
 
+/* Fast flat scratch buffer for row encoding (one ckpt_put_bytes per row). */
+struct row_enc_buf {
+	u_char	*data;
+	size_t	 len;
+	size_t	 cap;
+};
+
+static void
+rb_init(struct row_enc_buf *b)
+{
+	b->cap = 4096;
+	b->data = xmalloc(b->cap);
+	b->len = 0;
+}
+
+static void
+rb_free(struct row_enc_buf *b)
+{
+	free(b->data);
+	b->data = NULL;
+	b->len = b->cap = 0;
+}
+
+static void
+rb_grow(struct row_enc_buf *b, size_t need)
+{
+	size_t	ncap = b->cap == 0 ? 4096 : b->cap;
+
+	while (ncap < b->len + need)
+		ncap *= 2;
+	b->data = xrealloc(b->data, ncap);
+	b->cap = ncap;
+}
+
+static inline void
+rb_ensure(struct row_enc_buf *b, size_t need)
+{
+	if (b->len + need > b->cap)
+		rb_grow(b, need);
+}
+
+static inline void
+rb_u8(struct row_enc_buf *b, uint8_t v)
+{
+	rb_ensure(b, 1);
+	b->data[b->len++] = v;
+}
+
+static inline void
+rb_u16(struct row_enc_buf *b, uint16_t v)
+{
+	u_char	*p;
+
+	rb_ensure(b, 2);
+	p = b->data + b->len;
+	p[0] = (u_char)(v & 0xffU);
+	p[1] = (u_char)((v >> 8) & 0xffU);
+	b->len += 2;
+}
+
+static inline void
+rb_u32(struct row_enc_buf *b, uint32_t v)
+{
+	u_char	*p;
+
+	rb_ensure(b, 4);
+	p = b->data + b->len;
+	p[0] = (u_char)(v & 0xffU);
+	p[1] = (u_char)((v >> 8) & 0xffU);
+	p[2] = (u_char)((v >> 16) & 0xffU);
+	p[3] = (u_char)((v >> 24) & 0xffU);
+	b->len += 4;
+}
+
+static inline void
+rb_varint(struct row_enc_buf *b, uint64_t v)
+{
+	u_char	*p;
+
+	rb_ensure(b, 10);
+	p = b->data + b->len;
+	if (v < 0x80U) {
+		p[0] = (u_char)v;
+		b->len += 1;
+		return;
+	}
+	do {
+		u_char	byte = (u_char)(v & 0x7fU);
+
+		v >>= 7;
+		if (v != 0)
+			byte |= 0x80U;
+		*p++ = byte;
+	} while (v != 0);
+	b->len = (size_t)(p - b->data);
+}
+
+static inline void
+rb_bytes(struct row_enc_buf *b, const void *src, size_t n)
+{
+	if (n == 0)
+		return;
+	rb_ensure(b, n);
+	memcpy(b->data + b->len, src, n);
+	b->len += n;
+}
+
+static void
+rb_str(struct row_enc_buf *b, const char *s)
+{
+	size_t	len;
+
+	if (s == NULL)
+		s = "";
+	len = strlen(s);
+	rb_varint(b, len);
+	rb_bytes(b, s, len);
+}
+
 /* Style LRU helpers. */
 struct style_lru {
 	struct grid_style_key	 slots[GRID_STYLE_SLOTS];
@@ -142,16 +261,16 @@ style_lru_init(struct style_lru *lru)
 	lru->cur = -1;
 }
 
-static int
+static inline int
 style_equal(const struct grid_style_key *a, const struct grid_style_key *b)
 {
 	return (a->attr == b->attr && a->flags == b->flags && a->fg == b->fg &&
 	    a->bg == b->bg && a->us == b->us && a->link == b->link);
 }
 
-static int
-style_lru_emit(struct ckpt_writer *w, struct style_lru *lru,
-    const struct grid_style_key *want, char **cause)
+static void
+style_lru_emit(struct row_enc_buf *rb, struct style_lru *lru,
+    const struct grid_style_key *want)
 {
 	int		i, victim = 0;
 	uint64_t	oldest = UINT64_MAX;
@@ -159,16 +278,15 @@ style_lru_emit(struct ckpt_writer *w, struct style_lru *lru,
 	if (lru->cur >= 0 && lru->valid[lru->cur] &&
 	    style_equal(&lru->slots[lru->cur], want)) {
 		lru->stamp[lru->cur] = ++lru->tick;
-		return (0);
+		return;
 	}
 	for (i = 0; i < GRID_STYLE_SLOTS; i++) {
 		if (lru->valid[i] && style_equal(&lru->slots[i], want)) {
 			lru->cur = i;
 			lru->stamp[i] = ++lru->tick;
-			if (ckpt_put_u8(w, GRID_OP_USE_STYLE, cause) != 0 ||
-			    ckpt_put_u8(w, (uint8_t)i, cause) != 0)
-				return (-1);
-			return (0);
+			rb_u8(rb, GRID_OP_USE_STYLE);
+			rb_u8(rb, (uint8_t)i);
+			return;
 		}
 	}
 	for (i = 0; i < GRID_STYLE_SLOTS; i++) {
@@ -186,251 +304,237 @@ style_lru_emit(struct ckpt_writer *w, struct style_lru *lru,
 	lru->stamp[victim] = ++lru->tick;
 	lru->cur = victim;
 
-	if (ckpt_put_u8(w, GRID_OP_SET_STYLE, cause) != 0 ||
-	    ckpt_put_u8(w, (uint8_t)victim, cause) != 0 ||
-	    ckpt_put_u16(w, want->attr, cause) != 0 ||
-	    ckpt_put_u8(w, want->flags, cause) != 0 ||
-	    ckpt_put_i32(w, want->fg, cause) != 0 ||
-	    ckpt_put_i32(w, want->bg, cause) != 0 ||
-	    ckpt_put_i32(w, want->us, cause) != 0 ||
-	    ckpt_put_varint(w, want->link, cause) != 0)
-		return (-1);
-	return (0);
+	rb_u8(rb, GRID_OP_SET_STYLE);
+	rb_u8(rb, (uint8_t)victim);
+	rb_u16(rb, want->attr);
+	rb_u8(rb, want->flags);
+	rb_u32(rb, (uint32_t)want->fg);
+	rb_u32(rb, (uint32_t)want->bg);
+	rb_u32(rb, (uint32_t)want->us);
+	rb_varint(rb, want->link);
 }
 
 /* Strip per-cell storage flags that are reconstructed from content. */
-static u_char
+static inline u_char
 cell_style_flags(u_char flags)
 {
 	return (flags & (GRID_FLAG_NOPALETTE|GRID_FLAG_CLEARED));
 }
 
 /* Extract cell style key, emitting OP_DEF_LINK on first sight of a hyperlink. */
-static int
-cell_get_style(struct ckpt_writer *w, const struct grid_cell *gc,
+static inline void
+cell_get_style(struct row_enc_buf *rb, const struct grid_row_cell *rc,
     struct hyperlinks *hl, struct u32_map *link_map,
-    struct grid_style_key *out, char **cause)
+    struct grid_style_key *out)
 {
 	int		 is_new;
 	u_int		 ckpt_link = 0;
 	const char	*id_str = NULL, *uri_str = NULL;
 
-	if (gc->link != 0 && hl != NULL) {
-		if (hyperlinks_get_entry(hl, gc->link, &id_str, &uri_str)) {
-			ckpt_link = u32_map_get_or_add(link_map, gc->link,
-			    &is_new);
-			if (is_new) {
-				if (ckpt_put_u8(w, GRID_OP_DEF_LINK,
-				    cause) != 0 ||
-				    ckpt_put_varint(w, ckpt_link, cause) != 0 ||
-				    ckpt_put_str(w, id_str != NULL ? id_str :
-				    "", cause) != 0 ||
-				    ckpt_put_str(w, uri_str != NULL ? uri_str :
-				    "", cause) != 0)
-					return (-1);
+	if (rc->link != 0 && hl != NULL) {
+		ckpt_link = u32_map_get_or_add(link_map, rc->link, &is_new);
+		if (is_new) {
+			if (hyperlinks_get_entry(hl, rc->link, &id_str,
+			    &uri_str)) {
+				rb_u8(rb, GRID_OP_DEF_LINK);
+				rb_varint(rb, ckpt_link);
+				rb_str(rb, id_str != NULL ? id_str : "");
+				rb_str(rb, uri_str != NULL ? uri_str : "");
+			} else {
+				ckpt_link = 0;
 			}
 		}
 	}
-	out->attr = gc->attr;
-	out->flags = cell_style_flags(gc->flags);
-	out->fg = gc->fg;
-	out->bg = gc->bg;
-	out->us = gc->us;
+	out->attr = rc->attr;
+	out->flags = cell_style_flags(rc->flags);
+	out->fg = rc->fg;
+	out->bg = rc->bg;
+	out->us = rc->us;
 	out->link = ckpt_link;
-	return (0);
+}
+
+static inline int
+cell_same_style(const struct grid_row_cell *a, const struct grid_row_cell *b,
+    u_char a_sflags)
+{
+	return (b->attr == a->attr &&
+	    cell_style_flags(b->flags) == a_sflags &&
+	    b->fg == a->fg && b->bg == a->bg && b->us == a->us &&
+	    b->link == a->link);
 }
 
 static int
-cell_is_plain_ascii(const struct grid_cell *gc)
+encode_one_row(struct ckpt_writer *w, struct row_enc_buf *rb,
+    const struct grid *gd, u_int y, struct hyperlinks *hl,
+    struct style_lru *lru, struct u32_map *utf8_map, struct u32_map *link_map,
+    struct grid_row_cell **row_cells_ptr, u_int *row_cap_ptr, char **cause)
 {
-	return (!(gc->flags & (GRID_FLAG_PADDING|GRID_FLAG_TAB)) &&
-	    gc->data.size == 1 && gc->data.width == 1 &&
-	    gc->data.data[0] >= 0x20 && gc->data.data[0] <= 0x7e);
-}
+	struct grid_row_cell	*cells = *row_cells_ptr;
+	u_int			 cap = *row_cap_ptr;
+	u_int			 x, cellused = 0, cellsize, run, rtime = 0;
+	u_short			 rflags = 0;
+	struct osc133_data	 osc;
+	struct grid_style_key	 sk;
 
-static int
-encode_one_row(struct ckpt_writer *w, struct grid *gd, u_int y,
-    struct hyperlinks *hl, struct style_lru *lru, struct u32_map *utf8_map,
-    struct u32_map *link_map, u_char *ascii_buf, size_t ascii_cap,
-    char **cause)
-{
-	const struct grid_line	*gl;
-	struct grid_cell	 gc;
-	struct grid_style_key	 sk, sk2;
-	u_int			 x, cellused, cellsize, run;
-	u_short			 rflags;
-
-	gl = grid_get_line(gd, y);
-	rflags = gl->flags;
-	cellused = gl->cellused;
-	cellsize = gl->cellsize;
-	if (cellused > cellsize)
-		cellsize = cellused;
-
-	if (ckpt_put_u16(w, rflags, cause) != 0 ||
-	    ckpt_put_u32(w, gl->time, cause) != 0)
-		return (-1);
-	if (rflags & GRID_LINE_OSC133_FLAGS) {
-		if (ckpt_put_u16(w, gl->osc133_data.prompt_col, cause) != 0 ||
-		    ckpt_put_u16(w, gl->osc133_data.cmd_col, cause) != 0 ||
-		    ckpt_put_u16(w, gl->osc133_data.out_start_col,
-		    cause) != 0 ||
-		    ckpt_put_u16(w, gl->osc133_data.out_end_col, cause) != 0 ||
-		    ckpt_put_u8(w, gl->osc133_data.exit_status, cause) != 0)
-			return (-1);
+	cellsize = grid_read_row_cells(gd, y, cells, cap, &cellused, &rflags,
+	    &rtime, &osc);
+	if (cellsize > cap) {
+		cap = cellsize;
+		cells = xreallocarray(cells, cap, sizeof *cells);
+		*row_cells_ptr = cells;
+		*row_cap_ptr = cap;
+		cellsize = grid_read_row_cells(gd, y, cells, cap, &cellused,
+		    &rflags, &rtime, &osc);
 	}
-	if (ckpt_put_u16(w, (uint16_t)cellused, cause) != 0 ||
-	    ckpt_put_u16(w, (uint16_t)cellsize, cause) != 0)
-		return (-1);
+
+	rb->len = 0;
+	rb_u16(rb, rflags);
+	rb_u32(rb, rtime);
+	if (rflags & GRID_LINE_OSC133_FLAGS) {
+		rb_u16(rb, osc.prompt_col);
+		rb_u16(rb, osc.cmd_col);
+		rb_u16(rb, osc.out_start_col);
+		rb_u16(rb, osc.out_end_col);
+		rb_u8(rb, osc.exit_status);
+	}
+	rb_u16(rb, (uint16_t)cellused);
+	rb_u16(rb, (uint16_t)cellsize);
 
 	x = 0;
 	while (x < cellsize) {
-		grid_get_cell(gd, x, y, &gc);
+		const struct grid_row_cell	*rc = &cells[x];
 
 		/* Padding run (right half of wide character). */
-		if (gc.flags & GRID_FLAG_PADDING) {
+		if (rc->flags & GRID_FLAG_PADDING) {
 			run = 1;
-			while (x + run < cellsize) {
-				struct grid_cell	gc2;
-
-				grid_get_cell(gd, x + run, y, &gc2);
-				if (!(gc2.flags & GRID_FLAG_PADDING))
-					break;
+			while (x + run < cellsize &&
+			    (cells[x + run].flags & GRID_FLAG_PADDING))
 				run++;
-			}
-			if (ckpt_put_u8(w, GRID_OP_PADDING, cause) != 0 ||
-			    ckpt_put_varint(w, run, cause) != 0)
-				return (-1);
+			rb_u8(rb, GRID_OP_PADDING);
+			rb_varint(rb, run);
 			x += run;
 			continue;
 		}
 
-		if (cell_get_style(w, &gc, hl, link_map, &sk, cause) != 0 ||
-		    style_lru_emit(w, lru, &sk, cause) != 0)
-			return (-1);
+		cell_get_style(rb, rc, hl, link_map, &sk);
+		style_lru_emit(rb, lru, &sk);
 
 		/* Tab cell. */
-		if (gc.flags & GRID_FLAG_TAB) {
-			if (ckpt_put_u8(w, GRID_OP_TAB_CELL, cause) != 0 ||
-			    ckpt_put_u8(w, gc.data.width, cause) != 0)
-				return (-1);
+		if (rc->flags & GRID_FLAG_TAB) {
+			rb_u8(rb, GRID_OP_TAB_CELL);
+			rb_u8(rb, (uint8_t)rc->uc);
 			x++;
 			continue;
 		}
 
 		/* Blank space RLE (>= 4 spaces of same style). */
-		if (cell_is_plain_ascii(&gc) && gc.data.data[0] == ' ') {
+		if (rc->is_ascii && (rc->uc & 0xffU) == ' ') {
 			run = 1;
 			while (x + run < cellsize) {
-				struct grid_cell	gc2;
+				const struct grid_row_cell *rc2 =
+				    &cells[x + run];
 
-				grid_get_cell(gd, x + run, y, &gc2);
-				if (!cell_is_plain_ascii(&gc2) ||
-				    gc2.data.data[0] != ' ')
-					break;
-				if (gc2.attr != gc.attr ||
-				    cell_style_flags(gc2.flags) != sk.flags ||
-				    gc2.fg != gc.fg || gc2.bg != gc.bg ||
-				    gc2.us != gc.us || gc2.link != gc.link)
+				if (!rc2->is_ascii ||
+				    (rc2->uc & 0xffU) != ' ' ||
+				    !cell_same_style(rc, rc2, sk.flags))
 					break;
 				run++;
 			}
 			if (run >= 4) {
-				if (ckpt_put_u8(w, GRID_OP_RLE_BLANK,
-				    cause) != 0 ||
-				    ckpt_put_varint(w, run, cause) != 0)
-					return (-1);
+				rb_u8(rb, GRID_OP_RLE_BLANK);
+				rb_varint(rb, run);
 				x += run;
 				continue;
 			}
 		}
 
 		/* Contiguous ASCII run with identical style. */
-		if (cell_is_plain_ascii(&gc)) {
-			size_t	n = 0;
+		if (rc->is_ascii) {
+			u_int	start = x, n;
+			u_char	*dst;
 
-			ascii_buf[n++] = gc.data.data[0];
 			x++;
-			while (x < cellsize && n < ascii_cap) {
-				struct grid_cell	gc2;
+			while (x < cellsize) {
+				const struct grid_row_cell *rc2 = &cells[x];
 
-				grid_get_cell(gd, x, y, &gc2);
-				if (!cell_is_plain_ascii(&gc2))
-					break;
-				if (gc2.attr != gc.attr ||
-				    cell_style_flags(gc2.flags) != sk.flags ||
-				    gc2.fg != gc.fg || gc2.bg != gc.bg ||
-				    gc2.us != gc.us || gc2.link != gc.link)
+				if (!rc2->is_ascii ||
+				    !cell_same_style(rc, rc2, sk.flags))
 					break;
 				/* Yield to RLE if 4+ spaces begin here. */
-				if (gc2.data.data[0] == ' ' &&
-				    x + 3 < cellsize) {
-					struct grid_cell	g3, g4, g5;
-
-					grid_get_cell(gd, x + 1, y, &g3);
-					grid_get_cell(gd, x + 2, y, &g4);
-					grid_get_cell(gd, x + 3, y, &g5);
-					if (cell_is_plain_ascii(&g3) &&
-					    g3.data.data[0] == ' ' &&
-					    cell_is_plain_ascii(&g4) &&
-					    g4.data.data[0] == ' ' &&
-					    cell_is_plain_ascii(&g5) &&
-					    g5.data.data[0] == ' ' &&
-					    g3.fg == gc.fg && g3.bg == gc.bg &&
-					    g4.fg == gc.fg && g4.bg == gc.bg &&
-					    g5.fg == gc.fg && g5.bg == gc.bg)
-						break;
-				}
-				ascii_buf[n++] = gc2.data.data[0];
+				if ((rc2->uc & 0xffU) == ' ' &&
+				    x + 3 < cellsize &&
+				    cells[x + 1].is_ascii &&
+				    (cells[x + 1].uc & 0xffU) == ' ' &&
+				    cells[x + 2].is_ascii &&
+				    (cells[x + 2].uc & 0xffU) == ' ' &&
+				    cells[x + 3].is_ascii &&
+				    (cells[x + 3].uc & 0xffU) == ' ' &&
+				    cell_same_style(rc, &cells[x + 1],
+				    sk.flags) &&
+				    cell_same_style(rc, &cells[x + 2],
+				    sk.flags) &&
+				    cell_same_style(rc, &cells[x + 3],
+				    sk.flags))
+					break;
 				x++;
 			}
-			if (ckpt_put_u8(w, GRID_OP_ASCII_RUN, cause) != 0 ||
-			    ckpt_put_varint(w, n, cause) != 0 ||
-			    ckpt_put_bytes(w, ascii_buf, n, cause) != 0)
-				return (-1);
+			n = x - start;
+			rb_u8(rb, GRID_OP_ASCII_RUN);
+			rb_varint(rb, n);
+			rb_ensure(rb, n);
+			dst = rb->data + rb->len;
+			for (run = 0; run < n; run++)
+				dst[run] = (u_char)(cells[start + run].uc &
+				    0xffU);
+			rb->len += n;
 			continue;
 		}
 
-		/* Inline 1..3 byte UTF-8 (including CJK BMP & control bytes). */
-		if (gc.data.size <= 3) {
-			if (ckpt_put_u8(w, GRID_OP_UTF8_INLINE, cause) != 0 ||
-			    ckpt_put_u8(w, gc.data.width, cause) != 0 ||
-			    ckpt_put_u8(w, gc.data.size, cause) != 0 ||
-			    ckpt_put_bytes(w, gc.data.data, gc.data.size,
-			    cause) != 0)
-				return (-1);
-			x++;
-			continue;
+		/* Inline 1..3 byte UTF-8 (CJK BMP & control bytes), zero lookup. */
+		{
+			u_int	ulen = UTF8_GET_SIZE(rc->uc);
+			u_int	uwidth = UTF8_GET_WIDTH(rc->uc);
+
+			if (ulen <= 3) {
+				u_char	ub[3];
+
+				ub[0] = (u_char)(rc->uc & 0xffU);
+				ub[1] = (u_char)((rc->uc >> 8) & 0xffU);
+				ub[2] = (u_char)((rc->uc >> 16) & 0xffU);
+				rb_u8(rb, GRID_OP_UTF8_INLINE);
+				rb_u8(rb, (uint8_t)uwidth);
+				rb_u8(rb, (uint8_t)ulen);
+				if (ulen != 0)
+					rb_bytes(rb, ub, ulen);
+				x++;
+				continue;
+			}
 		}
 
 		/* 4..32 byte UTF-8 (Emoji/ZWJ/combining): inline checkpoint dict. */
 		{
-			utf8_char	uc = 0;
 			int		is_new = 0;
 			u_int		cid;
 
-			utf8_from_data(&gc.data, &uc);
-			/* Key on raw utf8_char (unique within this process). */
-			cid = u32_map_get_or_add(utf8_map, (u_int)uc, &is_new);
+			cid = u32_map_get_or_add(utf8_map, (u_int)rc->uc,
+			    &is_new);
 			if (is_new) {
-				if (ckpt_put_u8(w, GRID_OP_DEF_UTF8,
-				    cause) != 0 ||
-				    ckpt_put_varint(w, cid, cause) != 0 ||
-				    ckpt_put_u8(w, gc.data.width,
-				    cause) != 0 ||
-				    ckpt_put_u8(w, gc.data.size, cause) != 0 ||
-				    ckpt_put_bytes(w, gc.data.data,
-				    gc.data.size, cause) != 0)
-					return (-1);
+				struct utf8_data	ud;
+
+				utf8_to_data(rc->uc, &ud);
+				rb_u8(rb, GRID_OP_DEF_UTF8);
+				rb_varint(rb, cid);
+				rb_u8(rb, ud.width);
+				rb_u8(rb, ud.size);
+				rb_bytes(rb, ud.data, ud.size);
 			}
-			if (ckpt_put_u8(w, GRID_OP_UTF8_REF, cause) != 0 ||
-			    ckpt_put_varint(w, cid, cause) != 0)
-				return (-1);
+			rb_u8(rb, GRID_OP_UTF8_REF);
+			rb_varint(rb, cid);
 			x++;
 		}
 	}
-	(void)sk2;
-	return (0);
+
+	return (ckpt_put_bytes(w, rb->data, rb->len, cause));
 }
 
 static int
@@ -439,9 +543,9 @@ encode_one_grid(struct ckpt_writer *w, u_int term_id, uint8_t slot,
 {
 	struct style_lru	 lru;
 	struct u32_map		 utf8_map, link_map;
-	u_char			*ascii_buf;
-	u_int			 total_rows, y, end, blk;
-	size_t			 ascii_cap;
+	struct row_enc_buf	 rb;
+	struct grid_row_cell	*row_cells;
+	u_int			 row_cap, total_rows, y, end, blk;
 
 	total_rows = gd->hsize + gd->sy;
 	if (ckpt_put_u32(w, term_id, cause) != 0 ||
@@ -458,8 +562,9 @@ encode_one_grid(struct ckpt_writer *w, u_int term_id, uint8_t slot,
 	style_lru_init(&lru);
 	u32_map_init(&utf8_map);
 	u32_map_init(&link_map);
-	ascii_cap = gd->sx < 256 ? 256 : gd->sx;
-	ascii_buf = xmalloc(ascii_cap);
+	rb_init(&rb);
+	row_cap = gd->sx < 256 ? 256 : gd->sx;
+	row_cells = xcalloc(row_cap, sizeof *row_cells);
 
 	y = 0;
 	while (y < total_rows) {
@@ -470,19 +575,21 @@ encode_one_grid(struct ckpt_writer *w, u_int term_id, uint8_t slot,
 			goto fail;
 		end = y + blk;
 		for (; y < end; y++) {
-			if (encode_one_row(w, gd, y, hl, &lru, &utf8_map,
-			    &link_map, ascii_buf, ascii_cap, cause) != 0)
+			if (encode_one_row(w, &rb, gd, y, hl, &lru, &utf8_map,
+			    &link_map, &row_cells, &row_cap, cause) != 0)
 				goto fail;
 		}
 	}
 
-	free(ascii_buf);
+	free(row_cells);
+	rb_free(&rb);
 	u32_map_free(&utf8_map);
 	u32_map_free(&link_map);
 	return (0);
 
 fail:
-	free(ascii_buf);
+	free(row_cells);
+	rb_free(&rb);
 	u32_map_free(&utf8_map);
 	u32_map_free(&link_map);
 	return (-1);
@@ -524,28 +631,180 @@ encode_grid_section(struct ckpt_writer *w,
 	return (0);
 }
 
+/*
+ * Fast buffered reader window backed directly by ckpt_reader's 256 KiB buffer.
+ */
+struct grid_in {
+	struct ckpt_reader	*r;
+	const u_char		*start;
+	const u_char		*p;
+	const u_char		*end;
+};
+
+static inline void
+gin_refresh(struct grid_in *g)
+{
+	size_t	avail;
+
+	avail = ckpt_reader_peek(g->r, &g->start);
+	g->p = g->start;
+	g->end = g->start + avail;
+}
+
+static inline void
+gin_begin(struct grid_in *g, struct ckpt_reader *r)
+{
+	g->r = r;
+	gin_refresh(g);
+}
+
+static inline void
+gin_sync(struct grid_in *g)
+{
+	if (g->p > g->start) {
+		ckpt_reader_consume(g->r, (size_t)(g->p - g->start));
+		g->start = g->p;
+	}
+}
+
+static inline int
+gin_u8(struct grid_in *g, uint8_t *v, char **cause)
+{
+	if (g->p < g->end) {
+		*v = *g->p++;
+		return (0);
+	}
+	gin_sync(g);
+	if (ckpt_get_u8(g->r, v, cause) != 0)
+		return (-1);
+	gin_refresh(g);
+	return (0);
+}
+
+static inline int
+gin_u16(struct grid_in *g, uint16_t *v, char **cause)
+{
+	if (g->end - g->p >= 2) {
+		*v = (uint16_t)g->p[0] | ((uint16_t)g->p[1] << 8);
+		g->p += 2;
+		return (0);
+	}
+	gin_sync(g);
+	if (ckpt_get_u16(g->r, v, cause) != 0)
+		return (-1);
+	gin_refresh(g);
+	return (0);
+}
+
+static inline int
+gin_u32(struct grid_in *g, uint32_t *v, char **cause)
+{
+	if (g->end - g->p >= 4) {
+		*v = (uint32_t)g->p[0] | ((uint32_t)g->p[1] << 8) |
+		    ((uint32_t)g->p[2] << 16) | ((uint32_t)g->p[3] << 24);
+		g->p += 4;
+		return (0);
+	}
+	gin_sync(g);
+	if (ckpt_get_u32(g->r, v, cause) != 0)
+		return (-1);
+	gin_refresh(g);
+	return (0);
+}
+
+static inline int
+gin_i32(struct grid_in *g, int32_t *v, char **cause)
+{
+	uint32_t	u;
+
+	if (gin_u32(g, &u, cause) != 0)
+		return (-1);
+	*v = (int32_t)u;
+	return (0);
+}
+
+static inline int
+gin_varint(struct grid_in *g, uint64_t *v, char **cause)
+{
+	if (g->p < g->end && (*g->p & 0x80U) == 0) {
+		*v = *g->p++;
+		return (0);
+	}
+	if (g->end - g->p >= 2 && (g->p[1] & 0x80U) == 0) {
+		*v = (uint64_t)(g->p[0] & 0x7fU) |
+		    ((uint64_t)g->p[1] << 7);
+		g->p += 2;
+		return (0);
+	}
+	gin_sync(g);
+	if (ckpt_get_varint(g->r, v, cause) != 0)
+		return (-1);
+	gin_refresh(g);
+	return (0);
+}
+
+static inline int
+gin_bytes(struct grid_in *g, void *dst, size_t n, char **cause)
+{
+	if ((size_t)(g->end - g->p) >= n) {
+		if (dst != NULL && n != 0)
+			memcpy(dst, g->p, n);
+		g->p += n;
+		return (0);
+	}
+	gin_sync(g);
+	if (ckpt_get_bytes(g->r, dst, n, cause) != 0)
+		return (-1);
+	gin_refresh(g);
+	return (0);
+}
+
+static inline int
+gin_str(struct grid_in *g, char **out, size_t max_len, char **cause)
+{
+	gin_sync(g);
+	if (ckpt_get_str(g->r, out, max_len, cause) != 0)
+		return (-1);
+	gin_refresh(g);
+	return (0);
+}
+
+/* Resolved checkpoint UTF-8 dictionary entry (interned once on OP_DEF_UTF8). */
+struct dec_utf8_entry {
+	utf8_char	uc;
+	u_char		ulen;
+	u_char		width;
+};
+
 /* Decoder state for one GRID payload. */
 struct grid_dec_state {
-	struct grid_style_key	 styles[GRID_STYLE_SLOTS];
-	uint8_t			 style_valid[GRID_STYLE_SLOTS];
-	int			 cur_style;
+	struct grid_builder_style	 styles[GRID_STYLE_SLOTS];
+	uint8_t				 style_valid[GRID_STYLE_SLOTS];
+	int				 cur_style;
 
-	struct utf8_data	*utf8_tab;
-	size_t			 utf8_cap;
+	struct dec_utf8_entry		*utf8_tab;
+	size_t				 utf8_cap;
 
-	u_int			*link_tab;
-	size_t			 link_cap;
+	u_int				*link_tab;
+	size_t				 link_cap;
 
-	struct grid_cell	*row_cells;
-	size_t			 row_cap;
+	struct grid_line_builder	 builder;
 };
+
+static void
+grid_dec_init(struct grid_dec_state *ds)
+{
+	memset(ds, 0, sizeof *ds);
+	ds->cur_style = -1;
+	grid_builder_init(&ds->builder);
+}
 
 static void
 grid_dec_free(struct grid_dec_state *ds)
 {
+	grid_builder_free(&ds->builder);
 	free(ds->utf8_tab);
 	free(ds->link_tab);
-	free(ds->row_cells);
 	memset(ds, 0, sizeof *ds);
 }
 
@@ -581,32 +840,8 @@ grid_dec_ensure_link(struct grid_dec_state *ds, size_t idx)
 	ds->link_cap = ncap;
 }
 
-static void
-grid_dec_ensure_row(struct grid_dec_state *ds, size_t n)
-{
-	if (n <= ds->row_cap)
-		return;
-	ds->row_cells = xreallocarray(ds->row_cells, n, sizeof *ds->row_cells);
-	ds->row_cap = n;
-}
-
-static void
-apply_style_to_cell(struct grid_cell *gc, const struct grid_style_key *sk,
-    const struct grid_dec_state *ds)
-{
-	gc->attr = sk->attr;
-	gc->flags = sk->flags;
-	gc->fg = sk->fg;
-	gc->bg = sk->bg;
-	gc->us = sk->us;
-	if (sk->link != 0 && sk->link < ds->link_cap)
-		gc->link = ds->link_tab[sk->link];
-	else
-		gc->link = 0;
-}
-
 static int
-decode_one_row(struct ckpt_reader *r, struct grid_dec_state *ds,
+decode_one_row(struct grid_in *gin, struct grid_dec_state *ds,
     struct grid *gd, struct hyperlinks *hl, int is_history, u_int vp_y,
     int validate_only, char **cause)
 {
@@ -619,82 +854,91 @@ decode_one_row(struct ckpt_reader *r, struct grid_dec_state *ds,
 	int32_t			 fg, bg, us;
 	uint64_t		 cnt, id;
 
-	memset(&osc, 0, sizeof osc);
-	if (ckpt_get_u16(r, &rflags, cause) != 0 ||
-	    ckpt_get_u32(r, &rtime, cause) != 0)
+	if (gin_u16(gin, &rflags, cause) != 0 ||
+	    gin_u32(gin, &rtime, cause) != 0)
 		return (-1);
 	if (rflags & GRID_LINE_OSC133_FLAGS) {
-		if (ckpt_get_u16(r, &osc.prompt_col, cause) != 0 ||
-		    ckpt_get_u16(r, &osc.cmd_col, cause) != 0 ||
-		    ckpt_get_u16(r, &osc.out_start_col, cause) != 0 ||
-		    ckpt_get_u16(r, &osc.out_end_col, cause) != 0 ||
-		    ckpt_get_u8(r, &osc.exit_status, cause) != 0)
+		memset(&osc, 0, sizeof osc);
+		if (gin_u16(gin, &osc.prompt_col, cause) != 0 ||
+		    gin_u16(gin, &osc.cmd_col, cause) != 0 ||
+		    gin_u16(gin, &osc.out_start_col, cause) != 0 ||
+		    gin_u16(gin, &osc.out_end_col, cause) != 0 ||
+		    gin_u8(gin, &osc.exit_status, cause) != 0)
 			return (-1);
 	}
-	if (ckpt_get_u16(r, &cellused, cause) != 0 ||
-	    ckpt_get_u16(r, &cellsize, cause) != 0)
+	if (gin_u16(gin, &cellused, cause) != 0 ||
+	    gin_u16(gin, &cellsize, cause) != 0)
 		return (-1);
 	if (cellsize > CLIENT_MAX_TERM_SIZE || cellused > cellsize) {
 		xasprintf(cause, "grid row cellused=%u cellsize=%u invalid",
 		    cellused, cellsize);
 		return (-1);
 	}
-	if (!validate_only && cellsize != 0)
-		grid_dec_ensure_row(ds, cellsize);
+	if (!validate_only) {
+		grid_builder_begin(&ds->builder, cellsize, cellused, rflags,
+		    rtime, (rflags & GRID_LINE_OSC133_FLAGS) ? &osc : NULL);
+	}
 
 	while (col < cellsize) {
-		if (ckpt_get_u8(r, &op, cause) != 0)
-			return (-1);
+		if (gin_u8(gin, &op, cause) != 0)
+			goto fail;
 		switch (op) {
-		case GRID_OP_SET_STYLE:
-			if (ckpt_get_u8(r, &slot, cause) != 0 ||
-			    ckpt_get_u16(r, &sattr, cause) != 0 ||
-			    ckpt_get_u8(r, &sflags, cause) != 0 ||
-			    ckpt_get_i32(r, &fg, cause) != 0 ||
-			    ckpt_get_i32(r, &bg, cause) != 0 ||
-			    ckpt_get_i32(r, &us, cause) != 0 ||
-			    ckpt_get_varint(r, &id, cause) != 0)
-				return (-1);
+		case GRID_OP_SET_STYLE: {
+			struct grid_builder_style *st;
+
+			if (gin_u8(gin, &slot, cause) != 0 ||
+			    gin_u16(gin, &sattr, cause) != 0 ||
+			    gin_u8(gin, &sflags, cause) != 0 ||
+			    gin_i32(gin, &fg, cause) != 0 ||
+			    gin_i32(gin, &bg, cause) != 0 ||
+			    gin_i32(gin, &us, cause) != 0 ||
+			    gin_varint(gin, &id, cause) != 0)
+				goto fail;
 			if (slot >= GRID_STYLE_SLOTS) {
 				xasprintf(cause, "bad grid style slot %u",
 				    slot);
-				return (-1);
+				goto fail;
 			}
-			ds->styles[slot].attr = sattr;
-			ds->styles[slot].flags = sflags;
-			ds->styles[slot].fg = fg;
-			ds->styles[slot].bg = bg;
-			ds->styles[slot].us = us;
-			ds->styles[slot].link = (u_int)id;
+			st = &ds->styles[slot];
+			st->attr = sattr;
+			st->flags = sflags;
+			st->fg = fg;
+			st->bg = bg;
+			st->us = us;
+			st->link = (!validate_only && id != 0 &&
+			    id < ds->link_cap) ? ds->link_tab[id] : 0;
+			if (!validate_only)
+				grid_builder_prepare_style(st);
 			ds->style_valid[slot] = 1;
 			ds->cur_style = slot;
 			break;
+		}
 		case GRID_OP_USE_STYLE:
-			if (ckpt_get_u8(r, &slot, cause) != 0)
-				return (-1);
+			if (gin_u8(gin, &slot, cause) != 0)
+				goto fail;
 			if (slot >= GRID_STYLE_SLOTS || !ds->style_valid[slot]) {
 				xasprintf(cause, "invalid grid style slot %u",
 				    slot);
-				return (-1);
+				goto fail;
 			}
 			ds->cur_style = slot;
 			break;
 		case GRID_OP_DEF_LINK: {
 			char	*id_str = NULL, *uri_str = NULL;
 
-			if (ckpt_get_varint(r, &id, cause) != 0 ||
-			    ckpt_get_str(r, &id_str, 4096, cause) != 0 ||
-			    ckpt_get_str(r, &uri_str, 4096, cause) != 0) {
+			if (gin_varint(gin, &id, cause) != 0 ||
+			    gin_str(gin, &id_str, 4096, cause) != 0 ||
+			    gin_str(gin, &uri_str, 4096, cause) != 0) {
 				free(id_str);
 				free(uri_str);
-				return (-1);
+				goto fail;
 			}
 			if (id == 0 || id > 65536) {
 				free(id_str);
 				free(uri_str);
 				xasprintf(cause, "bad hyperlink id %llu",
 				    (unsigned long long)id);
-				return (-1);
+				goto fail;
 			}
 			if (!validate_only && hl != NULL) {
 				grid_dec_ensure_link(ds, (size_t)id);
@@ -707,170 +951,142 @@ decode_one_row(struct ckpt_reader *r, struct grid_dec_state *ds,
 		}
 		case GRID_OP_DEF_UTF8: {
 			struct utf8_data	ud;
+			utf8_char		uc = 0;
 
 			memset(&ud, 0, sizeof ud);
-			if (ckpt_get_varint(r, &id, cause) != 0 ||
-			    ckpt_get_u8(r, &width, cause) != 0 ||
-			    ckpt_get_u8(r, &ulen, cause) != 0)
-				return (-1);
+			if (gin_varint(gin, &id, cause) != 0 ||
+			    gin_u8(gin, &width, cause) != 0 ||
+			    gin_u8(gin, &ulen, cause) != 0)
+				goto fail;
 			if (id == 0 || id > 1048576 || ulen < 4 ||
-			    ulen > UTF8_SIZE) {
+			    ulen > UTF8_SIZE || width > 2) {
 				xasprintf(cause,
-				    "bad DEF_UTF8 id=%llu len=%u",
-				    (unsigned long long)id, ulen);
-				return (-1);
+				    "bad DEF_UTF8 id=%llu len=%u width=%u",
+				    (unsigned long long)id, ulen, width);
+				goto fail;
 			}
-			if (ckpt_get_bytes(r, ud.data, ulen, cause) != 0)
-				return (-1);
+			if (gin_bytes(gin, ud.data, ulen, cause) != 0)
+				goto fail;
 			ud.size = ulen;
 			ud.have = ulen;
 			ud.width = width;
+			if (!validate_only)
+				utf8_from_data(&ud, &uc);
 			grid_dec_ensure_utf8(ds, (size_t)id);
-			ds->utf8_tab[id] = ud;
+			ds->utf8_tab[id].uc = uc;
+			ds->utf8_tab[id].ulen = ulen;
+			ds->utf8_tab[id].width = width;
 			break;
 		}
 		case GRID_OP_PADDING:
-			if (ckpt_get_varint(r, &cnt, cause) != 0)
-				return (-1);
+			if (gin_varint(gin, &cnt, cause) != 0)
+				goto fail;
 			if (cnt == 0 || cnt > (uint64_t)(cellsize - col)) {
 				xasprintf(cause, "padding run overflows row");
-				return (-1);
+				goto fail;
 			}
-			if (!validate_only) {
-				u_int	k;
-
-				for (k = 0; k < (u_int)cnt; k++) {
-					struct grid_cell *gc =
-					    &ds->row_cells[col + k];
-
-					memset(gc, 0, sizeof *gc);
-					gc->data.data[0] = '!';
-					gc->flags = GRID_FLAG_PADDING;
-					gc->fg = 8;
-					gc->bg = 8;
-					gc->us = 8;
-				}
-			}
+			if (!validate_only)
+				grid_builder_padding(&ds->builder, (u_int)cnt);
 			col += (u_int)cnt;
 			break;
 		case GRID_OP_TAB_CELL:
 			if (ds->cur_style < 0) {
 				xasprintf(cause, "TAB_CELL before style");
-				return (-1);
+				goto fail;
 			}
-			if (ckpt_get_u8(r, &width, cause) != 0)
-				return (-1);
-			if (!validate_only) {
-				struct grid_cell *gc = &ds->row_cells[col];
-
-				memset(gc, 0, sizeof *gc);
-				apply_style_to_cell(gc,
-				    &ds->styles[ds->cur_style], ds);
-				gc->flags |= GRID_FLAG_TAB;
-				gc->data.data[0] = ' ';
-				gc->data.size = 1;
-				gc->data.have = 1;
-				gc->data.width = width;
-			}
+			if (gin_u8(gin, &width, cause) != 0)
+				goto fail;
+			if (!validate_only)
+				grid_builder_tab(&ds->builder,
+				    &ds->styles[ds->cur_style], width);
 			col++;
 			break;
 		case GRID_OP_RLE_BLANK:
 			if (ds->cur_style < 0) {
 				xasprintf(cause, "RLE_BLANK before style");
-				return (-1);
+				goto fail;
 			}
-			if (ckpt_get_varint(r, &cnt, cause) != 0)
-				return (-1);
+			if (gin_varint(gin, &cnt, cause) != 0)
+				goto fail;
 			if (cnt == 0 || cnt > (uint64_t)(cellsize - col)) {
 				xasprintf(cause, "RLE_BLANK overflows row");
-				return (-1);
+				goto fail;
 			}
-			if (!validate_only) {
-				struct grid_cell	tpl;
-				u_int			k;
-
-				memset(&tpl, 0, sizeof tpl);
-				apply_style_to_cell(&tpl,
-				    &ds->styles[ds->cur_style], ds);
-				tpl.data.data[0] = ' ';
-				tpl.data.size = 1;
-				tpl.data.have = 1;
-				tpl.data.width = 1;
-				for (k = 0; k < (u_int)cnt; k++)
-					ds->row_cells[col + k] = tpl;
-			}
+			if (!validate_only)
+				grid_builder_rle_blank(&ds->builder,
+				    &ds->styles[ds->cur_style], (u_int)cnt);
 			col += (u_int)cnt;
 			break;
-		case GRID_OP_ASCII_RUN: {
-			u_char		buf[256];
-			uint64_t	left;
-			size_t		take, k;
-			struct grid_cell tpl;
-
+		case GRID_OP_ASCII_RUN:
 			if (ds->cur_style < 0) {
 				xasprintf(cause, "ASCII_RUN before style");
-				return (-1);
+				goto fail;
 			}
-			if (ckpt_get_varint(r, &cnt, cause) != 0)
-				return (-1);
+			if (gin_varint(gin, &cnt, cause) != 0)
+				goto fail;
 			if (cnt == 0 || cnt > (uint64_t)(cellsize - col)) {
 				xasprintf(cause, "ASCII_RUN overflows row");
-				return (-1);
+				goto fail;
 			}
-			memset(&tpl, 0, sizeof tpl);
-			if (!validate_only) {
-				apply_style_to_cell(&tpl,
-				    &ds->styles[ds->cur_style], ds);
-				tpl.data.size = 1;
-				tpl.data.have = 1;
-				tpl.data.width = 1;
-			}
-			left = cnt;
-			while (left != 0) {
-				take = left < sizeof buf ? (size_t)left :
-				    sizeof buf;
-				if (ckpt_get_bytes(r, buf, take, cause) != 0)
-					return (-1);
-				if (!validate_only) {
-					for (k = 0; k < take; k++) {
-						tpl.data.data[0] = buf[k];
-						ds->row_cells[col++] = tpl;
-					}
-				} else
+			if (validate_only) {
+				if (gin_bytes(gin, NULL, (size_t)cnt,
+				    cause) != 0)
+					goto fail;
+				col += (u_int)cnt;
+			} else if ((size_t)(gin->end - gin->p) >= (size_t)cnt) {
+				grid_builder_ascii_run(&ds->builder,
+				    &ds->styles[ds->cur_style], gin->p,
+				    (u_int)cnt);
+				gin->p += (size_t)cnt;
+				col += (u_int)cnt;
+			} else {
+				u_char		buf[256];
+				uint64_t	left = cnt;
+				size_t		take;
+
+				while (left != 0) {
+					take = left < sizeof buf ?
+					    (size_t)left : sizeof buf;
+					if (gin_bytes(gin, buf, take,
+					    cause) != 0)
+						goto fail;
+					grid_builder_ascii_run(&ds->builder,
+					    &ds->styles[ds->cur_style], buf,
+					    (u_int)take);
 					col += (u_int)take;
-				left -= take;
+					left -= take;
+				}
 			}
 			break;
-		}
 		case GRID_OP_UTF8_INLINE: {
-			u_char	ubuf[3];
+			u_char	ubuf[3] = { 0, 0, 0 };
 
 			if (ds->cur_style < 0) {
 				xasprintf(cause, "UTF8_INLINE before style");
-				return (-1);
+				goto fail;
 			}
-			if (ckpt_get_u8(r, &width, cause) != 0 ||
-			    ckpt_get_u8(r, &ulen, cause) != 0)
-				return (-1);
-			if (ulen > 3) {
-				xasprintf(cause, "bad UTF8_INLINE len %u",
-				    ulen);
-				return (-1);
+			if (gin_u8(gin, &width, cause) != 0 ||
+			    gin_u8(gin, &ulen, cause) != 0)
+				goto fail;
+			if (ulen > 3 || width > 2) {
+				xasprintf(cause,
+				    "bad UTF8_INLINE len=%u width=%u",
+				    ulen, width);
+				goto fail;
 			}
 			if (ulen != 0 &&
-			    ckpt_get_bytes(r, ubuf, ulen, cause) != 0)
-				return (-1);
+			    gin_bytes(gin, ubuf, ulen, cause) != 0)
+				goto fail;
 			if (!validate_only) {
-				struct grid_cell *gc = &ds->row_cells[col];
+				utf8_char uc = UTF8_SET_SIZE(ulen) |
+				    UTF8_SET_WIDTH(width) |
+				    (utf8_char)ubuf[0] |
+				    ((utf8_char)ubuf[1] << 8) |
+				    ((utf8_char)ubuf[2] << 16);
 
-				memset(gc, 0, sizeof *gc);
-				apply_style_to_cell(gc,
-				    &ds->styles[ds->cur_style], ds);
-				if (ulen != 0)
-					memcpy(gc->data.data, ubuf, ulen);
-				gc->data.size = ulen;
-				gc->data.have = ulen;
-				gc->data.width = width;
+				grid_builder_utf8(&ds->builder,
+				    &ds->styles[ds->cur_style], uc, ulen,
+				    width);
 			}
 			col++;
 			break;
@@ -878,37 +1094,38 @@ decode_one_row(struct ckpt_reader *r, struct grid_dec_state *ds,
 		case GRID_OP_UTF8_REF:
 			if (ds->cur_style < 0) {
 				xasprintf(cause, "UTF8_REF before style");
-				return (-1);
+				goto fail;
 			}
-			if (ckpt_get_varint(r, &id, cause) != 0)
-				return (-1);
+			if (gin_varint(gin, &id, cause) != 0)
+				goto fail;
 			if (id == 0 || id >= ds->utf8_cap ||
-			    ds->utf8_tab[id].size == 0) {
+			    ds->utf8_tab[id].ulen == 0) {
 				xasprintf(cause, "undefined UTF8_REF %llu",
 				    (unsigned long long)id);
-				return (-1);
+				goto fail;
 			}
-			if (!validate_only) {
-				struct grid_cell *gc = &ds->row_cells[col];
-
-				memset(gc, 0, sizeof *gc);
-				apply_style_to_cell(gc,
-				    &ds->styles[ds->cur_style], ds);
-				gc->data = ds->utf8_tab[id];
-			}
+			if (!validate_only)
+				grid_builder_utf8(&ds->builder,
+				    &ds->styles[ds->cur_style],
+				    ds->utf8_tab[id].uc,
+				    ds->utf8_tab[id].ulen,
+				    ds->utf8_tab[id].width);
 			col++;
 			break;
 		default:
 			xasprintf(cause, "unknown grid opcode 0x%02x", op);
-			return (-1);
+			goto fail;
 		}
 	}
 
 	if (!validate_only)
-		grid_restore_line(gd, is_history, vp_y, ds->row_cells,
-		    cellsize, cellused, rflags, rtime,
-		    (rflags & GRID_LINE_OSC133_FLAGS) ? &osc : NULL);
+		grid_builder_commit(&ds->builder, gd, is_history, vp_y);
 	return (0);
+
+fail:
+	if (!validate_only)
+		grid_builder_abort(&ds->builder);
+	return (-1);
 }
 
 static int
@@ -921,6 +1138,7 @@ decode_one_grid(struct ckpt_reader *r, struct restart_staging *st,
 	struct grid		*gd = NULL;
 	struct hyperlinks	*hl = NULL;
 	struct grid_dec_state	 ds;
+	struct grid_in		 gin;
 	u_int			 total_rows, y, end;
 	uint16_t		 blk;
 
@@ -961,13 +1179,13 @@ decode_one_grid(struct ckpt_reader *r, struct restart_staging *st,
 		gd->hscrolled = hscrolled;
 	}
 
-	memset(&ds, 0, sizeof ds);
-	ds.cur_style = -1;
+	grid_dec_init(&ds);
+	gin_begin(&gin, r);
 
 	total_rows = hsize + sy;
 	y = 0;
 	while (y < total_rows) {
-		if (ckpt_get_u16(r, &blk, cause) != 0)
+		if (gin_u16(&gin, &blk, cause) != 0)
 			goto fail;
 		if (blk == 0 || blk > total_rows - y) {
 			xasprintf(cause, "bad grid row block size %u", blk);
@@ -978,12 +1196,13 @@ decode_one_grid(struct ckpt_reader *r, struct restart_staging *st,
 			int	is_hist = (y < hsize);
 			u_int	vp_y = is_hist ? 0 : (y - hsize);
 
-			if (decode_one_row(r, &ds, gd, hl, is_hist, vp_y,
+			if (decode_one_row(&gin, &ds, gd, hl, is_hist, vp_y,
 			    validate_only, cause) != 0)
 				goto fail;
 		}
 	}
 
+	gin_sync(&gin);
 	grid_dec_free(&ds);
 	if (!validate_only) {
 		if (slot == RESTART_GRID_SLOT_PRIMARY) {
@@ -999,6 +1218,7 @@ decode_one_grid(struct ckpt_reader *r, struct restart_staging *st,
 	return (0);
 
 fail:
+	gin_sync(&gin);
 	grid_dec_free(&ds);
 	if (gd != NULL)
 		grid_destroy(gd);

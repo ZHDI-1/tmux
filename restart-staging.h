@@ -399,8 +399,60 @@ void	 server_acl_restore_entry(uint64_t, int);
 void	 key_bindings_clear_all(void);
 void	 proc_set_peer_read(struct tmuxpeer *, int);
 void	 server_child_sweep(void);
-void	 grid_restore_line(struct grid *, int, u_int, const struct grid_cell *,
-	     u_int, u_int, u_short, u_int, const struct osc133_data *);
+void	 session_group_restore_add(struct session_group *, struct session *);
+/* Firewall 2 compact row-view and run-builder types for GRID codec. */
+struct grid_row_cell {
+	utf8_char	 uc;
+	u_short		 attr;
+	u_char		 flags;
+	u_char		 is_ascii;
+	int		 fg;
+	int		 bg;
+	int		 us;
+	u_int		 link;
+};
+
+struct grid_builder_style {
+	u_short		 attr;
+	u_char		 flags;
+	u_char		 extended;
+	int		 fg;
+	int		 bg;
+	int		 us;
+	u_int		 link;
+	u_char		 compact_flags;
+	u_char		 compact_attr;
+	u_char		 compact_fg;
+	u_char		 compact_bg;
+};
+
+struct grid_line_builder {
+	struct grid_line	 gl;
+	u_int			 col;
+	struct grid_extd_entry	*ext_buf;
+	u_int			 ext_used;
+	u_int			 ext_cap;
+};
+
+u_int	 grid_read_row_cells(const struct grid *, u_int, struct grid_row_cell *,
+	     u_int, u_int *, u_short *, u_int *, struct osc133_data *);
+void	 grid_builder_init(struct grid_line_builder *);
+void	 grid_builder_free(struct grid_line_builder *);
+void	 grid_builder_prepare_style(struct grid_builder_style *);
+void	 grid_builder_begin(struct grid_line_builder *, u_int, u_int, u_short,
+	     u_int, const struct osc133_data *);
+void	 grid_builder_ascii_run(struct grid_line_builder *,
+	     const struct grid_builder_style *, const u_char *, u_int);
+void	 grid_builder_rle_blank(struct grid_line_builder *,
+	     const struct grid_builder_style *, u_int);
+void	 grid_builder_padding(struct grid_line_builder *, u_int);
+void	 grid_builder_utf8(struct grid_line_builder *,
+	     const struct grid_builder_style *, utf8_char, u_char, u_char);
+void	 grid_builder_tab(struct grid_line_builder *,
+	     const struct grid_builder_style *, u_char);
+void	 grid_builder_commit(struct grid_line_builder *, struct grid *, int,
+	     u_int);
+void	 grid_builder_abort(struct grid_line_builder *);
 int	 hyperlinks_get_entry(struct hyperlinks *, u_int, const char **,
 	     const char **);
 int	 input_checkpoint_encode(struct input_ctx *, u_char **, size_t *);

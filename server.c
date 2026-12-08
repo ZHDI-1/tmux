@@ -208,6 +208,8 @@ server_start(struct tmuxproc *client, uint64_t flags, struct event_base *base,
 	server_proc = proc_start("server");
 
 	proc_set_signals(server_proc, server_signal);
+	if (restart_exec_activated())
+		sigdelset(&oldset, SIGCHLD);
 	sigprocmask(SIG_SETMASK, &oldset, NULL);
 
 	if (log_get_level() > 1)
@@ -616,7 +618,7 @@ server_add_accept(int timeout)
 
 	if (event_initialized(&server_ev_accept))
 		event_del(&server_ev_accept);
-	if (timeout < 0)
+	if (timeout < 0 || server_restart_is_committed())
 		return;
 
 	if (timeout == 0) {

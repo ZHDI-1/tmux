@@ -2796,62 +2796,420 @@ grid_cell_attr_string(int attr)
 }
 
 /*
- * Firewall 2 restore helper: populate one history or viewport line using
- * grid.c's own xpool/radix primitives without leaking internals to codecs.
+ * Firewall 2 bulk row reader: unpack an entire row into a compact 24-byte
+ * grid_row_cell buffer with a single radix lookup and zero utf8_to_data calls.
  */
-void
-grid_restore_line(struct grid *gd, int is_history, u_int vp_y,
-    const struct grid_cell *cells, u_int ncells, u_int cellused,
-    u_short rflags, u_int rtime, const struct osc133_data *osc)
+u_int
+grid_read_row_cells(const struct grid *gd, u_int y, struct grid_row_cell *out,
+    u_int out_cap, u_int *cellused_out, u_short *rflags_out, u_int *rtime_out,
+    struct osc133_data *osc_out)
 {
-	struct grid_line	 gl;
-	struct grid_line	*dst;
-	u_int			 x;
+	const struct grid_line	*gl;
+	const utf8_char		 ascii_mask = UTF8_SET_SIZE(1)|UTF8_SET_WIDTH(1);
+	u_int			 x, ncells, csize;
 
-	memset(&gl, 0, sizeof gl);
-	gl.time = rtime;
-	gl.flags = rflags & ~(GRID_LINE_EXTENDED|GRID_LINE_HYPERLINK|
-	    GRID_LINE_NON_UNIT_WIDTH);
-	if (osc != NULL)
-		gl.osc133_data = *osc;
+	gl = grid_get_line((struct grid *)gd, y);
+	*rflags_out = gl->flags;
+	*rtime_out = gl->time;
+	*cellused_out = gl->cellused;
+	if (osc_out != NULL)
+		*osc_out = gl->osc133_data;
 
-	if (ncells != 0) {
-		gl.celldata = xpool_reallocarray_private(NULL, ncells,
-		    sizeof *gl.celldata);
-		gl.cellsize = (u_short)ncells;
-		gl.cellused = (u_short)(cellused <= ncells ? cellused : ncells);
+	csize = gl->cellsize;
+	ncells = csize;
+	if (gl->cellused > ncells)
+		ncells = gl->cellused;
+	if (ncells > out_cap)
+		return (ncells);
+
+	if (!(gl->flags & GRID_LINE_EXTENDED)) {
 		for (x = 0; x < ncells; x++) {
-			struct grid_cell_entry	*gce = &gl.celldata[x];
-			const struct grid_cell	*gc = &cells[x];
+			struct grid_row_cell		*rc = &out[x];
+			const struct grid_cell_entry	*gce;
+			u_char				 ch;
 
-			gce->flags = 0;
-			if (grid_need_extended_cell(gce, gc)) {
-				grid_extended_cell(&gl, gce, gc);
-			} else if (gc->flags & GRID_FLAG_PADDING) {
-				gce->flags = GRID_FLAG_PADDING;
-				gce->data.attr = 0;
-				gce->data.fg = 8;
-				gce->data.bg = 8;
-				gce->data.data = '!';
-				gl.flags |= GRID_LINE_NON_UNIT_WIDTH;
-			} else {
-				grid_store_cell(gce, gc, gc->data.size > 0 ?
-				    gc->data.data[0] : ' ');
-				if (gc->flags & GRID_FLAG_CLEARED)
-					gce->flags |= GRID_FLAG_CLEARED;
-				if (gc->data.width != 1)
-					gl.flags |= GRID_LINE_NON_UNIT_WIDTH;
+			if (x >= csize) {
+				rc->uc = ascii_mask | ' ';
+				rc->attr = 0;
+				rc->flags = 0;
+				rc->is_ascii = 1;
+				rc->fg = 8;
+				rc->bg = 8;
+				rc->us = 8;
+				rc->link = 0;
+				continue;
 			}
+			gce = &gl->celldata[x];
+			rc->flags = gce->flags &
+			    ~(GRID_FLAG_FG256|GRID_FLAG_BG256);
+			rc->attr = gce->data.attr;
+			rc->fg = gce->data.fg;
+			if (gce->flags & GRID_FLAG_FG256)
+				rc->fg |= COLOUR_FLAG_256;
+			rc->bg = gce->data.bg;
+			if (gce->flags & GRID_FLAG_BG256)
+				rc->bg |= COLOUR_FLAG_256;
+			rc->us = 8;
+			rc->link = 0;
+			ch = gce->data.data;
+			rc->uc = ascii_mask | ch;
+			rc->is_ascii = (!(rc->flags &
+			    (GRID_FLAG_PADDING|GRID_FLAG_TAB)) &&
+			    ch >= 0x20 && ch <= 0x7e) ? 1 : 0;
 		}
+		return (ncells);
 	}
 
+	for (x = 0; x < ncells; x++) {
+		struct grid_row_cell		*rc = &out[x];
+		const struct grid_cell_entry	*gce;
+
+		if (x >= csize) {
+			rc->uc = ascii_mask | ' ';
+			rc->attr = 0;
+			rc->flags = 0;
+			rc->is_ascii = 1;
+			rc->fg = 8;
+			rc->bg = 8;
+			rc->us = 8;
+			rc->link = 0;
+			continue;
+		}
+		gce = &gl->celldata[x];
+		if (gce->flags & GRID_FLAG_EXTENDED) {
+			if (gce->offset >= gl->extdsize) {
+				rc->uc = ascii_mask | ' ';
+				rc->attr = 0;
+				rc->flags = 0;
+				rc->is_ascii = 1;
+				rc->fg = 8;
+				rc->bg = 8;
+				rc->us = 8;
+				rc->link = 0;
+			} else {
+				const struct grid_extd_entry *gee =
+				    &gl->extddata[gce->offset];
+				utf8_char uc = gee->data;
+				u_char ch = (u_char)(uc & 0xffU);
+
+				rc->uc = uc;
+				rc->flags = gee->flags;
+				rc->attr = gee->attr;
+				rc->fg = gee->fg;
+				rc->bg = gee->bg;
+				rc->us = gee->us;
+				rc->link = gee->link;
+				rc->is_ascii = (!(gee->flags &
+				    (GRID_FLAG_PADDING|GRID_FLAG_TAB)) &&
+				    (uc & ~0xffU) == ascii_mask &&
+				    ch >= 0x20 && ch <= 0x7e) ? 1 : 0;
+			}
+		} else {
+			u_char	ch = gce->data.data;
+
+			rc->flags = gce->flags &
+			    ~(GRID_FLAG_FG256|GRID_FLAG_BG256);
+			rc->attr = gce->data.attr;
+			rc->fg = gce->data.fg;
+			if (gce->flags & GRID_FLAG_FG256)
+				rc->fg |= COLOUR_FLAG_256;
+			rc->bg = gce->data.bg;
+			if (gce->flags & GRID_FLAG_BG256)
+				rc->bg |= COLOUR_FLAG_256;
+			rc->us = 8;
+			rc->link = 0;
+			rc->uc = ascii_mask | ch;
+			rc->is_ascii = (!(rc->flags &
+			    (GRID_FLAG_PADDING|GRID_FLAG_TAB)) &&
+			    ch >= 0x20 && ch <= 0x7e) ? 1 : 0;
+		}
+	}
+	return (ncells);
+}
+
+/*
+ * Firewall 2 run-based row builder: constructs a restored grid_line directly
+ * from decoded runs with zero intermediate 56-byte grid_cell array and a
+ * single exact-size xpool allocation for extddata.
+ */
+static void
+grid_builder_ensure_ext(struct grid_line_builder *b, u_int need)
+{
+	u_int	ncap;
+
+	if (need <= b->ext_cap)
+		return;
+	ncap = b->ext_cap == 0 ? 256 : b->ext_cap;
+	while (ncap < need)
+		ncap *= 2;
+	b->ext_buf = xreallocarray(b->ext_buf, ncap, sizeof *b->ext_buf);
+	b->ext_cap = ncap;
+}
+
+void
+grid_builder_init(struct grid_line_builder *b)
+{
+	memset(b, 0, sizeof *b);
+}
+
+void
+grid_builder_free(struct grid_line_builder *b)
+{
+	grid_builder_abort(b);
+	free(b->ext_buf);
+	memset(b, 0, sizeof *b);
+}
+
+void
+grid_builder_prepare_style(struct grid_builder_style *st)
+{
+	st->extended = (st->attr > 0xff ||
+	    (st->fg & (COLOUR_FLAG_RGB|COLOUR_FLAG_THEME)) ||
+	    (st->bg & (COLOUR_FLAG_RGB|COLOUR_FLAG_THEME)) ||
+	    st->us != 8 || st->link != 0) ? 1 : 0;
+	st->compact_flags = st->flags;
+	st->compact_fg = (u_char)(st->fg & 0xff);
+	if (st->fg & COLOUR_FLAG_256)
+		st->compact_flags |= GRID_FLAG_FG256;
+	st->compact_bg = (u_char)(st->bg & 0xff);
+	if (st->bg & COLOUR_FLAG_256)
+		st->compact_flags |= GRID_FLAG_BG256;
+	st->compact_attr = (u_char)(st->attr & 0xff);
+}
+
+void
+grid_builder_begin(struct grid_line_builder *b, u_int cellsize, u_int cellused,
+    u_short rflags, u_int rtime, const struct osc133_data *osc)
+{
+	memset(&b->gl, 0, sizeof b->gl);
+	b->gl.time = rtime;
+	b->gl.flags = rflags & ~(GRID_LINE_EXTENDED|GRID_LINE_HYPERLINK|
+	    GRID_LINE_NON_UNIT_WIDTH);
+	if (osc != NULL)
+		b->gl.osc133_data = *osc;
+	b->col = 0;
+	b->ext_used = 0;
+	if (cellsize != 0) {
+		b->gl.celldata = xpool_reallocarray_private(NULL, cellsize,
+		    sizeof *b->gl.celldata);
+		b->gl.cellsize = (u_short)cellsize;
+		b->gl.cellused = (u_short)(cellused <= cellsize ?
+		    cellused : cellsize);
+	}
+}
+
+void
+grid_builder_ascii_run(struct grid_line_builder *b,
+    const struct grid_builder_style *st, const u_char *bytes, u_int n)
+{
+	struct grid_cell_entry	*dst = &b->gl.celldata[b->col];
+	u_int			 k;
+
+	if (!st->extended) {
+		struct grid_cell_entry	tpl;
+
+		tpl.flags = st->compact_flags;
+		tpl.data.attr = st->compact_attr;
+		tpl.data.fg = st->compact_fg;
+		tpl.data.bg = st->compact_bg;
+		for (k = 0; k < n; k++) {
+			tpl.data.data = bytes[k];
+			dst[k] = tpl;
+		}
+		b->col += n;
+		return;
+	}
+
+	{
+		struct grid_extd_entry	*ext, tpl;
+		u_char			 cflags = st->flags & ~GRID_FLAG_CLEARED;
+		u_int			 idx = b->ext_used;
+		const utf8_char		 ascii_mask =
+		    UTF8_SET_SIZE(1)|UTF8_SET_WIDTH(1);
+
+		grid_builder_ensure_ext(b, idx + n);
+		ext = b->ext_buf;
+		tpl.attr = st->attr;
+		tpl.flags = cflags;
+		tpl.fg = st->fg;
+		tpl.bg = st->bg;
+		tpl.us = st->us;
+		tpl.link = st->link;
+		if (st->link != 0)
+			b->gl.flags |= GRID_LINE_HYPERLINK;
+		for (k = 0; k < n; k++) {
+			dst[k].offset = idx + k;
+			dst[k].flags = cflags | GRID_FLAG_EXTENDED;
+			tpl.data = ascii_mask | bytes[k];
+			ext[idx + k] = tpl;
+		}
+		b->ext_used = idx + n;
+		b->col += n;
+	}
+}
+
+void
+grid_builder_rle_blank(struct grid_line_builder *b,
+    const struct grid_builder_style *st, u_int n)
+{
+	struct grid_cell_entry	*dst = &b->gl.celldata[b->col];
+	u_int			 k;
+
+	if (!st->extended) {
+		struct grid_cell_entry	tpl;
+
+		tpl.flags = st->compact_flags;
+		tpl.data.attr = st->compact_attr;
+		tpl.data.fg = st->compact_fg;
+		tpl.data.bg = st->compact_bg;
+		tpl.data.data = ' ';
+		for (k = 0; k < n; k++)
+			dst[k] = tpl;
+		b->col += n;
+		return;
+	}
+
+	{
+		struct grid_extd_entry	*ext, tpl;
+		u_char			 cflags = st->flags & ~GRID_FLAG_CLEARED;
+		u_int			 idx = b->ext_used;
+
+		grid_builder_ensure_ext(b, idx + n);
+		ext = b->ext_buf;
+		tpl.data = UTF8_SET_SIZE(1)|UTF8_SET_WIDTH(1)|' ';
+		tpl.attr = st->attr;
+		tpl.flags = cflags;
+		tpl.fg = st->fg;
+		tpl.bg = st->bg;
+		tpl.us = st->us;
+		tpl.link = st->link;
+		if (st->link != 0)
+			b->gl.flags |= GRID_LINE_HYPERLINK;
+		for (k = 0; k < n; k++) {
+			dst[k].offset = idx + k;
+			dst[k].flags = cflags | GRID_FLAG_EXTENDED;
+			ext[idx + k] = tpl;
+		}
+		b->ext_used = idx + n;
+		b->col += n;
+	}
+}
+
+void
+grid_builder_padding(struct grid_line_builder *b, u_int n)
+{
+	struct grid_cell_entry	*dst = &b->gl.celldata[b->col];
+	struct grid_cell_entry	 tpl;
+	u_int			 k;
+
+	tpl.flags = GRID_FLAG_PADDING;
+	tpl.data.attr = 0;
+	tpl.data.fg = 8;
+	tpl.data.bg = 8;
+	tpl.data.data = '!';
+	for (k = 0; k < n; k++)
+		dst[k] = tpl;
+	b->gl.flags |= GRID_LINE_NON_UNIT_WIDTH;
+	b->col += n;
+}
+
+void
+grid_builder_utf8(struct grid_line_builder *b,
+    const struct grid_builder_style *st, utf8_char uc, u_char ulen,
+    u_char width)
+{
+	struct grid_cell_entry	*gce = &b->gl.celldata[b->col++];
+
+	if (st->extended || ulen > 1 || width > 1) {
+		struct grid_extd_entry	*gee;
+		u_char			 cflags = st->flags & ~GRID_FLAG_CLEARED;
+		u_int			 idx = b->ext_used++;
+
+		grid_builder_ensure_ext(b, idx + 1);
+		gce->offset = idx;
+		gce->flags = cflags | GRID_FLAG_EXTENDED;
+		gee = &b->ext_buf[idx];
+		gee->data = uc;
+		gee->attr = st->attr;
+		gee->flags = cflags;
+		gee->fg = st->fg;
+		gee->bg = st->bg;
+		gee->us = st->us;
+		gee->link = st->link;
+		if (st->link != 0)
+			b->gl.flags |= GRID_LINE_HYPERLINK;
+		if (width != 1)
+			b->gl.flags |= GRID_LINE_NON_UNIT_WIDTH;
+		return;
+	}
+
+	gce->flags = st->compact_flags;
+	gce->data.attr = st->compact_attr;
+	gce->data.fg = st->compact_fg;
+	gce->data.bg = st->compact_bg;
+	gce->data.data = ulen > 0 ? (u_char)(uc & 0xffU) : ' ';
+	if (width != 1)
+		b->gl.flags |= GRID_LINE_NON_UNIT_WIDTH;
+}
+
+void
+grid_builder_tab(struct grid_line_builder *b,
+    const struct grid_builder_style *st, u_char width)
+{
+	struct grid_cell_entry	*gce = &b->gl.celldata[b->col++];
+	struct grid_extd_entry	*gee;
+	u_char			 cflags = (st->flags & ~GRID_FLAG_CLEARED) |
+				     GRID_FLAG_TAB;
+	u_int			 idx = b->ext_used++;
+
+	grid_builder_ensure_ext(b, idx + 1);
+	gce->offset = idx;
+	gce->flags = cflags | GRID_FLAG_EXTENDED;
+	gee = &b->ext_buf[idx];
+	gee->data = width;
+	gee->attr = st->attr;
+	gee->flags = cflags;
+	gee->fg = st->fg;
+	gee->bg = st->bg;
+	gee->us = st->us;
+	gee->link = st->link;
+	if (st->link != 0)
+		b->gl.flags |= GRID_LINE_HYPERLINK;
+	b->gl.flags |= GRID_LINE_NON_UNIT_WIDTH;
+}
+
+void
+grid_builder_commit(struct grid_line_builder *b, struct grid *gd,
+    int is_history, u_int vp_y)
+{
+	struct grid_line	*dst;
+
+	if (b->ext_used != 0) {
+		b->gl.extddata = xpool_reallocarray_private(NULL, b->ext_used,
+		    sizeof *b->gl.extddata);
+		memcpy(b->gl.extddata, b->ext_buf,
+		    b->ext_used * sizeof *b->gl.extddata);
+		b->gl.extdallocated = b->ext_used;
+		b->gl.extdsize = b->ext_used;
+		b->gl.flags |= GRID_LINE_EXTENDED;
+	}
 	if (is_history) {
-		grid_rows_append(gd, &gl);
+		grid_rows_append(gd, &b->gl);
 	} else {
 		if (vp_y >= gd->sy)
-			fatalx("grid_restore_line viewport y out of range");
+			fatalx("grid_builder_commit viewport y out of range");
 		dst = &gd->viewport[vp_y];
 		grid_release_line(dst);
-		*dst = gl;
+		*dst = b->gl;
+	}
+	memset(&b->gl, 0, sizeof b->gl);
+}
+
+void
+grid_builder_abort(struct grid_line_builder *b)
+{
+	if (b->gl.celldata != NULL || b->gl.extddata != NULL) {
+		grid_release_line(&b->gl);
+		memset(&b->gl, 0, sizeof b->gl);
 	}
 }

@@ -172,7 +172,7 @@ restart_preflight_policy(const char *target, int flags, char **cause)
 				}
 			}
 		}
-		if (job_still_running()) {
+		if (job_has_user_running()) {
 			xasprintf(cause,
 			    "background job(s) running (use -f to force)");
 			return (-1);
@@ -228,8 +228,10 @@ server_restart_start(const char *target_arg, int flags, char **cause)
 	size_t					 fd_count = 0;
 	int					 ckpt_fd = -1;
 	uint32_t				 next_gen;
+	uint64_t				 t0, t1, t2, t3;
 
 	*cause = NULL;
+	t0 = get_timer();
 
 	target = (target_arg != NULL && *target_arg != '\0') ?
 	    target_arg : restart_exec_default_binary_path();
@@ -247,6 +249,7 @@ server_restart_start(const char *target_arg, int flags, char **cause)
 	if (rt->quiesce_all(&restart_state.rt_ctx, cause) != 0)
 		goto rollback_pre_ckpt;
 	restart_state.phase = RESTART_PHASE_QUIESCED;
+	t1 = get_timer();
 
 	/* Collect live PTY descriptor manifest. */
 	fds = restart_collect_fds(&fd_count);
@@ -263,10 +266,15 @@ server_restart_start(const char *target_arg, int flags, char **cause)
 
 	if (restart_format_encode_all(ckpt_fd, next_gen, &ectx, cause) != 0)
 		goto rollback;
+	t2 = get_timer();
 
 	/* Fail-Closed Preflight: let the target binary validate the checkpoint! */
 	if (tr->probe_target(target, ckpt_fd, cause) != 0)
 		goto rollback;
+	t3 = get_timer();
+	log_debug("%s: quiesce=%llums encode=%llums probe=%llums", __func__,
+	    (unsigned long long)(t1 - t0), (unsigned long long)(t2 - t1),
+	    (unsigned long long)(t3 - t2));
 
 	/* Arm transport with validated checkpoint & descriptor vector. */
 	if (tr->arm(target, ckpt_fd, fds, fd_count, next_gen, cause) != 0)
@@ -288,8 +296,9 @@ server_restart_start(const char *target_arg, int flags, char **cause)
 				window_pane_close_pipe(wp);
 			}
 		}
-		job_kill_all();
 	}
+	/* Terminate any forced user jobs and transient status-bar jobs. */
+	job_kill_all();
 
 	/* Release every client cleanly (reattach for capable clients). */
 	TAILQ_FOREACH_SAFE(c, &clients, entry, c1) {
@@ -381,18 +390,25 @@ server_restart_restore(struct restart_activation *act, char **cause)
 	struct restart_staging			*st = NULL;
 	struct timeval				 tv;
 	uint32_t				 gen = 0;
+	uint64_t				 t0, t1, t2;
 
 	*cause = NULL;
 	if (act == NULL || act->kind != RESTART_ACT_RESTORE)
 		return (0);
 
+	t0 = get_timer();
 	st = restart_staging_create();
-	if (restart_format_decode_all(act->state_fd, st, 0, &gen, cause) != 0 ||
-	    restart_staging_validate(st, act, 0, cause) != 0 ||
+	if (restart_format_decode_all(act->state_fd, st, 0, &gen, cause) != 0) {
+		restart_staging_free(st);
+		return (-1);
+	}
+	t1 = get_timer();
+	if (restart_staging_validate(st, act, 0, cause) != 0 ||
 	    restart_staging_publish(st, act, cause) != 0) {
 		restart_staging_free(st);
 		return (-1);
 	}
+	t2 = get_timer();
 	restart_staging_free(st);
 
 	restart_state.generation = gen;
@@ -405,7 +421,8 @@ server_restart_restore(struct restart_activation *act, char **cause)
 	evtimer_set(&restart_state.grace_timer, restart_grace_cb, NULL);
 	evtimer_add(&restart_state.grace_timer, &tv);
 
-	log_debug("%s: live upgrade restore complete (generation=%u)",
-	    __func__, gen);
+	log_debug("%s: live upgrade restore complete (gen=%u decode=%llums publish=%llums)",
+	    __func__, gen, (unsigned long long)(t1 - t0),
+	    (unsigned long long)(t2 - t1));
 	return (0);
 }

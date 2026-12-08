@@ -27,6 +27,7 @@ struct ckpt_writer {
 	int		 fd;
 	u_char		*buf;
 	size_t		 buf_used;
+	size_t		 crc_start;
 	off_t		 file_pos;
 
 	int		 in_chunk;
@@ -46,6 +47,7 @@ struct ckpt_reader {
 	u_char		*buf;
 	size_t		 buf_off;
 	size_t		 buf_len;
+	size_t		 crc_start;
 
 	int		 in_chunk;
 	int		 seen_end;
@@ -189,10 +191,15 @@ ckpt_writer_flush(struct ckpt_writer *w, char **cause)
 {
 	if (w->buf_used == 0)
 		return (0);
+	if (w->in_chunk && w->buf_used > w->crc_start) {
+		w->chunk_crc = ckpt_crc32_update(w->chunk_crc,
+		    w->buf + w->crc_start, w->buf_used - w->crc_start);
+	}
 	if (write_all(w->fd, w->buf, w->buf_used, cause) != 0)
 		return (-1);
 	w->file_pos += (off_t)w->buf_used;
 	w->buf_used = 0;
+	w->crc_start = 0;
 	return (0);
 }
 
@@ -205,6 +212,10 @@ ckpt_writer_raw(struct ckpt_writer *w, const void *data, size_t len,
 
 	while (len != 0) {
 		if (w->buf_used == 0 && len >= CKPT_IO_BUFSIZE) {
+			if (w->in_chunk) {
+				w->chunk_crc = ckpt_crc32_update(w->chunk_crc,
+				    p, len);
+			}
 			if (write_all(w->fd, p, len, cause) != 0)
 				return (-1);
 			w->file_pos += (off_t)len;
@@ -281,10 +292,13 @@ ckpt_writer_begin_chunk(struct ckpt_writer *w, const char fourcc[4],
 	w->chunk_version = version;
 	w->chunk_len = 0;
 	w->chunk_crc = 0;
-	w->in_chunk = 1;
 
 	memset(placeholder, 0, sizeof placeholder);
-	return (ckpt_writer_raw(w, placeholder, sizeof placeholder, cause));
+	if (ckpt_writer_raw(w, placeholder, sizeof placeholder, cause) != 0)
+		return (-1);
+	w->crc_start = w->buf_used;
+	w->in_chunk = 1;
+	return (0);
 }
 
 int
@@ -360,7 +374,6 @@ ckpt_put_bytes(struct ckpt_writer *w, const void *data, size_t len,
 	}
 	if (len == 0)
 		return (0);
-	w->chunk_crc = ckpt_crc32_update(w->chunk_crc, data, len);
 	w->chunk_len += len;
 	return (ckpt_writer_raw(w, data, len, cause));
 }
@@ -467,11 +480,22 @@ ckpt_put_blob(struct ckpt_writer *w, const void *data, size_t len,
 }
 
 /* Reader helpers. */
+static void
+ckpt_reader_commit_crc(struct ckpt_reader *r)
+{
+	if (r->in_chunk && r->buf_off > r->crc_start) {
+		r->cur_crc = ckpt_crc32_update(r->cur_crc,
+		    r->buf + r->crc_start, r->buf_off - r->crc_start);
+		r->crc_start = r->buf_off;
+	}
+}
+
 static int
 ckpt_reader_fill(struct ckpt_reader *r, char **cause)
 {
 	ssize_t	n;
 
+	ckpt_reader_commit_crc(r);
 	for (;;) {
 		n = read(r->fd, r->buf, CKPT_IO_BUFSIZE);
 		if (n == -1) {
@@ -482,6 +506,7 @@ ckpt_reader_fill(struct ckpt_reader *r, char **cause)
 			return (-1);
 		}
 		r->buf_off = 0;
+		r->crc_start = 0;
 		r->buf_len = (size_t)n;
 		return (n == 0 ? 0 : 1);
 	}
@@ -599,6 +624,7 @@ ckpt_reader_next_chunk(struct ckpt_reader *r, struct ckpt_chunk_header *hdr,
 	r->cur_hdr = *hdr;
 	r->cur_left = hdr->payload_len;
 	r->cur_crc = 0;
+	r->crc_start = r->buf_off;
 	r->in_chunk = 1;
 
 	if (memcmp(hdr->fourcc, "END0", 4) != 0) {
@@ -621,6 +647,7 @@ ckpt_reader_finish_chunk(struct ckpt_reader *r, char **cause)
 		    r->cur_hdr.fourcc, (unsigned long long)r->cur_left);
 		return (-1);
 	}
+	ckpt_reader_commit_crc(r);
 	if (r->cur_crc != r->cur_hdr.payload_crc32) {
 		xasprintf(cause, "chunk '%.4s' CRC32 mismatch",
 		    r->cur_hdr.fourcc);
@@ -674,6 +701,29 @@ ckpt_reader_chunk_remaining(const struct ckpt_reader *r)
 	return (r->in_chunk ? r->cur_left : 0);
 }
 
+size_t
+ckpt_reader_peek(struct ckpt_reader *r, const u_char **ptr)
+{
+	size_t	avail;
+
+	if (!r->in_chunk || r->cur_left == 0) {
+		*ptr = NULL;
+		return (0);
+	}
+	avail = r->buf_len - r->buf_off;
+	if ((uint64_t)avail > r->cur_left)
+		avail = (size_t)r->cur_left;
+	*ptr = r->buf + r->buf_off;
+	return (avail);
+}
+
+void
+ckpt_reader_consume(struct ckpt_reader *r, size_t n)
+{
+	r->buf_off += n;
+	r->cur_left -= n;
+}
+
 void
 ckpt_reader_close(struct ckpt_reader *r)
 {
@@ -696,9 +746,15 @@ ckpt_get_bytes(struct ckpt_reader *r, void *dst, size_t len, char **cause)
 	}
 	if (len == 0)
 		return (0);
+	if (len <= r->buf_len - r->buf_off) {
+		if (dst != NULL)
+			memcpy(dst, r->buf + r->buf_off, len);
+		r->buf_off += len;
+		r->cur_left -= len;
+		return (0);
+	}
 	if (ckpt_reader_raw(r, dst, len, cause) != 0)
 		return (-1);
-	r->cur_crc = ckpt_crc32_update(r->cur_crc, dst, len);
 	r->cur_left -= len;
 	return (0);
 }

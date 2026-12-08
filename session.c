@@ -597,6 +597,14 @@ session_group_add(struct session_group *sg, struct session *s)
 	}
 }
 
+/* Restore session group membership without firing live change events. */
+void
+session_group_restore_add(struct session_group *sg, struct session *s)
+{
+	if (session_group_contains(s) == NULL)
+		TAILQ_INSERT_TAIL(&sg->sessions, s, gentry);
+}
+
 /* Remove a session from its group and destroy the group if empty. */
 static void
 session_group_remove(struct session *s)

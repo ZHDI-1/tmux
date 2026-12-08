@@ -859,6 +859,9 @@ client_dispatch_wait(struct imsg *imsg)
 	case MSG_DETACHKILL:
 		proc_send(client_peer, MSG_EXITING, -1, NULL, 0);
 		break;
+	case MSG_RESTARTING:
+		client_dispatch_attached(imsg);
+		break;
 	case MSG_EXITED:
 		proc_exit(client_proc);
 		break;
