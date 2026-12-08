@@ -25,6 +25,7 @@
 #include <string.h>
 
 #include "tmux.h"
+#include "restart-staging.h"
 
 /*
  * Store decoded images and map their pixels for drawing.
@@ -458,4 +459,105 @@ image_get_pixel_area(struct image *im, u_int x, u_int y, u_int w, u_int h,
 			*ph = ceil(ib.bottom) - *py;
 		}
 	}
+}
+
+static int
+image_encode_one(struct ckpt_writer *w, const struct image *im, char **cause)
+{
+	uint64_t	sw_bits = 0, sh_bits = 0;
+	u_int		parent_id = im->parent != NULL ? im->parent->id : 0;
+	size_t		poff = 0;
+
+	memcpy(&sw_bits, &im->geom.scaled_width, sizeof sw_bits);
+	memcpy(&sh_bits, &im->geom.scaled_height, sizeof sh_bits);
+	if (im->parent != NULL && im->pixels >= im->parent->pixels)
+		poff = (size_t)(im->pixels - im->parent->pixels);
+
+	if (ckpt_put_u32(w, im->id, cause) != 0 ||
+	    ckpt_put_i32(w, (int32_t)im->type, cause) != 0 ||
+	    ckpt_put_u32(w, parent_id, cause) != 0 ||
+	    ckpt_put_u32(w, im->order_id, cause) != 0 ||
+	    ckpt_put_u32(w, im->geom.src_x, cause) != 0 ||
+	    ckpt_put_u32(w, im->geom.src_y, cause) != 0 ||
+	    ckpt_put_u32(w, im->geom.src_w, cause) != 0 ||
+	    ckpt_put_u32(w, im->geom.src_h, cause) != 0 ||
+	    ckpt_put_u32(w, im->geom.canvas_width, cause) != 0 ||
+	    ckpt_put_u32(w, im->geom.canvas_height, cause) != 0 ||
+	    ckpt_put_u32(w, im->geom.canvas_xoff, cause) != 0 ||
+	    ckpt_put_u32(w, im->geom.canvas_yoff, cause) != 0 ||
+	    ckpt_put_u64(w, sw_bits, cause) != 0 ||
+	    ckpt_put_u64(w, sh_bits, cause) != 0 ||
+	    ckpt_put_u32(w, im->geom.sx, cause) != 0 ||
+	    ckpt_put_u32(w, im->geom.sy, cause) != 0 ||
+	    ckpt_put_u64(w, (uint64_t)im->stride, cause) != 0)
+		return (-1);
+
+	if (parent_id == 0)
+		return (ckpt_put_blob(w, im->pixels, im->size, cause));
+	return (ckpt_put_u64(w, (uint64_t)poff, cause));
+}
+
+int
+image_checkpoint_encode_all(struct ckpt_writer *w, char **cause)
+{
+	struct image	*im;
+	uint64_t	 count = 0;
+
+	TAILQ_FOREACH(im, &all_images, all_entry)
+		count++;
+	if (ckpt_put_varint(w, count, cause) != 0)
+		return (-1);
+
+	/* Emit root images first, then child views referencing parents. */
+	TAILQ_FOREACH_REVERSE(im, &all_images, image_list, all_entry) {
+		if (im->parent == NULL && image_encode_one(w, im, cause) != 0)
+			return (-1);
+	}
+	TAILQ_FOREACH_REVERSE(im, &all_images, image_list, all_entry) {
+		if (im->parent != NULL && image_encode_one(w, im, cause) != 0)
+			return (-1);
+	}
+	return (0);
+}
+
+struct image *
+image_checkpoint_restore_one(const struct stg_image_data *d,
+    struct image *parent)
+{
+	struct image_geom	 ig;
+	struct image		*im;
+	u_char			*pix;
+
+	memset(&ig, 0, sizeof ig);
+	ig.src_x = d->src_x;
+	ig.src_y = d->src_y;
+	ig.src_w = d->src_w;
+	ig.src_h = d->src_h;
+	ig.canvas_width = d->canvas_width;
+	ig.canvas_height = d->canvas_height;
+	ig.canvas_xoff = d->canvas_xoff;
+	ig.canvas_yoff = d->canvas_yoff;
+	memcpy(&ig.scaled_width, &d->scaled_width_bits,
+	    sizeof ig.scaled_width);
+	memcpy(&ig.scaled_height, &d->scaled_height_bits,
+	    sizeof ig.scaled_height);
+	ig.sx = d->sx;
+	ig.sy = d->sy;
+
+	if (parent == NULL) {
+		if (d->pixels == NULL || d->size == 0)
+			return (NULL);
+		pix = xmalloc(d->size);
+		memcpy(pix, d->pixels, d->size);
+		im = image_create_with_parent((enum image_type)d->type, NULL,
+		    &ig, d->stride, pix);
+	} else {
+		if (d->pixel_offset >= parent->size)
+			return (NULL);
+		im = image_create_with_parent((enum image_type)d->type, parent,
+		    &ig, d->stride, parent->pixels + d->pixel_offset);
+	}
+	if (im != NULL)
+		image_set_order_id(im, d->order_id);
+	return (im);
 }

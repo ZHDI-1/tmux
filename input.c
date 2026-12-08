@@ -27,6 +27,7 @@
 #include <time.h>
 
 #include "tmux.h"
+#include "restart-staging.h"
 #include <event2/buffer.h>
 
 /*
@@ -4699,4 +4700,442 @@ input_report_current_theme(struct input_ctx *ictx)
 			break;
 		}
 	}
+}
+
+/*
+ * Firewall 2: Stable logical state IDs and exact checkpoint encode/decode
+ * for struct input_ctx (preserves pen, saved state, and mid-sequence buffers).
+ */
+static struct input_state *const input_ckpt_states[] = {
+	&input_state_ground,
+	&input_state_esc_enter,
+	&input_state_esc_intermediate,
+	&input_state_csi_enter,
+	&input_state_csi_parameter,
+	&input_state_csi_intermediate,
+	&input_state_csi_ignore,
+	&input_state_dcs_enter,
+	&input_state_dcs_parameter,
+	&input_state_dcs_intermediate,
+	&input_state_dcs_handler,
+	&input_state_dcs_escape,
+	&input_state_dcs_ignore,
+	&input_state_osc_string,
+	&input_state_apc_string,
+	&input_state_rename_string,
+	&input_state_consume_st
+};
+
+static uint8_t
+input_state_to_id(const struct input_state *st)
+{
+	size_t	i;
+
+	for (i = 0; i < nitems(input_ckpt_states); i++) {
+		if (st == input_ckpt_states[i])
+			return ((uint8_t)i);
+	}
+	return (0);
+}
+
+struct inpt_buf {
+	u_char	*data;
+	size_t	 len;
+	size_t	 cap;
+};
+
+static void
+inpt_buf_put(struct inpt_buf *b, const void *src, size_t n)
+{
+	if (n == 0)
+		return;
+	if (b->len + n > b->cap) {
+		size_t	ncap = b->cap == 0 ? 256 : b->cap;
+
+		while (ncap < b->len + n)
+			ncap *= 2;
+		b->data = xrealloc(b->data, ncap);
+		b->cap = ncap;
+	}
+	memcpy(b->data + b->len, src, n);
+	b->len += n;
+}
+
+static void
+inpt_put_u8(struct inpt_buf *b, uint8_t v)
+{
+	inpt_buf_put(b, &v, 1);
+}
+
+static void
+inpt_put_u16(struct inpt_buf *b, uint16_t v)
+{
+	u_char	t[2];
+
+	t[0] = (u_char)(v & 0xff);
+	t[1] = (u_char)((v >> 8) & 0xff);
+	inpt_buf_put(b, t, 2);
+}
+
+static void
+inpt_put_u32(struct inpt_buf *b, uint32_t v)
+{
+	u_char	t[4];
+
+	t[0] = (u_char)(v & 0xff);
+	t[1] = (u_char)((v >> 8) & 0xff);
+	t[2] = (u_char)((v >> 16) & 0xff);
+	t[3] = (u_char)((v >> 24) & 0xff);
+	inpt_buf_put(b, t, 4);
+}
+
+static void
+inpt_put_str(struct inpt_buf *b, const char *s)
+{
+	uint32_t	n;
+
+	if (s == NULL)
+		s = "";
+	n = (uint32_t)strlen(s);
+	inpt_put_u32(b, n);
+	inpt_buf_put(b, s, n);
+}
+
+static void
+inpt_put_utf8(struct inpt_buf *b, const struct utf8_data *ud)
+{
+	uint8_t	sz = ud->size > UTF8_SIZE ? UTF8_SIZE : ud->size;
+	uint8_t	hv = ud->have > UTF8_SIZE ? UTF8_SIZE : ud->have;
+	uint8_t	store = sz > hv ? sz : hv;
+
+	inpt_put_u8(b, hv);
+	inpt_put_u8(b, sz);
+	inpt_put_u8(b, ud->width);
+	inpt_put_u8(b, store);
+	inpt_buf_put(b, ud->data, store);
+}
+
+static void
+inpt_put_icell(struct inpt_buf *b, const struct input_cell *ic,
+    struct hyperlinks *hl)
+{
+	const char	*id = NULL, *uri = NULL;
+	int		 has_link = 0;
+
+	inpt_put_utf8(b, &ic->cell.data);
+	inpt_put_u16(b, ic->cell.attr);
+	inpt_put_u8(b, ic->cell.flags);
+	inpt_put_u32(b, (uint32_t)ic->cell.fg);
+	inpt_put_u32(b, (uint32_t)ic->cell.bg);
+	inpt_put_u32(b, (uint32_t)ic->cell.us);
+	if (ic->cell.link != 0 && hl != NULL &&
+	    hyperlinks_get_entry(hl, ic->cell.link, &id, &uri))
+		has_link = 1;
+	inpt_put_u8(b, has_link ? 1 : 0);
+	if (has_link) {
+		inpt_put_str(b, id);
+		inpt_put_str(b, uri);
+	}
+	inpt_put_u32(b, (uint32_t)ic->set);
+	inpt_put_u32(b, (uint32_t)ic->g0set);
+	inpt_put_u32(b, (uint32_t)ic->g1set);
+}
+
+int
+input_checkpoint_encode(struct input_ctx *ictx, u_char **out, size_t *outlen)
+{
+	struct inpt_buf		 b;
+	struct hyperlinks	*hl = NULL;
+	size_t			 sg_len;
+
+	*out = NULL;
+	*outlen = 0;
+	if (ictx == NULL)
+		return (0);
+	if (ictx->wp != NULL)
+		hl = ictx->wp->base.hyperlinks;
+
+	memset(&b, 0, sizeof b);
+	inpt_put_u8(&b, 1); /* blob schema version */
+	inpt_put_u8(&b, input_state_to_id(ictx->state));
+	inpt_put_u32(&b, (uint32_t)ictx->flags);
+	inpt_put_u32(&b, (uint32_t)ictx->ch);
+
+	inpt_put_icell(&b, &ictx->cell, hl);
+	inpt_put_icell(&b, &ictx->old_cell, hl);
+	inpt_put_u32(&b, ictx->old_cx);
+	inpt_put_u32(&b, ictx->old_cy);
+	inpt_put_u32(&b, (uint32_t)ictx->old_mode);
+
+	inpt_put_u8(&b, (uint8_t)ictx->interm_len);
+	inpt_buf_put(&b, ictx->interm_buf, ictx->interm_len);
+
+	inpt_put_u8(&b, (uint8_t)ictx->param_len);
+	inpt_buf_put(&b, ictx->param_buf, ictx->param_len);
+
+	inpt_put_u32(&b, (uint32_t)ictx->input_len);
+	inpt_buf_put(&b, ictx->input_buf, ictx->input_len);
+	inpt_put_u8(&b, (uint8_t)ictx->input_end);
+
+	inpt_put_utf8(&b, &ictx->utf8data);
+	inpt_put_u8(&b, ictx->utf8started ? 1 : 0);
+	inpt_put_utf8(&b, &ictx->last);
+
+	sg_len = ictx->since_ground != NULL ?
+	    EVBUFFER_LENGTH(ictx->since_ground) : 0;
+	inpt_put_u32(&b, (uint32_t)sg_len);
+	if (sg_len != 0)
+		inpt_buf_put(&b, EVBUFFER_DATA(ictx->since_ground), sg_len);
+	inpt_put_u8(&b, ictx->since_ground_pending ? 1 : 0);
+	inpt_put_u8(&b, ictx->worker_prompt_seen ? 1 : 0);
+
+	*out = b.data;
+	*outlen = b.len;
+	return (0);
+}
+
+struct inpt_rd {
+	const u_char	*p;
+	size_t		 left;
+};
+
+static int
+inpt_get_bytes(struct inpt_rd *r, void *dst, size_t n)
+{
+	if (n > r->left)
+		return (-1);
+	if (n != 0) {
+		memcpy(dst, r->p, n);
+		r->p += n;
+		r->left -= n;
+	}
+	return (0);
+}
+
+static int
+inpt_get_u8(struct inpt_rd *r, uint8_t *v)
+{
+	return (inpt_get_bytes(r, v, 1));
+}
+
+static int
+inpt_get_u16(struct inpt_rd *r, uint16_t *v)
+{
+	u_char	t[2];
+
+	if (inpt_get_bytes(r, t, 2) != 0)
+		return (-1);
+	*v = (uint16_t)t[0] | ((uint16_t)t[1] << 8);
+	return (0);
+}
+
+static int
+inpt_get_u32(struct inpt_rd *r, uint32_t *v)
+{
+	u_char	t[4];
+
+	if (inpt_get_bytes(r, t, 4) != 0)
+		return (-1);
+	*v = (uint32_t)t[0] | ((uint32_t)t[1] << 8) |
+	    ((uint32_t)t[2] << 16) | ((uint32_t)t[3] << 24);
+	return (0);
+}
+
+static int
+inpt_get_str(struct inpt_rd *r, char **out)
+{
+	uint32_t	 n;
+	char		*s;
+
+	*out = NULL;
+	if (inpt_get_u32(r, &n) != 0 || n > 65536 || n > r->left)
+		return (-1);
+	s = xmalloc(n + 1);
+	if (inpt_get_bytes(r, s, n) != 0) {
+		free(s);
+		return (-1);
+	}
+	s[n] = '\0';
+	*out = s;
+	return (0);
+}
+
+static int
+inpt_get_utf8(struct inpt_rd *r, struct utf8_data *ud)
+{
+	uint8_t	hv, sz, w, store;
+
+	memset(ud, 0, sizeof *ud);
+	if (inpt_get_u8(r, &hv) != 0 || inpt_get_u8(r, &sz) != 0 ||
+	    inpt_get_u8(r, &w) != 0 || inpt_get_u8(r, &store) != 0)
+		return (-1);
+	if (hv > UTF8_SIZE || sz > UTF8_SIZE || store > UTF8_SIZE)
+		return (-1);
+	if (inpt_get_bytes(r, ud->data, store) != 0)
+		return (-1);
+	ud->have = hv;
+	ud->size = sz;
+	ud->width = w;
+	return (0);
+}
+
+static int
+inpt_get_icell(struct inpt_rd *r, struct input_cell *ic, struct hyperlinks *hl)
+{
+	uint16_t	attr;
+	uint8_t		flags, has_link;
+	uint32_t	fg, bg, us, set, g0, g1;
+	char		*id = NULL, *uri = NULL;
+
+	memset(ic, 0, sizeof *ic);
+	if (inpt_get_utf8(r, &ic->cell.data) != 0 ||
+	    inpt_get_u16(r, &attr) != 0 ||
+	    inpt_get_u8(r, &flags) != 0 ||
+	    inpt_get_u32(r, &fg) != 0 ||
+	    inpt_get_u32(r, &bg) != 0 ||
+	    inpt_get_u32(r, &us) != 0 ||
+	    inpt_get_u8(r, &has_link) != 0)
+		return (-1);
+	ic->cell.attr = attr;
+	ic->cell.flags = flags;
+	ic->cell.fg = (int)fg;
+	ic->cell.bg = (int)bg;
+	ic->cell.us = (int)us;
+	if (has_link == 1) {
+		if (inpt_get_str(r, &id) != 0 || inpt_get_str(r, &uri) != 0) {
+			free(id);
+			free(uri);
+			return (-1);
+		}
+		if (hl != NULL)
+			ic->cell.link = hyperlinks_put(hl, uri, id);
+		free(id);
+		free(uri);
+	} else if (has_link != 0)
+		return (-1);
+	if (inpt_get_u32(r, &set) != 0 ||
+	    inpt_get_u32(r, &g0) != 0 ||
+	    inpt_get_u32(r, &g1) != 0)
+		return (-1);
+	ic->set = (int)set;
+	ic->g0set = (int)g0;
+	ic->g1set = (int)g1;
+	return (0);
+}
+
+int
+input_checkpoint_decode(struct input_ctx *ictx, const u_char *buf, size_t len,
+    char **cause)
+{
+	struct inpt_rd		 r;
+	struct hyperlinks	*hl = NULL;
+	uint8_t			 ver, sid, ilen, plen, iend, u8st, sgp, wps;
+	uint32_t		 flags, ch, ocx, ocy, omode, inlen, sglen;
+	struct input_cell	 cell, old_cell;
+	u_char			 ibuf[4], pbuf[64];
+	struct utf8_data	 u8d, last;
+
+	if (len == 0)
+		return (0);
+	if (ictx != NULL && ictx->wp != NULL)
+		hl = ictx->wp->base.hyperlinks;
+
+	r.p = buf;
+	r.left = len;
+
+	if (inpt_get_u8(&r, &ver) != 0 || ver != 1) {
+		xasprintf(cause, "unsupported INPT blob version");
+		return (-1);
+	}
+	if (inpt_get_u8(&r, &sid) != 0 || sid >= nitems(input_ckpt_states)) {
+		xasprintf(cause, "invalid INPT state id %u", sid);
+		return (-1);
+	}
+	if (inpt_get_u32(&r, &flags) != 0 ||
+	    inpt_get_u32(&r, &ch) != 0 ||
+	    inpt_get_icell(&r, &cell, hl) != 0 ||
+	    inpt_get_icell(&r, &old_cell, hl) != 0 ||
+	    inpt_get_u32(&r, &ocx) != 0 ||
+	    inpt_get_u32(&r, &ocy) != 0 ||
+	    inpt_get_u32(&r, &omode) != 0) {
+		xasprintf(cause, "truncated INPT header/cell");
+		return (-1);
+	}
+	if (inpt_get_u8(&r, &ilen) != 0 || ilen > sizeof ibuf ||
+	    inpt_get_bytes(&r, ibuf, ilen) != 0) {
+		xasprintf(cause, "invalid INPT interm_buf");
+		return (-1);
+	}
+	if (inpt_get_u8(&r, &plen) != 0 || plen > sizeof pbuf ||
+	    inpt_get_bytes(&r, pbuf, plen) != 0) {
+		xasprintf(cause, "invalid INPT param_buf");
+		return (-1);
+	}
+	if (inpt_get_u32(&r, &inlen) != 0 || inlen > r.left ||
+	    inlen > CKPT_MAX_BLOB) {
+		xasprintf(cause, "invalid INPT input_buf len");
+		return (-1);
+	}
+	if (ictx != NULL) {
+		if (inlen > ictx->input_space) {
+			ictx->input_space = inlen < INPUT_BUF_START ?
+			    INPUT_BUF_START : inlen;
+			ictx->input_buf = xrealloc(ictx->input_buf,
+			    ictx->input_space);
+		}
+		if (inpt_get_bytes(&r, ictx->input_buf, inlen) != 0) {
+			xasprintf(cause, "truncated INPT input_buf");
+			return (-1);
+		}
+		ictx->input_len = inlen;
+	} else {
+		r.p += inlen;
+		r.left -= inlen;
+	}
+
+	if (inpt_get_u8(&r, &iend) != 0 ||
+	    (iend != INPUT_END_ST && iend != INPUT_END_BEL) ||
+	    inpt_get_utf8(&r, &u8d) != 0 ||
+	    inpt_get_u8(&r, &u8st) != 0 ||
+	    inpt_get_utf8(&r, &last) != 0 ||
+	    inpt_get_u32(&r, &sglen) != 0 || sglen > r.left) {
+		xasprintf(cause, "truncated INPT utf8/since_ground");
+		return (-1);
+	}
+	if (ictx != NULL) {
+		evbuffer_drain(ictx->since_ground,
+		    EVBUFFER_LENGTH(ictx->since_ground));
+		if (sglen != 0)
+			evbuffer_add(ictx->since_ground, r.p, sglen);
+	}
+	r.p += sglen;
+	r.left -= sglen;
+
+	if (inpt_get_u8(&r, &sgp) != 0 || inpt_get_u8(&r, &wps) != 0 ||
+	    r.left != 0) {
+		xasprintf(cause, "trailing/missing bytes in INPT blob");
+		return (-1);
+	}
+
+	if (ictx != NULL) {
+		ictx->state = input_ckpt_states[sid];
+		ictx->flags = (int)flags;
+		ictx->ch = (int)ch;
+		ictx->cell = cell;
+		ictx->old_cell = old_cell;
+		ictx->old_cx = ocx;
+		ictx->old_cy = ocy;
+		ictx->old_mode = (int)omode;
+		memcpy(ictx->interm_buf, ibuf, ilen);
+		ictx->interm_len = ilen;
+		memcpy(ictx->param_buf, pbuf, plen);
+		ictx->param_len = plen;
+		ictx->input_end = (enum input_end_type)iend;
+		ictx->utf8data = u8d;
+		ictx->utf8started = u8st ? 1 : 0;
+		ictx->last = last;
+		ictx->since_ground_pending = sgp ? 1 : 0;
+		ictx->worker_prompt_seen = wps ? 1 : 0;
+	}
+	return (0);
 }

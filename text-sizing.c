@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "tmux.h"
+#include "restart-staging.h"
 
 RB_HEAD(sized_text_lines, sized_text_line);
 TAILQ_HEAD(sized_text_blocks, sized_text_block);
@@ -567,4 +568,58 @@ text_sizing_grapheme(const char *text, size_t len, u_int *width)
 	if (*width > 2)
 		*width = 2;
 	return (size);
+}
+
+size_t
+text_sizing_checkpoint_count(const struct grid *gd)
+{
+	struct sized_text_block	*block;
+	size_t			 count = 0;
+
+	if (gd == NULL || gd->sized_text == NULL)
+		return (0);
+	TAILQ_FOREACH(block, &gd->sized_text->blocks, entry)
+		count++;
+	return (count);
+}
+
+int
+text_sizing_checkpoint_encode_grid(struct ckpt_writer *w, u_int term_id,
+    uint8_t grid_slot, const struct grid *gd, char **cause)
+{
+	struct sized_text_block	*block;
+	uint32_t		 rel_y;
+
+	if (gd == NULL || gd->sized_text == NULL)
+		return (0);
+	TAILQ_FOREACH(block, &gd->sized_text->blocks, entry) {
+		if (block->origin_key < gd->row_first)
+			continue;
+		rel_y = (uint32_t)(block->origin_key - gd->row_first);
+		if (ckpt_put_u32(w, term_id, cause) != 0 ||
+		    ckpt_put_u8(w, grid_slot, cause) != 0 ||
+		    ckpt_put_u32(w, rel_y, cause) != 0 ||
+		    ckpt_put_u32(w, block->x, cause) != 0 ||
+		    ckpt_put_u32(w, block->bx, cause) != 0 ||
+		    ckpt_put_u8(w, block->meta.s, cause) != 0 ||
+		    ckpt_put_u8(w, block->meta.w, cause) != 0 ||
+		    ckpt_put_u8(w, block->meta.n, cause) != 0 ||
+		    ckpt_put_u8(w, block->meta.d, cause) != 0 ||
+		    ckpt_put_u8(w, block->meta.v, cause) != 0 ||
+		    ckpt_put_u8(w, block->meta.h, cause) != 0 ||
+		    restart_put_grid_cell(w, &block->style, cause) != 0 ||
+		    ckpt_put_blob(w, block->text, block->text_len, cause) != 0)
+			return (-1);
+	}
+	return (0);
+}
+
+void
+text_sizing_checkpoint_restore_block(struct grid *gd, u_int rel_y, u_int x,
+    u_int bx, const struct sized_text_meta *meta, const struct grid_cell *style,
+    const char *text, size_t len)
+{
+	if (gd == NULL || meta->s == 0 || rel_y + meta->s > gd->hsize + gd->sy)
+		return;
+	text_sizing_add(gd, x, rel_y, bx, meta, style, text, len);
 }

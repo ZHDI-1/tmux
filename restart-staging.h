@@ -258,14 +258,15 @@ struct stg_image_data {
 	int			 type;
 	u_int			 parent_id;
 	u_int			 order_id;
+	u_int			 src_x, src_y, src_w, src_h;
+	u_int			 canvas_width, canvas_height;
+	u_int			 canvas_xoff, canvas_yoff;
+	uint64_t		 scaled_width_bits;
+	uint64_t		 scaled_height_bits;
 	u_int			 sx, sy;
-	u_int			 xoff, yoff;
-	u_int			 px, py;
-	u_int			 width, height;
-	u_int			 xpixel, ypixel;
-	u_int			 pad_x, pad_y;
 	size_t			 stride;
-	u_char			*pixels;
+	size_t			 pixel_offset; /* for child images */
+	u_char			*pixels;       /* for root images */
 	size_t			 size;
 };
 
@@ -405,5 +406,21 @@ int	 hyperlinks_get_entry(struct hyperlinks *, u_int, const char **,
 int	 input_checkpoint_encode(struct input_ctx *, u_char **, size_t *);
 int	 input_checkpoint_decode(struct input_ctx *, const u_char *, size_t,
 	     char **);
+size_t	 text_sizing_checkpoint_count(const struct grid *);
+int	 text_sizing_checkpoint_encode_grid(struct ckpt_writer *, u_int,
+	     uint8_t, const struct grid *, char **);
+void	 text_sizing_checkpoint_restore_block(struct grid *, u_int, u_int,
+	     u_int, const struct sized_text_meta *, const struct grid_cell *,
+	     const char *, size_t);
+#ifdef ENABLE_IMAGES
+int	 image_checkpoint_encode_all(struct ckpt_writer *, char **);
+struct image *image_checkpoint_restore_one(const struct stg_image_data *,
+	     struct image *);
+size_t	 image_grid_checkpoint_count(const struct grid *);
+int	 image_grid_checkpoint_encode_grid(struct ckpt_writer *, u_int,
+	     uint8_t, const struct grid *, char **);
+void	 image_grid_checkpoint_restore_placement(struct grid *, struct image *,
+	     u_int, u_int, int, const struct stg_image_span *, size_t);
+#endif
 
 #endif /* TMUX_RESTART_STAGING_H */
