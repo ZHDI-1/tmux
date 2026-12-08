@@ -207,8 +207,15 @@ struct xpool_slab {
 	size_t capacity;
 	u_int count, remaining, chunk_slot;
 } __attribute__((aligned(__alignof__(long double))));
+#if defined(__linux__) && defined(MADV_DONTFORK)
+#define XPOOL_THREAD_SLAB_CACHE 16
+#endif
 struct xpool_thread {
 	struct xpool_class classes[XPOOL_NCLASSES];
+#if defined(__linux__) && defined(MADV_DONTFORK)
+	struct xpool_slab *slab_cache[XPOOL_THREAD_SLAB_CACHE];
+	u_int slab_cache_n;
+#endif
 	u_int local_ops;
 	char pad[64];
 	union xpool_header *remote;
@@ -327,7 +334,7 @@ xpool_thread_unref(struct xpool_thread *t)
 #define XPOOL_SLAB_SLOT_BYTES 65536
 #define XPOOL_CHUNK_SLOTS 32
 #define XPOOL_CHUNK_BYTES ((size_t)XPOOL_SLAB_SLOT_BYTES * XPOOL_CHUNK_SLOTS)
-#define XPOOL_CHUNK_WARM_MAX 4
+#define XPOOL_CHUNK_WARM_MAX 8
 
 struct xpool_chunk {
 	char			*base;
@@ -430,7 +437,8 @@ xpool_chunk_free_slab(struct xpool_chunk *c, u_int slot)
 #endif
 
 static void
-xpool_free_slab(struct xpool_slab *s, struct xpool_thread *owner)
+xpool_free_slab(struct xpool_slab *s, struct xpool_thread *owner,
+    int allow_cache)
 {
 	size_t bytes = xpool_slab_bytes(s);
 #if defined(__linux__) && defined(MADV_DONTFORK)
@@ -446,8 +454,15 @@ xpool_free_slab(struct xpool_slab *s, struct xpool_thread *owner)
 #if defined(__linux__) && defined(MADV_DONTFORK)
 	if (chunk != NULL) {
 		XPOOL_UNPOISON(s, XPOOL_SLAB_SLOT_BYTES);
-		xpool_chunk_free_slab(chunk, slot);
+		if (allow_cache && owner->slab_cache_n < XPOOL_THREAD_SLAB_CACHE) {
+			s->chunk = chunk;
+			s->chunk_slot = slot;
+			owner->slab_cache[owner->slab_cache_n++] = s;
+		} else
+			xpool_chunk_free_slab(chunk, slot);
 	} else
+#else
+	(void)allow_cache;
 #endif
 		free(s);
 	xpool_thread_unref(owner);
@@ -466,7 +481,7 @@ xpool_return_local(struct xpool_thread *t, union xpool_header *h,
 	if (s->remaining == s->count) {
 		if (free_empty || bucket->empty != NULL) {
 			xpool_unlink(s);
-			xpool_free_slab(s, t);
+			xpool_free_slab(s, t, !free_empty);
 		} else {
 			bucket->empty = s;
 			if (grid_memory_enabled)
@@ -514,7 +529,7 @@ xpool_free_orphan(union xpool_header *h, struct xpool_slab *s,
 	pthread_mutex_unlock(&xpool_orphan_mutex);
 
 	if (destroy_slab)
-		xpool_free_slab(s, owner);
+		xpool_free_slab(s, owner, 0);
 }
 
 void
@@ -554,7 +569,7 @@ xpool_worker_cleanup(void)
 				__atomic_sub_fetch(&cached_bytes,
 				    xpool_slab_bytes(s), __ATOMIC_RELAXED);
 			xpool_unlink(s);
-			xpool_free_slab(s, t);
+			xpool_free_slab(s, t, 0);
 		}
 		for (s = bucket->available; s != NULL; s = next) {
 			next = s->next;
@@ -565,6 +580,12 @@ xpool_worker_cleanup(void)
 	}
 	pthread_mutex_unlock(&xpool_orphan_mutex);
 
+#if defined(__linux__) && defined(MADV_DONTFORK)
+	while (t->slab_cache_n > 0) {
+		s = t->slab_cache[--t->slab_cache_n];
+		xpool_chunk_free_slab(s->chunk, s->chunk_slot);
+	}
+#endif
 	xpool_thread_unref(t);
 }
 
@@ -635,9 +656,14 @@ xpool_alloc(size_t size)
 			count = 64;
 		slab_total = sizeof *s + count * stride;
 #if defined(__linux__) && defined(MADV_DONTFORK)
-		if (slab_total >= 16384 && slab_total <= XPOOL_SLAB_SLOT_BYTES)
-			s = xpool_chunk_alloc_slab(&chunk, &chunk_slot);
-		else
+		if (slab_total >= 16384 && slab_total <= XPOOL_SLAB_SLOT_BYTES) {
+			if (t->slab_cache_n > 0) {
+				s = t->slab_cache[--t->slab_cache_n];
+				chunk = s->chunk;
+				chunk_slot = s->chunk_slot;
+			} else
+				s = xpool_chunk_alloc_slab(&chunk, &chunk_slot);
+		} else
 			s = NULL;
 		if (s == NULL) {
 			chunk = NULL;
