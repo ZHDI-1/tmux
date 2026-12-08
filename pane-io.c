@@ -29,7 +29,7 @@ struct pane_io {
  struct window_pane *wp; /* main thread only */
  int fd, notify[2], wake[2], mode, slots;
  int stop, enabled, done, notified, waiting;
- int running, restart, bridging, error;
+ int running, bridging, error;
  pthread_t thread;
  pthread_mutex_t mutex;
  pthread_cond_t space;
@@ -263,27 +263,9 @@ pane_io_start_thread(struct pane_io *p)
 }
 
 static void
-pane_io_fork_prepare(void)
-{
- struct pane_io *p;
- for (p = pane_ios; p != NULL; p = p->next) {
-  pane_io_stop_thread(p);
-  p->restart = !IO_LOAD(&p->done);
- }
-}
-
-static void
-pane_io_fork_parent(void)
-{
- struct pane_io *p;
- for (p = pane_ios; p != NULL; p = p->next)
-  if (p->restart) pane_io_start_thread(p);
-}
-
-static void
 pane_io_fork_child(void)
 {
- /* All workers were joined. Child will close inherited fds and exec. */
+ /* Child will close inherited fds and exec; never touch parent readers. */
  pane_ios = NULL;
 }
 
@@ -341,7 +323,7 @@ pane_io_start(struct window_pane *wp)
  event_set(&p->event, p->notify[0], EV_READ|EV_PERSIST, pane_io_callback, p);
  if (event_add(&p->event, NULL) != 0) fatalx("pane io event add failed");
  if (!pane_io_atfork) {
-  if (pthread_atfork(pane_io_fork_prepare, pane_io_fork_parent, pane_io_fork_child))
+  if (pthread_atfork(NULL, NULL, pane_io_fork_child))
    fatalx("pane io atfork failed");
   pane_io_atfork = 1;
  }
@@ -419,7 +401,7 @@ pane_io_resize(struct window_pane *wp)
 {
  struct pane_io *p = wp->io;
  struct screen *s = &wp->base;
- struct timeval tv = { .tv_sec = 0, .tv_usec = 36000 };
+ struct timeval tv = { .tv_sec = 0, .tv_usec = 48000 };
 
  if (p == NULL || !grid_worker_eligible(s->grid) ||
      s->grid->hsize < 4096 || SCREEN_IS_ALTERNATE(s))

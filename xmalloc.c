@@ -22,6 +22,9 @@
 #include <string.h>
 
 #include <pthread.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 #include "tmux.h"
 
@@ -194,13 +197,15 @@ union xpool_header {
 struct xpool_class {
 	struct xpool_slab *available, *empty;
 };
+struct xpool_chunk;
 struct xpool_slab {
 	struct xpool_slab *prev, *next;
 	struct xpool_class *bucket;
 	struct xpool_thread *owner;
+	struct xpool_chunk *chunk;
 	union xpool_header *first;
 	size_t capacity;
-	u_int count, remaining;
+	u_int count, remaining, chunk_slot;
 } __attribute__((aligned(__alignof__(long double))));
 struct xpool_thread {
 	struct xpool_class classes[XPOOL_NCLASSES];
@@ -318,17 +323,133 @@ xpool_thread_unref(struct xpool_thread *t)
 		free(t);
 }
 
+#if defined(__linux__) && defined(MADV_DONTFORK)
+#define XPOOL_SLAB_SLOT_BYTES 65536
+#define XPOOL_CHUNK_SLOTS 32
+#define XPOOL_CHUNK_BYTES ((size_t)XPOOL_SLAB_SLOT_BYTES * XPOOL_CHUNK_SLOTS)
+#define XPOOL_CHUNK_WARM_MAX 4
+
+struct xpool_chunk {
+	char			*base;
+	uint32_t		 free_mask;
+	struct xpool_chunk	*prev, *next;
+};
+
+static pthread_mutex_t xpool_chunk_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct xpool_chunk *xpool_chunks_avail;
+static struct xpool_chunk *xpool_chunks_empty;
+static u_int xpool_chunks_empty_count;
+
+static void
+xpool_chunk_unlink(struct xpool_chunk **head, struct xpool_chunk *c)
+{
+	if (c->prev != NULL)
+		c->prev->next = c->next;
+	else
+		*head = c->next;
+	if (c->next != NULL)
+		c->next->prev = c->prev;
+	c->prev = c->next = NULL;
+}
+
+static void
+xpool_chunk_link(struct xpool_chunk **head, struct xpool_chunk *c)
+{
+	c->prev = NULL;
+	c->next = *head;
+	if (*head != NULL)
+		(*head)->prev = c;
+	*head = c;
+}
+
+static struct xpool_slab *
+xpool_chunk_alloc_slab(struct xpool_chunk **chunk_out, u_int *slot_out)
+{
+	struct xpool_chunk *c;
+	void *mem;
+	u_int slot;
+
+	pthread_mutex_lock(&xpool_chunk_mutex);
+	c = xpool_chunks_avail;
+	if (c == NULL && xpool_chunks_empty != NULL) {
+		c = xpool_chunks_empty;
+		xpool_chunk_unlink(&xpool_chunks_empty, c);
+		xpool_chunks_empty_count--;
+		xpool_chunk_link(&xpool_chunks_avail, c);
+	}
+	if (c == NULL) {
+		pthread_mutex_unlock(&xpool_chunk_mutex);
+		mem = mmap(NULL, XPOOL_CHUNK_BYTES, PROT_READ|PROT_WRITE,
+		    MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+		if (mem == MAP_FAILED)
+			return (NULL);
+		(void)madvise(mem, XPOOL_CHUNK_BYTES, MADV_DONTFORK);
+		c = xcalloc(1, sizeof *c);
+		c->base = mem;
+		c->free_mask = UINT32_MAX;
+		pthread_mutex_lock(&xpool_chunk_mutex);
+		xpool_chunk_link(&xpool_chunks_avail, c);
+	}
+	slot = (u_int)__builtin_ctz(c->free_mask);
+	c->free_mask &= ~(UINT32_C(1) << slot);
+	if (c->free_mask == 0)
+		xpool_chunk_unlink(&xpool_chunks_avail, c);
+	pthread_mutex_unlock(&xpool_chunk_mutex);
+
+	*chunk_out = c;
+	*slot_out = slot;
+	return ((struct xpool_slab *)(c->base + (size_t)slot * XPOOL_SLAB_SLOT_BYTES));
+}
+
+static void
+xpool_chunk_free_slab(struct xpool_chunk *c, u_int slot)
+{
+	void *unmap_base = NULL;
+	uint32_t prev_mask;
+
+	pthread_mutex_lock(&xpool_chunk_mutex);
+	prev_mask = c->free_mask;
+	c->free_mask |= (UINT32_C(1) << slot);
+	if (c->free_mask == UINT32_MAX) {
+		if (prev_mask != 0)
+			xpool_chunk_unlink(&xpool_chunks_avail, c);
+		if (xpool_chunks_empty_count < XPOOL_CHUNK_WARM_MAX) {
+			xpool_chunk_link(&xpool_chunks_empty, c);
+			xpool_chunks_empty_count++;
+		} else {
+			unmap_base = c->base;
+			free(c);
+		}
+	} else if (prev_mask == 0)
+		xpool_chunk_link(&xpool_chunks_avail, c);
+	pthread_mutex_unlock(&xpool_chunk_mutex);
+
+	if (unmap_base != NULL)
+		munmap(unmap_base, XPOOL_CHUNK_BYTES);
+}
+#endif
+
 static void
 xpool_free_slab(struct xpool_slab *s, struct xpool_thread *owner)
 {
 	size_t bytes = xpool_slab_bytes(s);
+#if defined(__linux__) && defined(MADV_DONTFORK)
+	struct xpool_chunk *chunk = s->chunk;
+	u_int slot = s->chunk_slot;
+#endif
 
 	if (grid_memory_enabled)
 		__atomic_sub_fetch(&slab_bytes, bytes, __ATOMIC_RELAXED);
 #ifdef HAVE_MALLOC_TRIM
 	__atomic_add_fetch(&xpool_returned, bytes, __ATOMIC_RELAXED);
 #endif
-	free(s);
+#if defined(__linux__) && defined(MADV_DONTFORK)
+	if (chunk != NULL) {
+		XPOOL_UNPOISON(s, XPOOL_SLAB_SLOT_BYTES);
+		xpool_chunk_free_slab(chunk, slot);
+	} else
+#endif
+		free(s);
 	xpool_thread_unref(owner);
 }
 
@@ -500,13 +621,35 @@ xpool_alloc(size_t size)
 		s = bucket->available;
 	}
 	if (s == NULL) {
+		size_t slab_total;
+#if defined(__linux__) && defined(MADV_DONTFORK)
+		struct xpool_chunk *chunk = NULL;
+		u_int chunk_slot = 0;
+#endif
+
 		stride = sizeof *h + capacity;
-		count = 65536 / stride;
+		count = (65536 - sizeof *s) / stride;
 		if (count == 0)
 			count = 1;
 		if (count > 64)
 			count = 64;
-		s = xmalloc(sizeof *s + count * stride);
+		slab_total = sizeof *s + count * stride;
+#if defined(__linux__) && defined(MADV_DONTFORK)
+		if (slab_total >= 16384 && slab_total <= XPOOL_SLAB_SLOT_BYTES)
+			s = xpool_chunk_alloc_slab(&chunk, &chunk_slot);
+		else
+			s = NULL;
+		if (s == NULL) {
+			chunk = NULL;
+			s = xmalloc(slab_total);
+		}
+		s->chunk = chunk;
+		s->chunk_slot = chunk_slot;
+#else
+		s = xmalloc(slab_total);
+		s->chunk = NULL;
+		s->chunk_slot = 0;
+#endif
 #ifdef HAVE_MALLOC_TRIM
 		__atomic_add_fetch(&xpool_activity, 1, __ATOMIC_RELAXED);
 #endif

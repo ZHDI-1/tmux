@@ -207,15 +207,19 @@ pane_worker_run(void *arg)
 			break;
 		work = worker->pending;
 		if (work != NULL) {
-			worker->pending = NULL;
+			__atomic_store_n(&worker->pending, NULL,
+			    __ATOMIC_RELAXED);
 			pthread_mutex_unlock(&worker->mutex);
 		} else {
 			retired = worker->retired_grids;
 			worker->retired_grids = NULL;
 			pthread_mutex_unlock(&worker->mutex);
 			pane_worker_drain_retired(retired);
-			while (grid_rows_reclaim(64))
-				;
+			while (grid_rows_reclaim(64)) {
+				if (__atomic_load_n(&worker->pending,
+				    __ATOMIC_RELAXED) != NULL)
+					break;
+			}
 			xpool_worker_drain();
 			pthread_mutex_lock(&worker->mutex);
 			continue;
@@ -419,7 +423,7 @@ pane_worker_queue(struct pane_worker *worker, struct pane_work *work)
 	work->worker = worker;
 	worker->busy = 1;
 	pthread_mutex_lock(&worker->mutex);
-	worker->pending = work;
+	__atomic_store_n(&worker->pending, work, __ATOMIC_RELEASE);
 	pthread_cond_signal(&worker->work);
 	pthread_mutex_unlock(&worker->mutex);
 }
