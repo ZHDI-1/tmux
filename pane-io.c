@@ -419,7 +419,7 @@ pane_io_resize(struct window_pane *wp)
 {
  struct pane_io *p = wp->io;
  struct screen *s = &wp->base;
- struct timeval tv = { .tv_sec = 0, .tv_usec = 50000 };
+ struct timeval tv = { .tv_sec = 0, .tv_usec = 36000 };
 
  if (p == NULL || !grid_worker_eligible(s->grid) ||
      s->grid->hsize < 4096 || SCREEN_IS_ALTERNATE(s))

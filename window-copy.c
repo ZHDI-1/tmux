@@ -4377,24 +4377,73 @@ window_copy_search_compare(const struct grid_cell *gc,
 	return (memcmp(ud->data, sud->data, ud->size) == 0);
 }
 
+static inline int
+window_copy_search_first_match(const struct grid_line *gl, u_int ax,
+    u_char ch0, u_char ch0_hi, utf8_char uc0, utf8_char uc0_hi, int cis)
+{
+	const struct grid_cell_entry	*gce;
+	const struct grid_extd_entry	*gee;
+
+	if (ax >= gl->cellsize)
+		return (ch0 == ' ');
+	gce = &gl->celldata[ax];
+	if (~gce->flags & GRID_FLAG_EXTENDED) {
+		if (gce->flags & GRID_FLAG_PADDING)
+			return (0);
+		if (cis)
+			return (gce->data.data == ch0 || gce->data.data == ch0_hi);
+		return (gce->data.data == ch0);
+	}
+	if (gce->offset >= gl->extdsize)
+		return (ch0 == ' ');
+	gee = &gl->extddata[gce->offset];
+	if (gee->flags & (GRID_FLAG_PADDING|GRID_FLAG_TAB))
+		return (0);
+	if (cis)
+		return (gee->data == uc0 || gee->data == uc0_hi);
+	return (gee->data == uc0);
+}
+
 static int
 window_copy_search_lr(struct grid *gd, struct grid *sgd, u_int *ppx, u_int py,
     u_int first, u_int last, int cis)
 {
 	u_int			 ax, bx, px, pywrap, endline, padding;
 	u_int			 row;
-	int			 matched;
+	int			 matched, fast0;
 	const struct grid_line	*gl, *first_row = grid_get_line(gd, py);
 	const struct grid_line	*needle = grid_get_line(sgd, 0);
 	struct grid_row_cursor	 reader = { 0 };
-	struct grid_cell	 gc;
+	struct grid_cell	 gc, sgc0;
+	u_char			 ch0 = 0, ch0_hi = 0;
+	utf8_char		 uc0 = 0, uc0_hi = 0;
+
+	if (sgd->sx == 0)
+		return (0);
+	grid_line_get_cell(needle, 0, &sgc0);
+	fast0 = (sgc0.data.size == 1 && sgc0.data.width == 1 &&
+	    sgc0.data.data[0] != '\t' && sgc0.data.data[0] < 0x80 &&
+	    !(sgc0.flags & GRID_FLAG_TAB));
+	if (fast0) {
+		ch0 = sgc0.data.data[0];
+		ch0_hi = cis ? (u_char)toupper(ch0) : ch0;
+		uc0 = utf8_build_one(ch0);
+		uc0_hi = utf8_build_one(ch0_hi);
+		if (ch0 != ' ' && last > first_row->cellused)
+			last = first_row->cellused;
+		if (first >= last)
+			return (0);
+	}
 
 	endline = gd->hsize + gd->sy - 1;
 	for (ax = first; ax < last; ax++) {
+		if (fast0 && !window_copy_search_first_match(first_row, ax,
+		    ch0, ch0_hi, uc0, uc0_hi, cis))
+			continue;
 		padding = 0;
 		row = py;
 		gl = first_row;
-		for (bx = 0; bx < sgd->sx; bx++) {
+		for (bx = fast0 ? 1 : 0; bx < sgd->sx; bx++) {
 			px = ax + bx + padding;
 			pywrap = py;
 			/* Wrap line. */
@@ -4440,18 +4489,40 @@ window_copy_search_rl(struct grid *gd,
 {
 	u_int			 ax, bx, px, pywrap, endline, padding;
 	u_int			 row;
-	int			 matched;
+	int			 matched, fast0;
 	const struct grid_line	*gl, *first_row = grid_get_line(gd, py);
 	const struct grid_line	*needle = grid_get_line(sgd, 0);
 	struct grid_row_cursor	 reader = { 0 };
-	struct grid_cell	 gc;
+	struct grid_cell	 gc, sgc0;
+	u_char			 ch0 = 0, ch0_hi = 0;
+	utf8_char		 uc0 = 0, uc0_hi = 0;
+
+	if (sgd->sx == 0)
+		return (0);
+	grid_line_get_cell(needle, 0, &sgc0);
+	fast0 = (sgc0.data.size == 1 && sgc0.data.width == 1 &&
+	    sgc0.data.data[0] != '\t' && sgc0.data.data[0] < 0x80 &&
+	    !(sgc0.flags & GRID_FLAG_TAB));
+	if (fast0) {
+		ch0 = sgc0.data.data[0];
+		ch0_hi = cis ? (u_char)toupper(ch0) : ch0;
+		uc0 = utf8_build_one(ch0);
+		uc0_hi = utf8_build_one(ch0_hi);
+		if (ch0 != ' ' && last > first_row->cellused)
+			last = first_row->cellused;
+		if (first >= last)
+			return (0);
+	}
 
 	endline = gd->hsize + gd->sy - 1;
 	for (ax = last; ax > first; ax--) {
+		if (fast0 && !window_copy_search_first_match(first_row, ax - 1,
+		    ch0, ch0_hi, uc0, uc0_hi, cis))
+			continue;
 		padding = 0;
 		row = py;
 		gl = first_row;
-		for (bx = 0; bx < sgd->sx; bx++) {
+		for (bx = fast0 ? 1 : 0; bx < sgd->sx; bx++) {
 			px = ax - 1 + bx + padding;
 			pywrap = py;
 			/* Wrap line. */
