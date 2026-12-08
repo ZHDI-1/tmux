@@ -1806,14 +1806,20 @@ input_worker_state(struct input_ctx *dst, const struct input_ctx *src)
 	dst->flags = src->flags;
 }
 
+int
+input_worker_ready(const struct input_ctx *src)
+{
+	return (src != NULL && src->state == &input_state_ground &&
+	    !src->utf8started && !src->since_ground_pending &&
+	    !src->ground_timer_armed && log_get_level() == 0);
+}
+
 struct input_ctx *
 input_worker_clone(const struct input_ctx *src)
 {
 	struct input_ctx *dst;
 
-	if (src == NULL || src->state != &input_state_ground ||
-	    src->utf8started || src->since_ground_pending ||
-	    src->ground_timer_armed || log_get_level() != 0)
+	if (!input_worker_ready(src))
 		return (NULL);
 	dst = xcalloc(1, sizeof *dst);
 	dst->state = &input_state_ground;

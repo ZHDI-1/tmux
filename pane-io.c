@@ -475,6 +475,24 @@ pane_io_start_resize(struct pane_io *p)
  return (0);
 }
 
+/* Advance past a sequence split across a previous slot boundary. */
+static size_t
+pane_io_resume_step(const unsigned char *buf, size_t len)
+{
+ size_t i, limit;
+
+ if (len == 0)
+  return (0);
+ limit = len < 512 ? len : 512;
+ for (i = 0; i < limit; i++) {
+  if (buf[i] == '\n' || buf[i] == '\007')
+   return (i + 1);
+  if (buf[i] == '\033' && i + 1 < limit && buf[i + 1] == '\\')
+   return (i + 2);
+ }
+ return (len < 256 ? len : 256);
+}
+
 static size_t
 pane_io_coordinator_step(const unsigned char *buf, size_t len)
 {
@@ -584,11 +602,10 @@ pane_io_callback(__unused int fd, __unused short events, void *arg)
    a = p->data + (tail % p->slots) * p->slot_capacity + off;
    pthread_mutex_unlock(&p->mutex);
   }
-  if (!finished_parse && p->mode != 1 && rem >= 4096 &&
-      rem <= 65536 && !p->resize_requested &&
-      !p->copy_resize_requested &&
-      grid_worker_eligible(p->wp->base.grid) && window_pane_io_direct(p->wp) &&
-      pane_io_get_worker(p) &&
+  int can_worker = (p->mode != 1 && rem >= 4096 && rem <= 65536 &&
+      !p->resize_requested && !p->copy_resize_requested &&
+      grid_worker_eligible(p->wp->base.grid) && window_pane_io_direct(p->wp));
+  if (!finished_parse && can_worker && pane_io_get_worker(p) &&
       pane_worker_submit(p->worker, p->wp, a, rem, 0, 0,
       p->job_trace != NULL)) {
    p->work_type = PANE_WORK_PARSE;
@@ -610,7 +627,12 @@ pane_io_callback(__unused int fd, __unused short events, void *arg)
   }
   if (p->mode != 1) {
    if (rem != 0) {
-    step = finished_parse ? pane_io_coordinator_step(a, rem) : rem;
+    if (finished_parse)
+     step = pane_io_coordinator_step(a, rem);
+    else if (can_worker && !input_worker_ready(p->wp->ictx))
+     step = pane_io_resume_step(a, rem);
+    else
+     step = rem;
     window_pane_io_data(p->wp, a, step, NULL, 0);
     p->slot_off += step;
     rem -= step;

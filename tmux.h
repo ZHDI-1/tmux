@@ -4058,6 +4058,7 @@ struct pane_work *pane_worker_take(struct pane_worker *);
 size_t		 pane_worker_apply(struct pane_work *, struct window_pane *, FILE *);
 void		 pane_worker_reject(struct pane_work *, struct window_pane *, FILE *);
 void		 pane_worker_discard(struct pane_work *);
+int		 input_worker_ready(const struct input_ctx *);
 struct input_ctx *input_worker_clone(const struct input_ctx *);
 size_t		 input_worker_parse(struct input_ctx *, struct screen *,
 		     const u_char *, size_t, int);
