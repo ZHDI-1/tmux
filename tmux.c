@@ -33,6 +33,7 @@
 
 #include "tmux.h"
 #include "restart-exec.h"
+#include <tmux-version.h>
 
 struct options	*global_options;	/* server options */
 struct options	*global_s_options;	/* session options */

@@ -1,6 +1,6 @@
 # configure.ac
 
-AC_INIT([tmux], [next-3.9-alpha1-io256])
+AC_INIT([tmux], [next-3.9-alpha1.v5])
 AC_PREREQ([2.60])
 
 AC_CONFIG_AUX_DIR(etc)
@@ -121,6 +121,18 @@ AC_ARG_WITH(
 )
 AM_CONDITIONAL(HAVE_TMUX_SOCK, [test "x$TMUX_SOCK" != x])
 AC_SUBST(TMUX_SOCK)
+
+# Allow overriding the short git commit hash appended to TMUX_VERSION.
+AC_ARG_WITH(
+	build-commit,
+	AS_HELP_STRING(--with-build-commit=HASH, override git commit hash in version),
+	[case "x$withval" in
+		xyes|xno) TMUX_DEFAULT_COMMIT= ;;
+		*) TMUX_DEFAULT_COMMIT=$withval ;;
+	esac],
+	[TMUX_DEFAULT_COMMIT=]
+)
+AC_SUBST(TMUX_DEFAULT_COMMIT)
 
 # Do we need fuzzers?
 AM_CONDITIONAL(NEED_FUZZING, test "x$enable_fuzzing" = xyes)
