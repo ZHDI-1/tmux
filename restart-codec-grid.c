@@ -497,7 +497,7 @@ encode_one_row(struct ckpt_writer *w, struct row_enc_buf *rb,
 			continue;
 		}
 
-		/* Inline 1..3 byte UTF-8 (CJK BMP & control bytes), zero lookup. */
+		/* Inline 0..3 byte UTF-8 (CJK BMP & control bytes), zero lookup. */
 		{
 			u_int	ulen = UTF8_GET_SIZE(rc->uc);
 			u_int	uwidth = UTF8_GET_WIDTH(rc->uc);
@@ -518,7 +518,7 @@ encode_one_row(struct ckpt_writer *w, struct row_enc_buf *rb,
 			}
 		}
 
-		/* 4..32 byte UTF-8 (Emoji/ZWJ/combining): inline checkpoint dict. */
+		/* 4..31 byte UTF-8 (Emoji/ZWJ/combining): inline checkpoint dict. */
 		{
 			int		is_new = 0;
 			u_int		cid;

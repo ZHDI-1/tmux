@@ -195,6 +195,8 @@ client_abort_reattach(const char *msg)
 	client_protocol_failed = 1;
 	client_awaiting_restart_ack = 0;
 	client_exittype = 0;
+	if (event_initialized(&client_reattach_timer))
+		evtimer_del(&client_reattach_timer);
 	client_pending_id_clear();
 	client_exitreason = CLIENT_EXIT_MESSAGE_PROVIDED;
 	free(client_exitmessage);
@@ -273,7 +275,7 @@ static void
 client_reattach_timeout_cb(__unused int fd, __unused short events,
     __unused void *arg)
 {
-	if (client_attached)
+	if (client_attached || client_protocol_failed)
 		return;
 	client_abort_reattach("server restart reattach timed out");
 }
@@ -1318,6 +1320,8 @@ client_dispatch_wait(struct imsg *imsg)
 			client_protocol_failed = 1;
 			client_awaiting_restart_ack = 0;
 			client_exittype = 0;
+			if (event_initialized(&client_reattach_timer))
+				evtimer_del(&client_reattach_timer);
 			client_pending_id_clear();
 			proc_abort(client_proc);
 		} else
@@ -1381,6 +1385,8 @@ client_dispatch_wait(struct imsg *imsg)
 			client_protocol_failed = 1;
 			client_awaiting_restart_ack = 0;
 			client_exittype = 0;
+			if (event_initialized(&client_reattach_timer))
+				evtimer_del(&client_reattach_timer);
 			client_pending_id_clear();
 			proc_abort(client_proc);
 		} else
