@@ -6029,6 +6029,9 @@ window_copy_update_view(struct window_mode_entry *wme)
 	data->ox = ox;
 	data->line_width = width;
 	screen_set_selection_offset(&data->screen, width, ox);
+#ifdef ENABLE_IMAGES
+	data->image_base_set = 0;
+#endif
 	return (1);
 }
 
