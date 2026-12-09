@@ -22,6 +22,7 @@
 #include <stdlib.h>
 
 #include "tmux.h"
+#include "restart-staging.h"
 
 /*
  * Keep image placements in the grid and draw their visible parts.
@@ -1592,4 +1593,86 @@ image_grid_get_at(struct grid *gd, u_int x, u_int y, struct image **im,
 	*src_x = found->source_x + x - found->x;
 	*src_y = found->source_y;
 	return (1);
+}
+
+size_t
+image_grid_checkpoint_count(const struct grid *gd)
+{
+	struct image_placement	*plmt;
+	size_t			 count = 0;
+
+	if (gd == NULL || gd->images == NULL)
+		return (0);
+	TAILQ_FOREACH(plmt, &gd->images->placements, entry)
+		count++;
+	return (count);
+}
+
+int
+image_grid_checkpoint_encode_grid(struct ckpt_writer *w, u_int term_id,
+    uint8_t grid_slot, const struct grid *gd, char **cause)
+{
+	struct image_placement	*plmt;
+	struct image_span	*span;
+	uint64_t		 scount;
+
+	if (gd == NULL || gd->images == NULL)
+		return (0);
+	TAILQ_FOREACH(plmt, &gd->images->placements, entry) {
+		scount = 0;
+		TAILQ_FOREACH(span, &plmt->spans, placement_entry) {
+			if (span->line != NULL &&
+			    span->line->key >= gd->row_first)
+				scount++;
+		}
+		if (ckpt_put_u32(w, term_id, cause) != 0 ||
+		    ckpt_put_u8(w, grid_slot, cause) != 0 ||
+		    ckpt_put_u32(w, image_get_id(plmt->image), cause) != 0 ||
+		    ckpt_put_u32(w, plmt->x, cause) != 0 ||
+		    ckpt_put_u32(w, plmt->recover_from, cause) != 0 ||
+		    ckpt_put_i32(w, plmt->scroll, cause) != 0 ||
+		    ckpt_put_varint(w, scount, cause) != 0)
+			return (-1);
+		TAILQ_FOREACH(span, &plmt->spans, placement_entry) {
+			uint32_t	rel_y;
+
+			if (span->line == NULL ||
+			    span->line->key < gd->row_first)
+				continue;
+			rel_y = (uint32_t)(span->line->key - gd->row_first);
+			if (ckpt_put_u32(w, rel_y, cause) != 0 ||
+			    ckpt_put_u32(w, span->x, cause) != 0 ||
+			    ckpt_put_u32(w, span->sx, cause) != 0 ||
+			    ckpt_put_u32(w, span->source_x, cause) != 0 ||
+			    ckpt_put_u32(w, span->source_y, cause) != 0)
+				return (-1);
+		}
+	}
+	return (0);
+}
+
+void
+image_grid_checkpoint_restore_placement(struct grid *gd, struct image *im,
+    u_int x, u_int recover_from, int scroll,
+    const struct stg_image_span *spans, size_t span_count)
+{
+	struct image_placement	*plmt;
+	struct image_line	*line;
+	size_t			 i;
+
+	if (gd == NULL || im == NULL || span_count == 0)
+		return;
+	plmt = image_placement_create(gd, im);
+	plmt->x = x;
+	plmt->recover_from = recover_from;
+	plmt->scroll = scroll;
+	for (i = 0; i < span_count; i++) {
+		if (spans[i].rel_y >= gd->hsize + gd->sy)
+			continue;
+		line = image_line_get(gd, spans[i].rel_y);
+		image_span_add(line, plmt, spans[i].x, spans[i].sx,
+		    spans[i].source_x, spans[i].source_y);
+	}
+	if (TAILQ_EMPTY(&plmt->spans))
+		image_placement_free(plmt);
 }

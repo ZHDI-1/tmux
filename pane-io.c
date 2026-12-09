@@ -15,6 +15,7 @@
 #include <sys/prctl.h>
 #endif
 #include "tmux.h"
+#include "pane-runtime.h"
 
 #define IO_LOAD(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define IO_STORE(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
@@ -29,12 +30,13 @@ struct pane_io {
  struct window_pane *wp; /* main thread only */
  int fd, notify[2], wake[2], mode, slots;
  int stop, enabled, done, notified, waiting;
- int running, restart, bridging, error;
+ int running, bridging, error;
  pthread_t thread;
  pthread_mutex_t mutex;
  pthread_cond_t space;
- struct event event;
- size_t capacity, slot_capacity, lens[8];
+ struct event event, resize_timer;
+ int resize_timer_armed;
+ size_t capacity, slot_capacity, lens[8], slot_off;
  size_t head;
  char head_pad[64];
  size_t tail;
@@ -47,7 +49,8 @@ struct pane_io {
  struct pane_worker *worker;
  uint64_t revision, work_revision;
  uint64_t worker_bytes, worker_resizes, worker_runs, worker_rejected;
- int resize_requested, copy_resize_requested, worker_unavailable;
+ int resize_requested, copy_resize_requested, saved_copy_resize_requested,
+     worker_unavailable;
  enum { PANE_WORK_PARSE, PANE_WORK_RESIZE, PANE_WORK_COPY } work_type;
  uint64_t worker_copy_resizes;
 };
@@ -262,27 +265,9 @@ pane_io_start_thread(struct pane_io *p)
 }
 
 static void
-pane_io_fork_prepare(void)
-{
- struct pane_io *p;
- for (p = pane_ios; p != NULL; p = p->next) {
-  pane_io_stop_thread(p);
-  p->restart = !IO_LOAD(&p->done);
- }
-}
-
-static void
-pane_io_fork_parent(void)
-{
- struct pane_io *p;
- for (p = pane_ios; p != NULL; p = p->next)
-  if (p->restart) pane_io_start_thread(p);
-}
-
-static void
 pane_io_fork_child(void)
 {
- /* All workers were joined. Child will close inherited fds and exec. */
+ /* Child will close inherited fds and exec; never touch parent readers. */
  pane_ios = NULL;
 }
 
@@ -328,13 +313,11 @@ pane_io_start(struct window_pane *wp)
   char *path;
   int trace_fd;
   p->trace = xstrdup(trace);
-  if (pane_workers_enabled) {
-   xasprintf(&path, "%s.%ld.%u.jobs", trace, (long)getpid(), wp->id);
-   trace_fd = open(path, O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC, 0600);
-   if (trace_fd != -1 && (p->job_trace = fdopen(trace_fd, "w")) == NULL)
-    close(trace_fd);
-   free(path);
-  }
+  xasprintf(&path, "%s.%ld.%u.jobs", trace, (long)getpid(), wp->id);
+  trace_fd = open(path, O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC, 0600);
+  if (trace_fd != -1 && (p->job_trace = fdopen(trace_fd, "w")) == NULL)
+   close(trace_fd);
+  free(path);
  }
  if (pthread_mutex_init(&p->mutex, NULL) || pthread_cond_init(&p->space, NULL))
   fatalx("pane io synchronization init failed");
@@ -342,7 +325,7 @@ pane_io_start(struct window_pane *wp)
  event_set(&p->event, p->notify[0], EV_READ|EV_PERSIST, pane_io_callback, p);
  if (event_add(&p->event, NULL) != 0) fatalx("pane io event add failed");
  if (!pane_io_atfork) {
-  if (pthread_atfork(pane_io_fork_prepare, pane_io_fork_parent, pane_io_fork_child))
+  if (pthread_atfork(NULL, NULL, pane_io_fork_child))
    fatalx("pane io atfork failed");
   pane_io_atfork = 1;
  }
@@ -380,7 +363,7 @@ pane_io_finished(struct window_pane *wp)
 static int
 pane_io_get_worker(struct pane_io *p)
 {
- if (!pane_workers_enabled || p->worker_unavailable)
+ if (p->worker_unavailable)
   return (0);
  if (p->worker == NULL) {
   p->worker = pane_worker_create(p->wp);
@@ -405,14 +388,24 @@ pane_io_invalidate(struct window_pane *wp)
   wp->io->revision++;
 }
 
-/* The layout changes now, while expensive width reflow uses a snapshot. */
+static void
+pane_io_resize_timer_cb(__unused int fd, __unused short events, void *arg)
+{
+ struct pane_io *p = arg;
+
+ p->resize_timer_armed = 0;
+ pane_io_notify(p);
+}
+
+/* The layout changes now, while expensive width reflow uses a debounced snapshot. */
 int
 pane_io_resize(struct window_pane *wp)
 {
  struct pane_io *p = wp->io;
  struct screen *s = &wp->base;
+ struct timeval tv = { .tv_sec = 0, .tv_usec = 48000 };
 
- if (!pane_workers_enabled || p == NULL || !grid_worker_eligible(s->grid) ||
+ if (p == NULL || !grid_worker_eligible(s->grid) ||
      s->grid->hsize < 4096 || SCREEN_IS_ALTERNATE(s))
   return (0);
  if (screen_size_x(s) == wp->sx && !p->resize_requested &&
@@ -420,8 +413,17 @@ pane_io_resize(struct window_pane *wp)
   return (0);
  if (!pane_io_get_worker(p))
   return (0);
+ if (pane_worker_busy(p->worker) && p->work_type == PANE_WORK_RESIZE)
+  pane_worker_cancel_resize(p->worker);
  p->resize_requested = 1;
- pane_io_notify(p);
+ if (!event_initialized(&p->resize_timer))
+  evtimer_set(&p->resize_timer, pane_io_resize_timer_cb, p);
+ if (evtimer_add(&p->resize_timer, &tv) == 0)
+  p->resize_timer_armed = 1;
+ else {
+  p->resize_timer_armed = 0;
+  pane_io_notify(p);
+ }
  return (1);
 }
 
@@ -438,6 +440,8 @@ pane_io_resize_copy(struct window_pane *wp)
 
  if (p == NULL || !pane_io_get_worker(p))
   return (0);
+ if (pane_worker_busy(p->worker) && p->work_type == PANE_WORK_COPY)
+  pane_worker_cancel_resize(p->worker);
  p->copy_resize_requested = 1;
  pane_io_notify(p);
  return (1);
@@ -450,7 +454,7 @@ pane_io_start_resize(struct pane_io *p)
  struct screen *s = &wp->base;
  u_int old_width = screen_size_x(s);
 
- if (!p->resize_requested)
+ if (!p->resize_requested || p->resize_timer_armed)
   return (0);
  if (old_width == wp->sx && screen_size_y(s) == wp->sy) {
   p->resize_requested = 0;
@@ -462,7 +466,7 @@ pane_io_start_resize(struct pane_io *p)
   return (1);
  }
 
- /* Alternate screens, images and synchronized output stay on main. */
+ /* Alternate screens, overlays and synchronized output stay on main. */
  screen_resize(s, wp->sx, wp->sy, s->saved_grid == NULL);
 #ifdef ENABLE_IMAGES
  if (wp->sx > old_width)
@@ -473,12 +477,67 @@ pane_io_start_resize(struct pane_io *p)
  return (0);
 }
 
+/* Advance past a sequence split across a previous slot boundary. */
+static size_t
+pane_io_resume_step(const unsigned char *buf, size_t len)
+{
+ size_t i, limit;
+
+ if (len == 0)
+  return (0);
+ limit = len < 512 ? len : 512;
+ for (i = 0; i < limit; i++) {
+  if (buf[i] == '\n' || buf[i] == '\007')
+   return (i + 1);
+  if (buf[i] == '\033' && i + 1 < limit && buf[i + 1] == '\\')
+   return (i + 2);
+ }
+ return (len < 256 ? len : 256);
+}
+
+static size_t
+pane_io_coordinator_step(const unsigned char *buf, size_t len)
+{
+ size_t i;
+
+ if (len == 0)
+  return (0);
+ if (len < 4096)
+  return (len);
+ if (buf[0] == '\033' && len >= 2) {
+  if (buf[1] == '[' ) {
+   for (i = 2; i < len; i++) {
+    if (buf[i] >= 0x40 && buf[i] <= 0x7e)
+     return (i + 1);
+   }
+   return (len);
+  }
+  if (buf[1] == ']' || buf[1] == 'P' || buf[1] == '_' || buf[1] == '^') {
+   for (i = 2; i < len; i++) {
+    if (buf[i] == '\007')
+     return (i + 1);
+    if (buf[i] == '\033' && i + 1 < len && buf[i + 1] == '\\')
+     return (i + 2);
+   }
+   return (len);
+  }
+  return (2);
+ }
+ if (buf[0] >= 0x80) {
+  i = 1;
+  while (i < len && i < 4 && (buf[i] & 0xc0) == 0x80)
+   i++;
+  return (i);
+ }
+ return (1);
+}
+
 static void
 pane_io_callback(__unused int fd, __unused short events, void *arg)
 {
  struct pane_io *p = arg;
  struct pane_work *work;
- size_t head, tail, end, available, first, total = 0, used = 0;
+ size_t head, tail, end, available, first, off, rem, step, total = 0, used = 0;
  const unsigned char *a, *b;
  int wake, finished_parse = 0;
  pane_io_drain_fd(p->notify[0]);
@@ -489,7 +548,10 @@ pane_io_callback(__unused int fd, __unused short events, void *arg)
   if (work == NULL)
    return; /* Completion will wake us, even if the PTY stopped writing. */
   finished_parse = p->work_type == PANE_WORK_PARSE;
-  if (p->work_type == PANE_WORK_COPY) {
+  if (pane_worker_cancelled(work)) {
+   p->worker_rejected++;
+   pane_worker_reject(work, p->wp, p->job_trace);
+  } else if (p->work_type == PANE_WORK_COPY) {
    if (window_copy_worker_finish(p->wp, work))
     p->worker_copy_resizes++;
    else
@@ -531,19 +593,22 @@ pane_io_callback(__unused int fd, __unused short events, void *arg)
    if (available > 64 * 1024 - total) available = 64 * 1024 - total;
    first = p->capacity - (tail & (p->capacity - 1));
    if (first > available) first = available;
+   rem = first;
    a = p->data + (tail & (p->capacity - 1));
    if (first < available) b = p->data;
   } else {
-   available = first = p->lens[tail % p->slots];
-   a = p->data + (tail % p->slots) * p->slot_capacity;
+   available = p->lens[tail % p->slots];
+   off = p->slot_off;
+   rem = available - off;
+   first = rem;
+   a = p->data + (tail % p->slots) * p->slot_capacity + off;
    pthread_mutex_unlock(&p->mutex);
   }
-  if (!finished_parse && p->mode != 1 && first >= 4096 &&
-      first <= 65536 && pane_workers_enabled && !p->resize_requested &&
-      !p->copy_resize_requested &&
-      grid_worker_eligible(p->wp->base.grid) && window_pane_io_direct(p->wp) &&
-      pane_io_get_worker(p) &&
-      pane_worker_submit(p->worker, p->wp, a, first, 0, 0,
+  int can_worker = (p->mode != 1 && rem >= 4096 && rem <= 65536 &&
+      !p->resize_requested && !p->copy_resize_requested &&
+      grid_worker_eligible(p->wp->base.grid) && window_pane_io_direct(p->wp));
+  if (!finished_parse && can_worker && pane_io_get_worker(p) &&
+      pane_worker_submit(p->worker, p->wp, a, rem, 0, 0,
       p->job_trace != NULL)) {
    p->work_type = PANE_WORK_PARSE;
    p->work_revision = p->revision;
@@ -551,16 +616,50 @@ pane_io_callback(__unused int fd, __unused short events, void *arg)
    return; /* Keep the original slot until its committed offset is known. */
   }
   /* Producer cannot reuse these bytes until the coordinator advances tail. */
-  if (used != 0)
+  if (used != 0) {
    window_pane_io_advance(p->wp, used);
-  if (available != used)
-   window_pane_io_data(p->wp, a + used, first - used, b,
-       available - first);
-  used = 0;
-  finished_parse = 0;
-  IO_TRACE(p, parsed, available);
-  total += available;
-  if (p->mode == 1) {
+   if (p->mode != 1) {
+    p->slot_off += used;
+    a += used;
+    rem -= used;
+    first = rem;
+   }
+   IO_TRACE(p, parsed, used);
+   total += used;
+  }
+  if (p->mode != 1) {
+   if (rem != 0) {
+    if (finished_parse)
+     step = pane_io_coordinator_step(a, rem);
+    else if (can_worker && !input_worker_ready(p->wp->ictx))
+     step = pane_io_resume_step(a, rem);
+    else
+     step = rem;
+    window_pane_io_data(p->wp, a, step, NULL, 0);
+    p->slot_off += step;
+    rem -= step;
+    IO_TRACE(p, parsed, step);
+    total += step;
+   }
+   used = 0;
+   finished_parse = 0;
+   if (rem != 0)
+    continue; /* Remaining >=4 KiB in slot can return to worker immediately. */
+   p->slot_off = 0;
+   pthread_mutex_lock(&p->mutex);
+   IO_STORE(&p->tail, tail + 1);
+   wake = IO_LOAD(&p->head) == tail + 1 && p->bridging;
+   pthread_cond_signal(&p->space);
+   pthread_mutex_unlock(&p->mutex);
+   if (wake) pane_io_wake(p);
+  } else {
+   if (available != used)
+    window_pane_io_data(p->wp, a + used, first - used, b,
+        available - first);
+   used = 0;
+   finished_parse = 0;
+   IO_TRACE(p, parsed, available - used);
+   total += available;
    /* SC waiter/tail handshake closes the full->sleep lost-wakeup window. */
    IO_SC_STORE(&p->tail, tail + available);
    if (IO_SC_LOAD(&p->waiting)) {
@@ -568,17 +667,11 @@ pane_io_callback(__unused int fd, __unused short events, void *arg)
     pthread_cond_signal(&p->space);
     pthread_mutex_unlock(&p->mutex);
    }
-  } else {
-   pthread_mutex_lock(&p->mutex);
-   IO_STORE(&p->tail, tail + 1);
-   wake = IO_LOAD(&p->head) == tail + 1 && p->bridging;
-   pthread_cond_signal(&p->space);
-   pthread_mutex_unlock(&p->mutex);
-   if (wake) pane_io_wake(p);
   }
  }
  if (IO_LOAD(&p->head) != IO_LOAD(&p->tail) ||
-     p->resize_requested || p->copy_resize_requested)
+     (p->resize_requested && !p->resize_timer_armed) ||
+     p->copy_resize_requested)
   pane_io_notify(p);
  if (pane_io_finished(p->wp)) {
   window_pane_io_eof(p->wp); /* May destroy p and wp. Do not access either. */
@@ -594,6 +687,10 @@ pane_io_destroy(struct window_pane *wp)
  char *path;
  if (p == NULL) return;
  wp->io = NULL;
+ if (p->resize_timer_armed) {
+  evtimer_del(&p->resize_timer);
+  p->resize_timer_armed = 0;
+ }
  event_del(&p->event);
  pane_io_stop_thread(p);
  pane_worker_destroy(p->worker, p->data);
@@ -620,4 +717,199 @@ pane_io_destroy(struct window_pane *wp)
  pthread_cond_destroy(&p->space); pthread_mutex_destroy(&p->mutex);
  if (p->job_trace != NULL) fclose(p->job_trace);
  free(p->trace); free(p);
+}
+
+void
+pane_io_quiesce_pane(struct window_pane *wp)
+{
+ struct pane_io *p = wp->io;
+ struct pane_work *work;
+ size_t used, avail, tail;
+ u_int old_width;
+
+ if (p == NULL)
+  return;
+
+ if (p->resize_timer_armed) {
+  evtimer_del(&p->resize_timer);
+  p->resize_timer_armed = 0;
+ }
+ event_del(&p->event);
+ pane_io_stop_thread(p);
+
+ if (p->worker != NULL) {
+  if (pane_worker_busy(p->worker)) {
+   if (p->work_type == PANE_WORK_PARSE) {
+    work = pane_worker_wait_complete(p->worker);
+    if (work != NULL) {
+     if (!pane_worker_cancelled(work) &&
+         p->work_revision == p->revision &&
+         window_pane_io_direct(wp)) {
+      used = pane_worker_apply(work, wp, p->job_trace);
+      if (used != 0) {
+       window_pane_io_advance(wp, used);
+       if (p->mode != 1) {
+        tail = IO_LOAD(&p->tail);
+        avail = p->lens[tail % p->slots];
+        p->slot_off += used;
+        if (p->slot_off >= avail) {
+         p->slot_off = 0;
+         IO_STORE(&p->tail, tail + 1);
+        }
+       }
+       IO_TRACE(p, parsed, used);
+       p->worker_bytes += used;
+      }
+     } else {
+      p->worker_rejected++;
+      pane_worker_reject(work, wp, p->job_trace);
+     }
+    }
+   } else {
+    if (p->work_type == PANE_WORK_COPY)
+     p->saved_copy_resize_requested = 1;
+    pane_worker_cancel_resize(p->worker);
+    work = pane_worker_wait_complete(p->worker);
+    if (work != NULL) {
+     p->worker_rejected++;
+     pane_worker_reject(work, wp, p->job_trace);
+    }
+   }
+  }
+  pane_worker_quiesce_join(p->worker);
+  p->worker = NULL;
+ }
+
+ /* Materialize any debounced resize so wp->base matches wp->sx/wp->sy. */
+ if (p->resize_requested) {
+  old_width = screen_size_x(&wp->base);
+  if (old_width != wp->sx || screen_size_y(&wp->base) != wp->sy) {
+   screen_resize(&wp->base, wp->sx, wp->sy, wp->base.saved_grid == NULL);
+#ifdef ENABLE_IMAGES
+   if (wp->sx > old_width)
+    image_grid_resize_width(wp->base.grid, wp->sx);
+#endif
+   wp->flags |= PANE_REDRAW|PANE_REDRAWSCROLLBAR;
+  }
+  p->resize_requested = 0;
+ }
+ if (p->copy_resize_requested)
+  p->saved_copy_resize_requested = 1;
+ p->copy_resize_requested = 0;
+}
+
+void
+pane_io_export_pending(struct window_pane *wp, struct pane_pending_io *out)
+{
+ struct pane_io *p = wp->io;
+ size_t head, tail, t, off, len, avail, first, extra = 0;
+ u_char *nbuf;
+
+ if (p == NULL)
+  return;
+
+ head = IO_LOAD(&p->head);
+ tail = IO_LOAD(&p->tail);
+
+ if (p->mode == 1) {
+  avail = head - tail;
+  if (avail != 0) {
+   nbuf = xrealloc(out->in_data, out->in_len + avail);
+   first = p->capacity - (tail & (p->capacity - 1));
+   if (first > avail)
+    first = avail;
+   memcpy(nbuf + out->in_len, p->data + (tail & (p->capacity - 1)), first);
+   if (first < avail)
+    memcpy(nbuf + out->in_len + first, p->data, avail - first);
+   out->in_data = nbuf;
+   out->in_len += avail;
+  }
+ } else {
+  for (t = tail; t < head; t++) {
+   off = (t == tail) ? p->slot_off : 0;
+   len = p->lens[t % p->slots];
+   if (len > off)
+    extra += len - off;
+  }
+  if (extra != 0) {
+   nbuf = xrealloc(out->in_data, out->in_len + extra);
+   for (t = tail; t < head; t++) {
+    off = (t == tail) ? p->slot_off : 0;
+    len = p->lens[t % p->slots];
+    if (len > off) {
+     memcpy(nbuf + out->in_len,
+         p->data + (t % p->slots) * p->slot_capacity + off, len - off);
+     out->in_len += len - off;
+    }
+   }
+   out->in_data = nbuf;
+  }
+ }
+
+ if (IO_LOAD(&p->done)) {
+  out->eof_pending = 1;
+  out->io_errno = p->error;
+ }
+}
+
+void
+pane_io_resume_pane(struct window_pane *wp)
+{
+ struct pane_io *p = wp->io;
+
+ if (p == NULL)
+  return;
+ pane_io_drain_fd(p->notify[0]);
+ __atomic_store_n(&p->notified, 0, __ATOMIC_RELEASE);
+ if (event_add(&p->event, NULL) != 0)
+  fatalx("pane io event re-add failed");
+ if (!IO_LOAD(&p->done))
+  pane_io_start_thread(p);
+ if (p->saved_copy_resize_requested) {
+  p->copy_resize_requested = 1;
+  p->saved_copy_resize_requested = 0;
+ }
+ if (IO_LOAD(&p->head) != IO_LOAD(&p->tail) || IO_LOAD(&p->done) ||
+     p->copy_resize_requested)
+  pane_io_notify(p);
+}
+
+static void
+pane_io_ensure_cloexec(int fd)
+{
+ int flags;
+
+ if (fd < 0)
+  return;
+ flags = fcntl(fd, F_GETFD);
+ if (flags != -1 && !(flags & FD_CLOEXEC))
+  fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+}
+
+void
+pane_io_verify_cloexec(struct window_pane *wp)
+{
+ struct pane_io *p = wp->io;
+
+ if (p == NULL)
+  return;
+ pane_io_ensure_cloexec(p->notify[0]);
+ pane_io_ensure_cloexec(p->notify[1]);
+ pane_io_ensure_cloexec(p->wake[0]);
+ pane_io_ensure_cloexec(p->wake[1]);
+ if (p->job_trace != NULL)
+  pane_io_ensure_cloexec(fileno(p->job_trace));
+}
+
+u_int
+pane_io_active_threads(void)
+{
+ struct pane_io *p;
+ u_int n = 0;
+
+ for (p = pane_ios; p != NULL; p = p->next) {
+  if (p->running)
+   n++;
+ }
+ return (n);
 }

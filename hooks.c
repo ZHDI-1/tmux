@@ -23,6 +23,7 @@
 #include <string.h>
 
 #include "tmux.h"
+#include "restart-staging.h"
 
 /* Hook monitor state owned by an option entry. */
 struct hooks_monitor {
@@ -34,6 +35,7 @@ struct hooks_monitor {
 
 	enum monitor_type	 type;
 	int			 id;
+	int			 flags;
 	char			*format;
 };
 
@@ -362,6 +364,26 @@ hooks_monitor_remove(struct options *oo, const char *name)
 	}
 }
 
+/* Remove all hook monitors owned by an options table. */
+void
+hooks_monitor_clear(struct options *oo)
+{
+	struct options_entry	*o;
+	struct hooks_monitor	*hm;
+
+	if (oo == NULL)
+		return;
+	o = options_first(oo);
+	while (o != NULL) {
+		hm = options_get_monitor_data(o);
+		if (hm != NULL) {
+			options_set_monitor_data(o, NULL);
+			hooks_monitor_free(hm);
+		}
+		o = options_next(o);
+	}
+}
+
 /* Handle a hook monitor event. */
 static void
 hooks_monitor_hook_cb(const char *name, struct event_payload *ep,
@@ -446,6 +468,7 @@ hooks_monitor_add(__unused struct cmdq_item *item, struct options *oo,
 	cmd_find_copy_state(&hm->fs, fs);
 	hm->type = type;
 	hm->id = id;
+	hm->flags = flags;
 	hm->format = xstrdup(format);
 	hm->set = monitor_create_session(s, hooks_monitor_cb, hm);
 	hm->sink = events_add_sink(name, hooks_monitor_hook_cb, hm);
@@ -519,4 +542,62 @@ hooks_monitor_get_fire_time(struct options_entry *o)
 	if (hm == NULL)
 		return (0);
 	return (monitor_get_fire_time(hm->set, options_name(o)));
+}
+
+/* Iterate custom (@...) hook event names registered on hooks_events. */
+void
+hooks_foreach_custom_event(void (*cb)(const char *, void *), void *arg)
+{
+	struct hooks_event	*he;
+
+	TAILQ_FOREACH(he, &hooks_events, entry) {
+		if (he->name != NULL && he->name[0] == '@')
+			cb(he->name, arg);
+	}
+}
+
+/* Get all parts of a hook monitor including notification flags & target session. */
+int
+hooks_monitor_get_full(struct options_entry *o, enum monitor_type *type,
+    int *id, const char **format, int *flags, int *has_session,
+    u_int *session_id)
+{
+	struct hooks_monitor	*hm = options_get_monitor_data(o);
+	struct session		*ms_sess;
+
+	if (hm == NULL)
+		return (0);
+	if (type != NULL)
+		*type = hm->type;
+	if (id != NULL)
+		*id = hm->id;
+	if (format != NULL)
+		*format = hm->format;
+	if (flags != NULL)
+		*flags = hm->flags;
+	if (has_session != NULL)
+		*has_session = 0;
+	if (session_id != NULL)
+		*session_id = 0;
+	/*
+	 * Use the monitor_set's ref-counted session (NULL for global monitors)
+	 * rather than hm->fs.s, which is an unreferenced creation-time snapshot
+	 * pointer that may dangle after its session is destroyed.
+	 */
+	ms_sess = monitor_bound_session(hm->set);
+	if (ms_sess != NULL) {
+		/*
+		 * If a session-bound monitor's target session was already
+		 * destroyed, the monitor is permanently dormant; omit it from
+		 * checkpointing rather than downgrading it to an unbound
+		 * monitor that could fire on a different surviving session.
+		 */
+		if (session_find_by_id(ms_sess->id) != ms_sess)
+			return (0);
+		if (has_session != NULL)
+			*has_session = 1;
+		if (session_id != NULL)
+			*session_id = ms_sess->id;
+	}
+	return (1);
 }

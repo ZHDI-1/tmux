@@ -25,6 +25,7 @@
 #include <string.h>
 
 #include "tmux.h"
+#include "restart-staging.h"
 
 /*
  * Runs a command without a window.
@@ -65,7 +66,30 @@ struct cmd_run_shell_data {
 	int				 wp_id;
 	struct event			 timer;
 	int				 flags;
+	int				 pending_listed;
+	TAILQ_ENTRY(cmd_run_shell_data)	 pending_entry;
 };
+static TAILQ_HEAD(, cmd_run_shell_data) cmd_run_shell_pending =
+    TAILQ_HEAD_INITIALIZER(cmd_run_shell_pending);
+
+int
+cmd_run_shell_has_pending(void)
+{
+	return (!TAILQ_EMPTY(&cmd_run_shell_pending));
+}
+
+void
+cmd_run_shell_cancel_pending(void)
+{
+	struct cmd_run_shell_data	*cdata, *cdata1;
+
+	TAILQ_FOREACH_SAFE(cdata, &cmd_run_shell_pending, pending_entry,
+	    cdata1) {
+		TAILQ_REMOVE(&cmd_run_shell_pending, cdata, pending_entry);
+		cdata->pending_listed = 0;
+		cmd_run_shell_free(cdata);
+	}
+}
 
 static enum args_parse_type
 cmd_run_shell_args_parse(struct args *args, __unused u_int idx,
@@ -177,6 +201,8 @@ cmd_run_shell_exec(struct cmd *self, struct cmdq_item *item)
 		session_add_ref(s, __func__);
 
 	evtimer_set(&cdata->timer, cmd_run_shell_timer, cdata);
+	TAILQ_INSERT_TAIL(&cmd_run_shell_pending, cdata, pending_entry);
+	cdata->pending_listed = 1;
 	if (delay != NULL) {
 		timerclear(&tv);
 		tv.tv_sec = (time_t)d;
@@ -200,6 +226,14 @@ cmd_run_shell_timer(__unused int fd, __unused short events, void* arg)
 	struct cmd_list			*cmdlist;
 	char				*error;
 
+	if (cdata->pending_listed) {
+		TAILQ_REMOVE(&cmd_run_shell_pending, cdata, pending_entry);
+		cdata->pending_listed = 0;
+	}
+	if (server_restart_is_committed()) {
+		cmd_run_shell_free(cdata);
+		return;
+	}
 	if (cdata->state == NULL) {
 		if (cmd == NULL) {
 			if (cdata->item != NULL)
@@ -302,6 +336,10 @@ cmd_run_shell_free(void *data)
 {
 	struct cmd_run_shell_data	*cdata = data;
 
+	if (cdata->pending_listed) {
+		TAILQ_REMOVE(&cmd_run_shell_pending, cdata, pending_entry);
+		cdata->pending_listed = 0;
+	}
 	evtimer_del(&cdata->timer);
 	if (cdata->s != NULL)
 		session_remove_ref(cdata->s, __func__);

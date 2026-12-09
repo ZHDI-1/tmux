@@ -23,6 +23,8 @@
 #include <string.h>
 
 #include "tmux.h"
+#include "restart-staging.h"
+#include "restart-staging.h"
 
 /*
  * Block or wake a client on a named wait channel.
@@ -543,4 +545,45 @@ cmd_wait_for_flush(void)
 		wc->locked = 0;
 		cmd_wait_for_remove(wc);
 	}
+}
+
+int
+cmd_wait_for_has_waiters(void)
+{
+	struct wait_channel	*wc;
+
+	if (!TAILQ_EMPTY(&wait_event_items))
+		return (1);
+	RB_FOREACH(wc, wait_channels, &wait_channels) {
+		if (!TAILQ_EMPTY(&wc->waiters) || !TAILQ_EMPTY(&wc->lockers))
+			return (1);
+	}
+	return (0);
+}
+
+void
+cmd_wait_for_foreach_state(void (*cb)(const char *, int, int, void *),
+    void *arg)
+{
+	struct wait_channel	*wc;
+
+	RB_FOREACH(wc, wait_channels, &wait_channels) {
+		if (wc->locked || wc->woken)
+			cb(wc->name, wc->locked, wc->woken, arg);
+	}
+}
+
+void
+cmd_wait_for_restore_state(const char *name, int locked, int woken)
+{
+	struct wait_channel	*wc, find;
+
+	if (name == NULL || (!locked && !woken))
+		return;
+	find.name = name;
+	wc = RB_FIND(wait_channels, &wait_channels, &find);
+	if (wc == NULL)
+		wc = cmd_wait_for_add(name);
+	wc->locked = locked ? 1 : 0;
+	wc->woken = woken ? 1 : 0;
 }

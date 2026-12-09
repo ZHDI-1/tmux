@@ -221,7 +221,9 @@ environ_push(struct environ *env)
 	RB_FOREACH(envent, environ, env) {
 		if (envent->value != NULL &&
 		    *envent->name != '\0' &&
-		    (~envent->flags & ENVIRON_HIDDEN))
+		    (~envent->flags & ENVIRON_HIDDEN) &&
+		    strcmp(envent->name, "TMUX_RESTART_HANDOFF") != 0 &&
+		    strcmp(envent->name, "TMUX_RESTART_CHECK") != 0)
 			setenv(envent->name, envent->value, 1);
 	}
 }

@@ -215,6 +215,10 @@ tty_timer_callback(__unused int fd, __unused short events, void *data)
 	struct client	*c = tty->client;
 	struct timeval	 tv = { .tv_usec = TTY_BLOCK_INTERVAL };
 
+	/* The write callback finishes recovery once the in-flight output drains. */
+	if (EVBUFFER_LENGTH(tty->out) != 0)
+		return;
+
 	log_debug("%s: %zu discarded", c->name, tty->discarded);
 
 	c->flags |= CLIENT_ALLREDRAWFLAGS;
@@ -229,7 +233,7 @@ tty_timer_callback(__unused int fd, __unused short events, void *data)
 	evtimer_add(&tty->timer, &tv);
 }
 
-static int
+static void
 tty_block_maybe(struct tty *tty)
 {
 	struct client	*c = tty->client;
@@ -238,24 +242,21 @@ tty_block_maybe(struct tty *tty)
 
 	if (size == 0)
 		tty->flags &= ~TTY_NOBLOCK;
-	else if (tty->flags & TTY_NOBLOCK)
-		return (0);
-
+	if (tty->flags & (TTY_BLOCK|TTY_NOBLOCK))
+		return;
 	if (size < TTY_BLOCK_START(tty))
-		return (0);
+		return;
 
-	if (tty->flags & TTY_BLOCK)
-		return (1);
+	/*
+	 * A short write can end inside a UTF-8 character or an escape sequence.
+	 * Finish sending the queued output and coalesce subsequent updates until
+	 * a redraw can follow it.
+	 */
 	tty->flags |= TTY_BLOCK;
-
-	log_debug("%s: can't keep up, %zu discarded", c->name, size);
-
-	evbuffer_drain(tty->out, size);
-	c->discarded += size;
+	log_debug("%s: can't keep up, draining %zu queued bytes", c->name, size);
 
 	tty->discarded = 0;
 	evtimer_add(&tty->timer, &tv);
-	return (1);
 }
 
 static void
@@ -267,8 +268,11 @@ tty_write_callback(__unused int fd, __unused short events, void *data)
 	int		 nwrite;
 
 	nwrite = evbuffer_write(tty->out, c->fd);
-	if (nwrite == -1)
+	if (nwrite == -1) {
+		if (errno == EAGAIN || errno == EINTR)
+			event_add(&tty->event_out, NULL);
 		return;
+	}
 	log_debug("%s: wrote %d bytes (of %zu)", c->name, nwrite, size);
 
 	if (c->redraw > 0) {
@@ -278,11 +282,13 @@ tty_write_callback(__unused int fd, __unused short events, void *data)
 			c->redraw -= nwrite;
 		log_debug("%s: waiting for redraw, %zu bytes left", c->name,
 		    c->redraw);
-	} else if (tty_block_maybe(tty))
-		return;
+	} else
+		tty_block_maybe(tty);
 
 	if (EVBUFFER_LENGTH(tty->out) != 0)
 		event_add(&tty->event_out, NULL);
+	else if ((tty->flags & TTY_BLOCK) && !evtimer_pending(&tty->timer, NULL))
+		tty_timer_callback(-1, 0, tty);
 }
 
 int
@@ -557,6 +563,17 @@ tty_stop_tty(struct tty *tty)
 		tty_raw(tty, "\033[?2031l");
 
 	setblocking(c->fd, 1);
+}
+
+void
+tty_quiesce_input(struct tty *tty)
+{
+	if (event_initialized(&tty->key_timer))
+		evtimer_del(&tty->key_timer);
+	if (event_initialized(&tty->timer))
+		evtimer_del(&tty->timer);
+	if (event_initialized(&tty->event_in))
+		event_del(&tty->event_in);
 }
 
 void

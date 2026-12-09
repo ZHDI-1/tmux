@@ -133,6 +133,10 @@ grid_view_scroll_region_up(struct grid *gd, u_int rupper, u_int rlower,
 	} else {
 		rupper = grid_view_y(gd, rupper);
 		rlower = grid_view_y(gd, rlower);
+		if (n == 0 && gd->sized_text != NULL) {
+			grid_clear_lines(gd, rupper, 1, bg);
+			return;
+		}
 #ifdef ENABLE_IMAGES
 		saved = image_grid_save_lines(gd, rupper, rupper + 1, n, 1);
 #endif
@@ -154,6 +158,10 @@ grid_view_scroll_region_down(struct grid *gd, u_int rupper, u_int rlower,
 
 	rupper = grid_view_y(gd, rupper);
 	rlower = grid_view_y(gd, rlower);
+	if (rupper == rlower && gd->sized_text != NULL) {
+		grid_clear_lines(gd, rupper, 1, bg);
+		return;
+	}
 
 #ifdef ENABLE_IMAGES
 	saved = image_grid_save_lines(gd, rupper + 1, rupper, rlower - rupper, 1);

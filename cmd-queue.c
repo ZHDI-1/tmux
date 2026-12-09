@@ -26,6 +26,7 @@
 #include <unistd.h>
 
 #include "tmux.h"
+#include "restart-staging.h"
 
 /* Command queue item type. */
 enum cmdq_type {
@@ -460,6 +461,25 @@ cmdq_offer_key(struct cmdq_item *item)
 	return (r);
 }
 
+/* Return 1 if item has further queued commands after it on this queue. */
+int
+cmdq_has_trailing_commands(struct cmdq_item *item)
+{
+	struct cmdq_item	*next;
+
+	if (item == NULL)
+		return (0);
+	if (item->cmdlist != NULL && item->cmd != NULL &&
+	    cmd_list_next(item->cmd) != NULL)
+		return (1);
+	for (next = TAILQ_NEXT(item, entry); next != NULL;
+	    next = TAILQ_NEXT(next, entry)) {
+		if (next->type == CMDQ_COMMAND)
+			return (1);
+	}
+	return (0);
+}
+
 /* Remove an item. */
 static void
 cmdq_remove(struct cmdq_item *item)
@@ -474,6 +494,68 @@ cmdq_remove(struct cmdq_item *item)
 
 	free(item->name);
 	free(item);
+}
+
+/*
+ * Fold consecutive queued same-direction resize-pane commands (e.g. -L 1 x N)
+ * into the active command to prevent cmdq snowballing under heavy load.
+ */
+int
+cmdq_coalesce_resize_pane(struct cmdq_item *item,
+    const struct cmd_entry *entry, char flag, const char *target_arg)
+{
+	struct cmdq_item	*next, *after;
+	struct args		*args;
+	const char		*argval, *errstr, *ntarget;
+	const char		 other[4] = { 'U', 'D', 'L', 'R' };
+	int			 extra = 0, adj, conflict;
+	u_int			 i;
+
+	if (item == NULL || item->queue == NULL)
+		return (0);
+	for (next = TAILQ_NEXT(item, entry); next != NULL; next = after) {
+		after = TAILQ_NEXT(next, entry);
+		if (next->type != CMDQ_COMMAND ||
+		    (next->flags & (CMDQ_FIRED|CMDQ_WAITING)) ||
+		    next->client != item->client ||
+		    next->cmd == NULL ||
+		    cmd_get_entry(next->cmd) != entry)
+			break;
+		if (next->cmdlist != NULL &&
+		    cmd_list_next(next->cmd) != NULL)
+			break;
+		args = cmd_get_args(next->cmd);
+		if (!args_has(args, flag) ||
+		    args_has(args, 'M') || args_has(args, 'Z') ||
+		    args_has(args, 'T') || args_has(args, 'x') ||
+		    args_has(args, 'y'))
+			break;
+		conflict = 0;
+		for (i = 0; i < nitems(other); i++) {
+			if (other[i] != flag && args_has(args, other[i])) {
+				conflict = 1;
+				break;
+			}
+		}
+		if (conflict)
+			break;
+		ntarget = args_get(args, 't');
+		if ((target_arg == NULL) != (ntarget == NULL) ||
+		    (target_arg != NULL && strcmp(target_arg, ntarget) != 0))
+			break;
+		argval = args_get(args, flag);
+		if (argval == NULL)
+			argval = args_count(args) == 0 ? "1" :
+			    args_string(args, 0);
+		adj = strtonum(argval, -10000, 10000, &errstr);
+		if (errstr != NULL)
+			break;
+		if (extra > 10000 - adj || extra < -10000 - adj)
+			break;
+		extra += adj;
+		cmdq_remove(next);
+	}
+	return (extra);
 }
 
 /* Remove all subsequent items that match this item's group. */
@@ -759,6 +841,8 @@ cmdq_next(struct client *c)
 	u_int			 items = 0;
 	static u_int		 number;
 
+	if (server_restart_is_committed())
+		return (0);
 	if (TAILQ_EMPTY(&queue->list)) {
 		log_debug("%s %s: empty", __func__, name);
 		return (0);
@@ -811,6 +895,10 @@ cmdq_next(struct client *c)
 				break;
 			}
 			item->flags |= CMDQ_FIRED;
+			if (server_restart_is_committed()) {
+				queue->item = NULL;
+				return (0);
+			}
 
 			if (retval == CMD_RETURN_WAIT) {
 				item->flags |= CMDQ_WAITING;

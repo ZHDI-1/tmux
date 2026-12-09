@@ -32,6 +32,25 @@ struct grid_row_leaf {
 /* Each thread drains the nodes whose final reference it releases. */
 static __thread struct grid_row_node *retired_rows;
 
+static uint64_t live_nodes, live_node_bytes, queued_nodes;
+
+static void
+row_account_alloc(size_t size)
+{
+	if (grid_memory_enabled) {
+		__atomic_add_fetch(&live_nodes, 1, __ATOMIC_RELAXED);
+		__atomic_add_fetch(&live_node_bytes, size, __ATOMIC_RELAXED);
+	}
+}
+
+void
+grid_rows_memory(struct grid_memory *memory)
+{
+	memory->retired = __atomic_load_n(&queued_nodes, __ATOMIC_ACQUIRE);
+	memory->nodes = __atomic_load_n(&live_nodes, __ATOMIC_RELAXED);
+	memory->node_bytes = __atomic_load_n(&live_node_bytes, __ATOMIC_RELAXED);
+}
+
 static void
 row_ref(struct grid_row_node *node)
 {
@@ -47,6 +66,8 @@ row_unref(struct grid_row_node *node)
 		return;
 	node->next = retired_rows;
 	retired_rows = node;
+	if (grid_memory_enabled)
+		__atomic_add_fetch(&queued_nodes, 1, __ATOMIC_RELAXED);
 }
 
 int
@@ -74,9 +95,24 @@ grid_rows_reclaim(u_int budget)
 				xpool_release(leaf->line[i].extddata);
 			}
 		}
+		if (grid_memory_enabled) {
+			__atomic_sub_fetch(&live_nodes, 1, __ATOMIC_RELAXED);
+			__atomic_sub_fetch(&live_node_bytes, node->level ?
+			    sizeof *branch : sizeof *leaf, __ATOMIC_RELAXED);
+			__atomic_sub_fetch(&queued_nodes, 1, __ATOMIC_RELEASE);
+		}
 		free(node);
 	}
 	return (retired_rows != NULL);
+}
+
+/* A published parse may retire both scrollback leaves and a copied path. */
+void
+grid_rows_reclaim_scrolled(u_int rows)
+{
+	if (retired_rows == NULL)
+		return;
+	grid_rows_reclaim(8 + 2 * (rows >> ROW_SHIFT));
 }
 
 static struct grid_row_branch *
@@ -91,6 +127,7 @@ row_branch_private(struct grid_row_node **link, u_int level,
 	    __atomic_load_n(&old->refs, __ATOMIC_ACQUIRE) == 1))
 		return ((struct grid_row_branch *)old);
 	branch = xcalloc(1, sizeof *branch);
+	row_account_alloc(sizeof *branch);
 	if (grid_job_metrics != NULL)
 		grid_job_metrics->branch_allocations++;
 	branch->node.refs = 1;
@@ -178,6 +215,7 @@ row_fork(struct grid *gd, uint64_t key)
 	while (gd->rows != NULL &&
 	    (block >> (gd->rows->level * ROW_SHIFT)) != 0) {
 		branch = xcalloc(1, sizeof *branch);
+		row_account_alloc(sizeof *branch);
 		if (grid_job_metrics != NULL)
 			grid_job_metrics->branch_allocations++;
 		branch->node.refs = 1;
@@ -193,6 +231,7 @@ row_fork(struct grid *gd, uint64_t key)
 	old = *link;
 	source = (struct grid_row_leaf *)old;
 	leaf = xcalloc(1, sizeof *leaf);
+	row_account_alloc(sizeof *leaf);
 	if (grid_job_metrics != NULL) {
 		grid_job_metrics->leaf_allocations++;
 		grid_job_metrics->tail_forks += source != NULL;
@@ -212,6 +251,23 @@ row_fork(struct grid *gd, uint64_t key)
 	row_unref(old);
 	gd->row_read.valid = 0;
 	return (leaf);
+}
+
+/* Copy the path and leaf before changing a published history row. */
+struct grid_line *
+grid_rows_edit(struct grid *gd, u_int y)
+{
+	uint64_t key = gd->row_first + y;
+	struct grid_row_leaf *leaf = row_fork(gd, key);
+	struct grid_line *gl = &leaf->line[key & ROW_MASK];
+
+	if (gd->row_tail != NULL && gd->row_tail_block == key >> ROW_SHIFT)
+		gd->row_tail = leaf;
+	if (gl->celldata != NULL)
+		gl->shared |= GRID_SHARE_CELLS;
+	if (gl->extddata != NULL)
+		gl->shared |= GRID_SHARE_EXTD;
+	return (gl);
 }
 
 /* Transfer the row's references into history. The caller may still own the
@@ -244,6 +300,12 @@ grid_rows_append(struct grid *gd, const struct grid_line *gl)
 	leaf->line[slot] = *gl;
 	__atomic_store_n(&leaf->occupied, occupied | bit, __ATOMIC_RELEASE);
 	gd->hsize++;
+
+	/* Under sustained scrolling the idle timer may fall behind. Reclaim
+	 * two nodes for each appended block, covering a leaf and its share
+	 * of the branch nodes. The thread owns this retirement queue. */
+	if (slot == ROW_MASK && retired_rows != NULL)
+		grid_rows_reclaim(2);
 }
 
 /* Detach complete nodes only. The partial first and last leaf are retained. */
@@ -266,8 +328,17 @@ row_erase(struct grid_row_node **link, uint64_t first, uint64_t last,
 	}
 	if (first / span >= ROW_COUNT || node->level == 0)
 		return;
-	branch = row_branch_private(link, node->level, private_tree);
+	branch = (struct grid_row_branch *)node;
 	for (i = first / span; i < ROW_COUNT; i++) {
+		if (span * i >= last)
+			return;
+		if (branch->child[i] != NULL)
+			break;
+	}
+	if (i == ROW_COUNT)
+		return;
+	branch = row_branch_private(link, node->level, private_tree);
+	for (; i < ROW_COUNT; i++) {
 		lower = span * i;
 		if (lower >= last)
 			break;
@@ -277,6 +348,38 @@ row_erase(struct grid_row_node **link, uint64_t first, uint64_t last,
 		row_erase(&branch->child[i], first > lower ? first - lower : 0,
 		    upper, private_tree);
 	}
+	for (i = 0; i < ROW_COUNT; i++) {
+		if (branch->child[i] != NULL)
+			return;
+	}
+	*link = NULL;
+	row_unref(&branch->node);
+}
+
+/*
+ * Reflow is a forward-only reader. Unlink a consumed prefix from its
+ * source handle without changing coordinates for the unread suffix.
+ * Keep the cursor's next block (which may already hold a partial row).
+ */
+void
+grid_rows_consume(struct grid *gd, u_int first, u_int end)
+{
+	uint64_t start = (gd->row_first + first) & ~(uint64_t)ROW_MASK;
+	uint64_t stop = (gd->row_first + end) & ~(uint64_t)ROW_MASK;
+
+	if (gd->rows == NULL || start == stop)
+		return;
+	row_erase(&gd->rows, start, stop, gd->row_private_tree);
+	gd->row_tail = NULL;
+	gd->row_read.valid = 0;
+	grid_rows_reclaim(64);
+}
+
+int
+grid_rows_exclusive(const struct grid *gd)
+{
+	return (gd->rows != NULL &&
+	    __atomic_load_n(&gd->rows->refs, __ATOMIC_ACQUIRE) == 1);
 }
 
 void

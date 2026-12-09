@@ -24,6 +24,7 @@
 #include <string.h>
 
 #include "tmux.h"
+#include "restart-staging.h"
 
 /*
  * Read Kitty graphics commands and draw images on Kitty graphics clients.
@@ -73,7 +74,7 @@ struct kitty_state {
 	size_t				 size;
 	size_t				 allocated;
 
-	TAILQ_HEAD(, kitty_image_map)	 images;
+	TAILQ_HEAD(kitty_image_maps, kitty_image_map)	 images;
 	TAILQ_ENTRY(kitty_state)	 entry;
 };
 TAILQ_HEAD(kitty_states, kitty_state);
@@ -1301,4 +1302,95 @@ out:
 	ks->size = 0;
 	ks->allocated = 0;
 	ks->more = 0;
+}
+
+size_t
+kitty_checkpoint_count(void *state)
+{
+	struct kitty_state	*ks = state;
+	struct kitty_image_map	*map;
+	size_t			 count = 0;
+
+	if (ks == NULL)
+		return (0);
+	TAILQ_FOREACH(map, &ks->images, entry) {
+		if (map->kitty_id == 0 || image_find(map->image_id) == NULL)
+			continue;
+		count++;
+	}
+	return (count);
+}
+
+int
+kitty_checkpoint_encode(struct ckpt_writer *w, u_int term_id, void *state,
+    char **cause)
+{
+	struct kitty_state		*ks = state;
+	struct kitty_image_map		*map;
+	struct kitty_placement_map	*kpl;
+	uint64_t			 pcount;
+
+	if (ks == NULL)
+		return (0);
+	/* Emit in reverse order so restore insert-head preserves order. */
+	TAILQ_FOREACH_REVERSE(map, &ks->images, kitty_image_maps, entry) {
+		if (map->kitty_id == 0 || image_find(map->image_id) == NULL)
+			continue;
+		pcount = 0;
+		TAILQ_FOREACH(kpl, &map->placements, entry) {
+			if (image_find(kpl->image_id) != NULL)
+				pcount++;
+		}
+		if (ckpt_put_u32(w, term_id, cause) != 0 ||
+		    ckpt_put_u32(w, map->kitty_id, cause) != 0 ||
+		    ckpt_put_u32(w, map->image_id, cause) != 0 ||
+		    ckpt_put_varint(w, pcount, cause) != 0)
+			return (-1);
+		TAILQ_FOREACH(kpl, &map->placements, entry) {
+			if (image_find(kpl->image_id) == NULL)
+				continue;
+			if (ckpt_put_u32(w, kpl->kitty_id, cause) != 0 ||
+			    ckpt_put_u32(w, kpl->image_id, cause) != 0)
+				return (-1);
+		}
+	}
+	return (0);
+}
+
+void
+kitty_checkpoint_restore(void **state, u_int kitty_id, struct image *root_im,
+    const u_int *p_kitty_ids, struct image *const *p_ims, size_t p_count)
+{
+	struct kitty_state		*ks;
+	struct kitty_image_map		*map;
+	struct kitty_placement_map	*kpl;
+	size_t				 i;
+
+	if (state == NULL || kitty_id == 0 || root_im == NULL)
+		return;
+	ks = *state;
+	if (ks == NULL) {
+		ks = xcalloc(1, sizeof *ks);
+		TAILQ_INIT(&ks->images);
+		TAILQ_INSERT_TAIL(&kitty_states, ks, entry);
+		*state = ks;
+	}
+	map = kitty_image_map_find(ks, kitty_id);
+	if (map != NULL)
+		return;
+	map = xcalloc(1, sizeof *map);
+	map->kitty_id = kitty_id;
+	map->image_id = image_get_id(root_im);
+	TAILQ_INIT(&map->placements);
+	image_ref(root_im);
+	TAILQ_INSERT_HEAD(&ks->images, map, entry);
+
+	for (i = 0; i < p_count; i++) {
+		if (p_ims[i] == NULL)
+			continue;
+		kpl = xcalloc(1, sizeof *kpl);
+		kpl->kitty_id = p_kitty_ids[i];
+		kpl->image_id = image_get_id(p_ims[i]);
+		TAILQ_INSERT_TAIL(&map->placements, kpl, entry);
+	}
 }

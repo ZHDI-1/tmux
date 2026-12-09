@@ -214,7 +214,6 @@ static struct utf8_width_item utf8_default_width_cache[] = {
 };
 
 struct utf8_item {
-	RB_ENTRY(utf8_item)	index_entry;
 	u_int			index;
 
 	RB_ENTRY(utf8_item)	data_entry;
@@ -235,18 +234,26 @@ RB_HEAD(utf8_data_tree, utf8_item);
 RB_GENERATE_STATIC(utf8_data_tree, utf8_item, data_entry, utf8_data_cmp);
 static struct utf8_data_tree utf8_data_tree = RB_INITIALIZER(utf8_data_tree);
 
-static int
-utf8_index_cmp(struct utf8_item *ui1, struct utf8_item *ui2)
-{
-	if (ui1->index < ui2->index)
-		return (-1);
-	if (ui1->index > ui2->index)
-		return (1);
-	return (0);
-}
-RB_HEAD(utf8_index_tree, utf8_item);
-RB_GENERATE_STATIC(utf8_index_tree, utf8_item, index_entry, utf8_index_cmp);
-static struct utf8_index_tree utf8_index_tree = RB_INITIALIZER(utf8_index_tree);
+/*
+ * Lock-free 2-level index table (4096 chunks x 4096 items = 2^24 entries).
+ * Published items are immutable and live for the server lifetime, so
+ * release-store on publish paired with acquire-load on read allows 0-lock
+ * O(1) utf8_to_data() across all pane workers and the main thread.
+ */
+#define UTF8_INDEX_SHIFT	12
+#define UTF8_INDEX_CHUNK_SIZE	(1U << UTF8_INDEX_SHIFT)
+#define UTF8_INDEX_CHUNK_MASK	(UTF8_INDEX_CHUNK_SIZE - 1)
+#define UTF8_INDEX_CHUNKS	(0x1000000U >> UTF8_INDEX_SHIFT)
+static struct utf8_item	**utf8_index_chunks[UTF8_INDEX_CHUNKS];
+
+struct utf8_tls_cache_entry {
+	u_int	index;
+	u_char	size;
+	u_char	data[UTF8_SIZE];
+};
+#define UTF8_TLS_CACHE_SIZE	256
+#define UTF8_TLS_CACHE_MASK	(UTF8_TLS_CACHE_SIZE - 1)
+static __thread struct utf8_tls_cache_entry utf8_tls_cache[UTF8_TLS_CACHE_SIZE];
 
 static pthread_mutex_t utf8_items_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t utf8_width_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -254,6 +261,19 @@ static __thread int utf8_no_width;
 static u_int	utf8_next_index;
 /* Zero means unknown; a cached width is stored plus one. */
 static u_char	utf8_width_memo[0x110000];
+
+static u_int
+utf8_data_hash(const u_char *data, size_t size)
+{
+	u_int	h = 2166136261U;
+	size_t	i;
+
+	for (i = 0; i < size; i++) {
+		h ^= data[i];
+		h *= 16777619U;
+	}
+	return (h);
+}
 
 /* Get a UTF-8 item from data. */
 static struct utf8_item *
@@ -267,15 +287,18 @@ utf8_item_by_data(const u_char *data, size_t size)
 	return (RB_FIND(utf8_data_tree, &utf8_data_tree, &ui));
 }
 
-/* Get a UTF-8 item from data. */
+/* Get a UTF-8 item by index (lock-free O(1)). */
 static struct utf8_item *
 utf8_item_by_index(u_int index)
 {
-	struct utf8_item	ui;
+	struct utf8_item	**chunk;
 
-	ui.index = index;
-
-	return (RB_FIND(utf8_index_tree, &utf8_index_tree, &ui));
+	chunk = __atomic_load_n(&utf8_index_chunks[index >> UTF8_INDEX_SHIFT],
+	    __ATOMIC_ACQUIRE);
+	if (chunk == NULL)
+		return (NULL);
+	return (__atomic_load_n(&chunk[index & UTF8_INDEX_CHUNK_MASK],
+	    __ATOMIC_ACQUIRE));
 }
 
 /* Find a codepoint in the cache. */
@@ -412,9 +435,11 @@ utf8_update_width_cache(void)
 	struct options_array_item	*a;
 	u_int				 i;
 
-	if (pane_workers_enabled)
-		pthread_mutex_lock(&utf8_width_mutex);
-	memset(utf8_width_memo, 0, sizeof utf8_width_memo);
+	pthread_mutex_lock(&utf8_width_mutex);
+	/* Width values can be read outside the mutex. Invalidation and
+	 * cache fills are serialized with updates to the override tree. */
+	for (i = 0; i < nitems(utf8_width_memo); i++)
+		__atomic_store_n(&utf8_width_memo[i], 0, __ATOMIC_RELAXED);
 
 	RB_FOREACH_SAFE (uw, utf8_width_cache, &utf8_width_cache, uw1) {
 		RB_REMOVE(utf8_width_cache, &utf8_width_cache, uw);
@@ -433,15 +458,15 @@ utf8_update_width_cache(void)
 		utf8_add_to_width_cache(options_array_item_value(a)->string);
 		a = options_array_next(a);
 	}
-	if (pane_workers_enabled)
-		pthread_mutex_unlock(&utf8_width_mutex);
+	pthread_mutex_unlock(&utf8_width_mutex);
 }
 
 /* Add a UTF-8 item. */
 static int
 utf8_put_item_locked(const u_char *data, size_t size, u_int *index)
 {
-	struct utf8_item	*ui;
+	struct utf8_item	 *ui, **chunk;
+	u_int			  cidx, slot;
 
 	ui = utf8_item_by_data(data, size);
 	if (ui != NULL) {
@@ -456,10 +481,18 @@ utf8_put_item_locked(const u_char *data, size_t size, u_int *index)
 
 	ui = xcalloc(1, sizeof *ui);
 	ui->index = utf8_next_index++;
-	RB_INSERT(utf8_index_tree, &utf8_index_tree, ui);
-
 	memcpy(ui->data, data, size);
 	ui->size = size;
+
+	cidx = ui->index >> UTF8_INDEX_SHIFT;
+	slot = ui->index & UTF8_INDEX_CHUNK_MASK;
+	chunk = utf8_index_chunks[cidx];
+	if (chunk == NULL) {
+		chunk = xcalloc(UTF8_INDEX_CHUNK_SIZE, sizeof *chunk);
+		__atomic_store_n(&utf8_index_chunks[cidx], chunk,
+		    __ATOMIC_RELEASE);
+	}
+	__atomic_store_n(&chunk[slot], ui, __ATOMIC_RELEASE);
 	RB_INSERT(utf8_data_tree, &utf8_data_tree, ui);
 
 	*index = ui->index;
@@ -470,13 +503,23 @@ utf8_put_item_locked(const u_char *data, size_t size, u_int *index)
 static int
 utf8_put_item(const u_char *data, size_t size, u_int *index)
 {
-	int result;
+	struct utf8_tls_cache_entry	*ent;
+	int				 result;
 
-	if (pane_workers_enabled)
-		pthread_mutex_lock(&utf8_items_mutex);
+	ent = &utf8_tls_cache[utf8_data_hash(data, size) & UTF8_TLS_CACHE_MASK];
+	if (ent->size == size && memcmp(ent->data, data, size) == 0) {
+		*index = ent->index;
+		return (0);
+	}
+
+	pthread_mutex_lock(&utf8_items_mutex);
 	result = utf8_put_item_locked(data, size, index);
-	if (pane_workers_enabled)
-		pthread_mutex_unlock(&utf8_items_mutex);
+	pthread_mutex_unlock(&utf8_items_mutex);
+	if (result == 0) {
+		memcpy(ent->data, data, size);
+		ent->size = size;
+		ent->index = *index;
+	}
 	return (result);
 }
 
@@ -529,11 +572,7 @@ utf8_to_data(utf8_char uc, struct utf8_data *ud)
 		ud->data[0] = (uc & 0xff);
 	} else {
 		index = (uc & 0xffffff);
-		if (pane_workers_enabled)
-			pthread_mutex_lock(&utf8_items_mutex);
 		ui = utf8_item_by_index(index);
-		if (pane_workers_enabled)
-			pthread_mutex_unlock(&utf8_items_mutex);
 		/* Published items are immutable and live for the server lifetime. */
 		if (ui == NULL)
 			memset(ud->data, ' ', ud->size);
@@ -580,18 +619,22 @@ utf8_width_wc_locked(wchar_t wc, int *width)
 {
 	struct utf8_width_item	*uw;
 	u_int			 at = (u_int)wc;
+	u_char			 value;
 
-	if (!log_debug_active() && at < nitems(utf8_width_memo) &&
-	    utf8_width_memo[at] != 0) {
-		*width = utf8_width_memo[at] - 1;
-		return (UTF8_DONE);
+	if (!log_debug_active() && at < nitems(utf8_width_memo)) {
+		value = __atomic_load_n(&utf8_width_memo[at], __ATOMIC_RELAXED);
+		if (value != 0) {
+			*width = value - 1;
+			return (UTF8_DONE);
+		}
 	}
 	uw = utf8_find_in_width_cache(wc);
 	if (uw != NULL) {
 		*width = uw->width;
 		log_debug("cached width for %08X is %d", (u_int)wc, *width);
 		if (at < nitems(utf8_width_memo) && *width < 255)
-			utf8_width_memo[at] = *width + 1;
+			__atomic_store_n(&utf8_width_memo[at], *width + 1,
+			    __ATOMIC_RELAXED);
 		return (UTF8_DONE);
 	}
 #ifdef HAVE_UTF8PROC
@@ -610,7 +653,8 @@ utf8_width_wc_locked(wchar_t wc, int *width)
 #endif
 	if (*width >= 0 && *width <= 0xff) {
 		if (at < nitems(utf8_width_memo) && *width < 255)
-			utf8_width_memo[at] = *width + 1;
+			__atomic_store_n(&utf8_width_memo[at], *width + 1,
+			    __ATOMIC_RELAXED);
 		return (UTF8_DONE);
 	}
 	return (UTF8_ERROR);
@@ -620,12 +664,19 @@ static enum utf8_state
 utf8_width_wc(wchar_t wc, int *width)
 {
 	enum utf8_state result;
+	u_int at = (u_int)wc;
+	u_char value;
 
-	if (pane_workers_enabled)
-		pthread_mutex_lock(&utf8_width_mutex);
+	if (!log_debug_active() && at < nitems(utf8_width_memo)) {
+		value = __atomic_load_n(&utf8_width_memo[at], __ATOMIC_RELAXED);
+		if (value != 0) {
+			*width = value - 1;
+			return (UTF8_DONE);
+		}
+	}
+	pthread_mutex_lock(&utf8_width_mutex);
 	result = utf8_width_wc_locked(wc, width);
-	if (pane_workers_enabled)
-		pthread_mutex_unlock(&utf8_width_mutex);
+	pthread_mutex_unlock(&utf8_width_mutex);
 	return (result);
 }
 
@@ -689,7 +740,9 @@ utf8_decode_inline(const u_char *data, size_t len, u_int *codepoint)
 	u_int cp, size;
 	utf8_char bytes;
 	int width;
-#ifndef HAVE_UTF8PROC
+#ifdef HAVE_UTF8PROC
+	u_char memo;
+#else
 	struct utf8_data ud;
 #endif
 
@@ -712,8 +765,9 @@ utf8_decode_inline(const u_char *data, size_t len, u_int *codepoint)
 	} else
 		return (0);
 #ifdef HAVE_UTF8PROC
-	if (!pane_workers_enabled && !log_debug_active() && utf8_width_memo[cp] != 0)
-		width = utf8_width_memo[cp] - 1;
+	if (!log_debug_active() &&
+	    (memo = __atomic_load_n(&utf8_width_memo[cp], __ATOMIC_RELAXED)) != 0)
+		width = memo - 1;
 	else if (utf8_width_wc(cp, &width) != UTF8_DONE)
 		return (0);
 #else

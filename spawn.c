@@ -20,6 +20,7 @@
 #include <sys/wait.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -509,6 +510,10 @@ spawn_pane(struct spawn_context *sc, char **cause)
 	 * directory back.
 	 */
 	if (new_wp->pid != 0) {
+		if (new_wp->fd != -1 &&
+		    fcntl(new_wp->fd, F_SETFD, FD_CLOEXEC) == -1)
+			log_debug("%s: fcntl FD_CLOEXEC failed on fd %d: %s",
+			    __func__, new_wp->fd, strerror(errno));
 		if (actual_cwd != NULL &&
 		    chdir(path) != 0 &&
 		    (home == NULL || chdir(home) != 0))

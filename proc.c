@@ -37,6 +37,7 @@
 #endif
 
 #include "tmux.h"
+#include "restart-staging.h"
 
 struct tmuxproc {
 	const char	 *name;
@@ -66,6 +67,7 @@ struct tmuxpeer {
 
 	int		 flags;
 #define PEER_BAD 0x1
+#define PEER_NO_READ 0x2
 
 	void		(*dispatchcb)(struct imsg *, void *);
 	void		 *arg;
@@ -150,16 +152,19 @@ peer_check_version(struct tmuxpeer *peer, struct imsg *imsg)
 static void
 proc_update_event(struct tmuxpeer *peer)
 {
-	short	events;
+	short	events = 0;
 
 	event_del(&peer->event);
 
-	events = EV_READ;
+	if (!(peer->flags & PEER_NO_READ))
+		events |= EV_READ;
 	if (imsgbuf_queuelen(&peer->ibuf) > 0)
 		events |= EV_WRITE;
-	event_set(&peer->event, peer->ibuf.fd, events, proc_event_cb, peer);
-
-	event_add(&peer->event, NULL);
+	if (events != 0) {
+		event_set(&peer->event, peer->ibuf.fd, events, proc_event_cb,
+		    peer);
+		event_add(&peer->event, NULL);
+	}
 }
 
 int
@@ -238,6 +243,18 @@ proc_exit(struct tmuxproc *tp)
 	TAILQ_FOREACH(peer, &tp->peers, entry)
 	    imsgbuf_flush(&peer->ibuf);
 	tp->exit = 1;
+}
+
+void
+proc_abort(struct tmuxproc *tp)
+{
+	tp->exit = 1;
+}
+
+void
+proc_reset_exit(struct tmuxproc *tp)
+{
+	tp->exit = 0;
 }
 
 void
@@ -405,4 +422,16 @@ gid_t
 proc_get_peer_gid(struct tmuxpeer *peer)
 {
 	return (peer->gid);
+}
+
+void
+proc_set_peer_read(struct tmuxpeer *peer, int enabled)
+{
+	if (peer == NULL)
+		return;
+	if (enabled)
+		peer->flags &= ~PEER_NO_READ;
+	else
+		peer->flags |= PEER_NO_READ;
+	proc_update_event(peer);
 }

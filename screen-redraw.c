@@ -1311,6 +1311,39 @@ redraw_get_scene(struct client *c)
 	return (scene);
 }
 
+struct redraw_sized_text {
+	struct redraw_draw_ctx	*dctx;
+	struct window_pane	*wp;
+};
+
+/* Check ownership of every row, including the rows below the current span. */
+static int
+redraw_sized_text_visible(void *arg, u_int x, u_int y, u_int sx, u_int sy)
+{
+	struct redraw_sized_text *ctx = arg;
+	struct redraw_draw_ctx *dctx = ctx->dctx;
+	struct redraw_scene *scene = dctx->scene;
+	struct redraw_span *span;
+	u_int top = (dctx->flags & REDRAW_STATUS_TOP) ? dctx->status_lines : 0;
+	u_int row, prompt_y = top == 0 ? ctx->wp->sy - 1 : 0;
+
+	if (y < top || y - top + sy > scene->sy)
+		return (0);
+	x -= dctx->side_left;
+	for (row = y - top; row < y - top + sy; row++) {
+		TAILQ_FOREACH(span, &scene->lines[row].spans[REDRAW_SPAN_PANE],
+		    entry) {
+			if (span->data.p.wp == ctx->wp && span->x <= x &&
+			    span->x + span->width >= x + sx)
+				break;
+		}
+		if (span == NULL ||
+		    (ctx->wp->prompt != NULL && span->data.p.py == prompt_y))
+			return (0);
+	}
+	return (1);
+}
+
 /* Draw a pane span. */
 static void
 redraw_draw_pane_span(struct redraw_draw_ctx *dctx,
@@ -1323,6 +1356,7 @@ redraw_draw_pane_span(struct redraw_draw_ctx *dctx,
 	struct screen		*s = wp->screen;
 	struct grid_cell	 defaults;
 	struct tty_style_ctx	 style_ctx;
+	struct redraw_sized_text sized = { dctx, wp };
 	u_int			 px, py;
 
 	tty_default_colours(&defaults, wp, &style_ctx.dim);
@@ -1332,7 +1366,8 @@ redraw_draw_pane_span(struct redraw_draw_ctx *dctx,
 
 	px = span->data.p.px + (x - dctx->side_left - span->x);
 	py = span->data.p.py;
-	tty_draw_line(tty, s, px, py, n, x, y, &style_ctx);
+	tty_draw_line_with_clip(tty, s, px, py, n, x, y, &style_ctx,
+	    redraw_sized_text_visible, &sized);
 }
 
 /* Get default border style for spans without a pane. */
@@ -2333,6 +2368,41 @@ redraw_draw_damage_rectangle(struct redraw_draw_ctx *dctx, u_int x, u_int y,
 #endif
 }
 
+/*
+ * Damage to a secondary row may clear a block previously drawn from an
+ * earlier row. Redraw the sized pane as a unit, including the origin rows.
+ */
+static void
+redraw_damage_sized_text(struct redraw_scene *scene, u_int *x0, u_int *y0,
+    u_int *x1, u_int *y1)
+{
+	struct window_pane *wp;
+	int left, right, top, bottom;
+
+	TAILQ_FOREACH(wp, &scene->w->panes, entry) {
+		if (!window_pane_is_visible(wp) ||
+		    !text_sizing_visible(wp->screen->grid))
+			continue;
+		left = wp->xoff;
+		top = wp->yoff;
+		right = left + (int)wp->sx;
+		bottom = top + (int)wp->sy;
+		if (left >= (int)*x1 || right <= (int)*x0 ||
+		    top >= (int)*y1 || bottom <= (int)*y0)
+			continue;
+		if (left < (int)*x0)
+			*x0 = left < (int)scene->ox ? scene->ox : (u_int)left;
+		if (top < (int)*y0)
+			*y0 = top < (int)scene->oy ? scene->oy : (u_int)top;
+		if (right > (int)*x1)
+			*x1 = right > (int)(scene->ox + scene->sx) ?
+			    scene->ox + scene->sx : (u_int)right;
+		if (bottom > (int)*y1)
+			*y1 = bottom > (int)(scene->oy + scene->sy) ?
+			    scene->oy + scene->sy : (u_int)bottom;
+	}
+}
+
 /* Draw pending window damage on this client. */
 void
 redraw_client_damage(struct client *c)
@@ -2344,6 +2414,7 @@ redraw_client_damage(struct client *c)
 	struct redraw_draw_ctx	 dctx;
 	struct redraw_damage	*rd;
 	u_int			 ox, oy, sx, sy, x0, y0, x1, y1;
+	int			 sized = 0;
 
 	if (TAILQ_EMPTY(&w->damage))
 		return;
@@ -2358,6 +2429,8 @@ redraw_client_damage(struct client *c)
 	TAILQ_FOREACH(wp, &w->panes, entry) {
 		wp->border_gc_set = 0;
 		wp->active_border_gc_set = 0;
+		if (wp->screen->grid->sized_text != NULL)
+			sized = 1;
 	}
 
 	tty_sync_start(tty);
@@ -2377,6 +2450,9 @@ redraw_client_damage(struct client *c)
 		x1 = (rd->x + rd->sx < ox + sx) ? rd->x + rd->sx : ox + sx;
 		y1 = (rd->y + rd->sy < oy + sy) ? rd->y + rd->sy : oy + sy;
 		if (x0 < x1 && y0 < y1) {
+			if (sized)
+				redraw_damage_sized_text(scene, &x0, &y0,
+				    &x1, &y1);
 			redraw_draw_damage_rectangle(&dctx, x0 - ox, y0 - oy,
 			    x1 - x0, y1 - y0);
 		}

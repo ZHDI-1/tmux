@@ -225,6 +225,12 @@ session_destroy(struct session *s, int notify, const char *from)
 
 	free((void *)s->cwd);
 
+	/*
+	 * Break any session -> s->options -> hook monitor -> session reference
+	 * cycle and stop session-owned monitor timers once the session is dead.
+	 */
+	hooks_monitor_clear(s->options);
+
 	session_remove_ref(s, __func__);
 }
 
@@ -595,6 +601,14 @@ session_group_add(struct session_group *sg, struct session *s)
 		TAILQ_INSERT_TAIL(&sg->sessions, s, gentry);
 		session_group_fire("session-added-to-group", sg, s);
 	}
+}
+
+/* Restore session group membership without firing live change events. */
+void
+session_group_restore_add(struct session_group *sg, struct session *s)
+{
+	if (session_group_contains(s) == NULL)
+		TAILQ_INSERT_TAIL(&sg->sessions, s, gentry);
 }
 
 /* Remove a session from its group and destroy the group if empty. */

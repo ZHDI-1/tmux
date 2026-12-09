@@ -88,7 +88,8 @@ cmd_capture_pane_append(char *buf, size_t *len, size_t *capacity,
 		buf = xrealloc(buf, space);
 		*capacity = space;
 	}
-	memcpy(buf + *len, line, linelen);
+	if (linelen != 0)
+		memcpy(buf + *len, line, linelen);
 	*len += linelen;
 	return (buf);
 }
@@ -207,6 +208,8 @@ cmd_capture_pane_pending(struct args *args, struct window_pane *wp,
 	size_t		 linelen;
 	u_int		 i;
 
+	if (wp->ictx == NULL)
+		return (xstrdup(""));
 	pending = input_pending(wp->ictx);
 	if (pending == NULL)
 		return (xstrdup(""));
@@ -376,7 +379,12 @@ cmd_capture_pane_history(struct args *args, struct cmdq_item *item,
 			line = cmd_capture_pane_hyperlinks(gl, s, links,
 			    &nlinks, &linelen);
 		} else {
-			line = grid_string_line(gl, 0, sx, &gc, flags, s);
+			if (gd->sized_text != NULL) {
+				line = grid_string_line_with_sized_text(gl,
+				    text_sizing_line_at(gd, i), 0, sx, &gc,
+				    flags, s);
+			} else
+				line = grid_string_line(gl, 0, sx, &gc, flags, s);
 			linelen = strlen(line);
 		}
 		if (hyperlinks && linelen == 0) {

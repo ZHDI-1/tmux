@@ -376,6 +376,13 @@ static const struct tty_feature tty_feature_kittygraphics = {
 	TERM_KITTYGRAPHICS
 };
 
+/* Terminal supports OSC 66 text sizing. */
+static const struct tty_feature tty_feature_textsizing = {
+	"textsizing",
+	NULL,
+	TERM_TEXTSIZING
+};
+
 /* Terminal moves images with scroll regions. */
 static const char *const tty_feature_imagescroll_capabilities[] = {
 	"Iscrl",
@@ -429,6 +436,7 @@ static const struct tty_feature *const tty_features[] = {
 	&tty_feature_sixel,
 	&tty_feature_strikethrough,
 	&tty_feature_sync,
+	&tty_feature_textsizing,
 	&tty_feature_title,
 	&tty_feature_usstyle,
 	&tty_feature_utf8
@@ -677,7 +685,8 @@ tty_default_features(struct client *c, const char *name, u_int version)
 			      "sync,"
 			      "usstyle,"
 			      "progressbar,"
-			      "kittygraphics"
+			      "kittygraphics,"
+			      "textsizing"
 		},
 		{ .name = "kitty",
 		  .features = TTY_FEATURES_BASE_MODERN_XTERM ","
@@ -690,7 +699,8 @@ tty_default_features(struct client *c, const char *name, u_int version)
 			      "osc7,"
 			      "sync,"
 			      "usstyle,"
-			      "kittygraphics"
+			      "kittygraphics,"
+			      "textsizing"
 		},
 		{ .name = "Rio",
 		  .features = TTY_FEATURES_BASE_MODERN_XTERM ","

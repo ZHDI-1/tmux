@@ -25,6 +25,7 @@
 #include <string.h>
 
 #include "tmux.h"
+#include "restart-staging.h"
 
 /*
  * Store decoded images and map their pixels for drawing.
@@ -209,10 +210,15 @@ image_check_limits(struct image *keep, size_t size)
 	TAILQ_FOREACH(c, &clients, entry)
 		image_tty_free(&c->tty, 1);
 	while (!image_can_add(size)) {
+		u_int	prev_count = image_count;
+		size_t	prev_size = image_size;
+
 		oldest = image_find_oldest(keep, size);
 		if (oldest == NULL)
 			break;
 		image_remove_all(oldest);
+		if (image_count == prev_count && image_size == prev_size)
+			break;
 	}
 	TAILQ_FOREACH(c, &clients, entry)
 		server_redraw_client(c);
@@ -458,4 +464,184 @@ image_get_pixel_area(struct image *im, u_int x, u_int y, u_int w, u_int h,
 			*ph = ceil(ib.bottom) - *py;
 		}
 	}
+}
+
+static int
+image_encode_one(struct ckpt_writer *w, const struct image *im, char **cause)
+{
+	uint64_t	sw_bits = 0, sh_bits = 0;
+	u_int		parent_id = im->parent != NULL ? im->parent->id : 0;
+	size_t		poff = 0;
+
+	memcpy(&sw_bits, &im->geom.scaled_width, sizeof sw_bits);
+	memcpy(&sh_bits, &im->geom.scaled_height, sizeof sh_bits);
+	if (im->parent != NULL && im->pixels >= im->parent->pixels)
+		poff = (size_t)(im->pixels - im->parent->pixels);
+
+	if (ckpt_put_u32(w, im->id, cause) != 0 ||
+	    ckpt_put_i32(w, (int32_t)im->type, cause) != 0 ||
+	    ckpt_put_u32(w, parent_id, cause) != 0 ||
+	    ckpt_put_u32(w, im->order_id, cause) != 0 ||
+	    ckpt_put_u32(w, im->geom.src_x, cause) != 0 ||
+	    ckpt_put_u32(w, im->geom.src_y, cause) != 0 ||
+	    ckpt_put_u32(w, im->geom.src_w, cause) != 0 ||
+	    ckpt_put_u32(w, im->geom.src_h, cause) != 0 ||
+	    ckpt_put_u32(w, im->geom.canvas_width, cause) != 0 ||
+	    ckpt_put_u32(w, im->geom.canvas_height, cause) != 0 ||
+	    ckpt_put_u32(w, im->geom.canvas_xoff, cause) != 0 ||
+	    ckpt_put_u32(w, im->geom.canvas_yoff, cause) != 0 ||
+	    ckpt_put_u64(w, sw_bits, cause) != 0 ||
+	    ckpt_put_u64(w, sh_bits, cause) != 0 ||
+	    ckpt_put_u32(w, im->geom.sx, cause) != 0 ||
+	    ckpt_put_u32(w, im->geom.sy, cause) != 0 ||
+	    ckpt_put_u64(w, (uint64_t)im->stride, cause) != 0)
+		return (-1);
+
+	if (parent_id == 0)
+		return (ckpt_put_blob(w, im->pixels, im->size, cause));
+	return (ckpt_put_u64(w, (uint64_t)poff, cause));
+}
+
+int
+image_checkpoint_encode_all(struct ckpt_writer *w, char **cause)
+{
+	struct image	*im;
+	uint64_t	 count = 0;
+
+	TAILQ_FOREACH(im, &all_images, all_entry)
+		count++;
+	if (ckpt_put_varint(w, count, cause) != 0)
+		return (-1);
+
+	/* Emit root images first, then child views referencing parents. */
+	TAILQ_FOREACH_REVERSE(im, &all_images, image_list, all_entry) {
+		if (im->parent == NULL && image_encode_one(w, im, cause) != 0)
+			return (-1);
+	}
+	TAILQ_FOREACH_REVERSE(im, &all_images, image_list, all_entry) {
+		if (im->parent != NULL && image_encode_one(w, im, cause) != 0)
+			return (-1);
+	}
+	return (0);
+}
+
+int
+image_checkpoint_validate_geom(const struct stg_image_data *d,
+    size_t parent_size, char **cause)
+{
+	double		sw = 0.0, sh = 0.0;
+	uint64_t	last_row, end_col;
+	size_t		row_bytes, need;
+
+	if (d->id == 0) {
+		xasprintf(cause, "IMGD has zero image id");
+		return (-1);
+	}
+	if (d->type != IMAGE_TYPE_SIXEL && d->type != IMAGE_TYPE_KITTY) {
+		xasprintf(cause, "IMGD %u has invalid type %d", d->id, d->type);
+		return (-1);
+	}
+	if (d->src_w == 0 || d->src_h == 0 ||
+	    d->canvas_width == 0 || d->canvas_height == 0 ||
+	    d->sx == 0 || d->sy == 0 ||
+	    d->sx > USHRT_MAX || d->sy > USHRT_MAX) {
+		xasprintf(cause, "IMGD %u has invalid geometry", d->id);
+		return (-1);
+	}
+	memcpy(&sw, &d->scaled_width_bits, sizeof sw);
+	memcpy(&sh, &d->scaled_height_bits, sizeof sh);
+	if (!(sw > 0.0) || !(sh > 0.0) || !isfinite(sw) || !isfinite(sh)) {
+		xasprintf(cause, "IMGD %u has invalid scale", d->id);
+		return (-1);
+	}
+	row_bytes = (size_t)d->src_w * 4;
+	if ((uint64_t)d->src_w * 4 != row_bytes || d->stride < row_bytes) {
+		xasprintf(cause, "IMGD %u stride %zu < row_bytes %zu",
+		    d->id, d->stride, row_bytes);
+		return (-1);
+	}
+	last_row = (uint64_t)d->src_y + (uint64_t)(d->src_h - 1);
+	end_col = (uint64_t)d->src_x + (uint64_t)d->src_w;
+	if (end_col > (uint64_t)(SIZE_MAX / 4) ||
+	    (last_row != 0 &&
+	    d->stride > (SIZE_MAX - (size_t)end_col * 4) / last_row)) {
+		xasprintf(cause, "IMGD %u pixel buffer size overflow", d->id);
+		return (-1);
+	}
+	need = (size_t)last_row * d->stride + (size_t)end_col * 4;
+	if (d->parent_id == 0) {
+		if (d->size == 0 || need > d->size) {
+			xasprintf(cause,
+			    "IMGD %u root blob size %zu < required %zu",
+			    d->id, d->size, need);
+			return (-1);
+		}
+	} else {
+		if (d->pixel_offset > parent_size ||
+		    need > parent_size - d->pixel_offset) {
+			xasprintf(cause,
+			    "IMGD %u child range (%zu + %zu) exceeds parent %zu",
+			    d->id, d->pixel_offset, need, parent_size);
+			return (-1);
+		}
+	}
+	return (0);
+}
+
+struct image *
+image_checkpoint_restore_one(const struct stg_image_data *d,
+    struct image *parent)
+{
+	struct image_geom	 ig;
+	struct image		*im;
+	u_char			*pix;
+	char			*cause = NULL;
+
+	if (image_checkpoint_validate_geom(d, parent != NULL ? parent->size : 0,
+	    &cause) != 0) {
+		free(cause);
+		return (NULL);
+	}
+
+	memset(&ig, 0, sizeof ig);
+	ig.src_x = d->src_x;
+	ig.src_y = d->src_y;
+	ig.src_w = d->src_w;
+	ig.src_h = d->src_h;
+	ig.canvas_width = d->canvas_width;
+	ig.canvas_height = d->canvas_height;
+	ig.canvas_xoff = d->canvas_xoff;
+	ig.canvas_yoff = d->canvas_yoff;
+	memcpy(&ig.scaled_width, &d->scaled_width_bits,
+	    sizeof ig.scaled_width);
+	memcpy(&ig.scaled_height, &d->scaled_height_bits,
+	    sizeof ig.scaled_height);
+	ig.sx = d->sx;
+	ig.sy = d->sy;
+
+	/*
+	 * Restore existing images directly without triggering limit-based
+	 * eviction, so images that legitimately pre-dated a lowered limit
+	 * survive live upgrade cleanly and never stall the eviction loop.
+	 */
+	if (parent == NULL) {
+		if (d->pixels == NULL || d->size == 0)
+			return (NULL);
+		pix = xmalloc(d->size);
+		memcpy(pix, d->pixels, d->size);
+		im = image_alloc((enum image_type)d->type, &ig, d->stride, pix);
+		im->size = d->size;
+		im->parent = NULL;
+		image_size += im->size;
+	} else {
+		im = image_alloc((enum image_type)d->type, &ig, d->stride,
+		    parent->pixels + d->pixel_offset);
+		im->parent = parent;
+		TAILQ_INSERT_TAIL(&parent->children, im, child_entry);
+		image_ref(parent);
+	}
+	TAILQ_INSERT_HEAD(&all_images, im, all_entry);
+	image_touch(im);
+	image_set_order_id(im, d->order_id);
+	return (im);
 }

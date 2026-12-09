@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #include "tmux.h"
+#include "restart-staging.h"
 
 struct server_acl_entry {
 	id_t				 id;
@@ -229,4 +230,40 @@ server_acl_join(struct client *c)
 	if (entry->flags & SERVER_ACL_READONLY)
 		c->flags |= CLIENT_READONLY;
 	return (1);
+}
+
+void
+server_acl_clear(void)
+{
+	struct server_acl_entry	*entry, *entry1;
+
+	RB_FOREACH_SAFE(entry, server_acl_entries, &server_acl_entries,
+	    entry1) {
+		RB_REMOVE(server_acl_entries, &server_acl_entries, entry);
+		free(entry);
+	}
+}
+
+void
+server_acl_foreach(void (*cb)(uint64_t, int, void *), void *arg)
+{
+	struct server_acl_entry	*entry;
+
+	RB_FOREACH(entry, server_acl_entries, &server_acl_entries)
+		cb((uint64_t)entry->id, entry->flags, arg);
+}
+
+void
+server_acl_restore_entry(uint64_t id, int flags)
+{
+	struct server_acl_entry	*entry;
+
+	entry = server_acl_entry_find((id_t)id, flags);
+	if (entry == NULL) {
+		entry = xcalloc(1, sizeof *entry);
+		entry->id = (id_t)id;
+		entry->flags = flags;
+		RB_INSERT(server_acl_entries, &server_acl_entries, entry);
+	} else
+		entry->flags = flags;
 }

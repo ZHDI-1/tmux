@@ -19,6 +19,7 @@
 #include <sys/types.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -68,6 +69,7 @@ log_open(const char *name)
 	free(path);
 	if (log_file == NULL)
 		return;
+	fcntl(fileno(log_file), F_SETFD, FD_CLOEXEC);
 	log_debug_enabled = 1;
 
 	setvbuf(log_file, NULL, _IOLBF, 0);

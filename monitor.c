@@ -569,6 +569,15 @@ monitor_create_session(struct session *s, monitor_cb cb, void *data)
 	return (ms);
 }
 
+/* Return the ref-counted session bound to a monitor set, or NULL for global. */
+struct session *
+monitor_bound_session(struct monitor_set *ms)
+{
+	if (ms == NULL)
+		return (NULL);
+	return (ms->session);
+}
+
 /* Destroy a monitor set. */
 void
 monitor_destroy(struct monitor_set *ms)

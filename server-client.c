@@ -28,6 +28,7 @@
 #include <unistd.h>
 
 #include "tmux.h"
+#include "restart-staging.h"
 
 static void	server_client_free(int, short, void *);
 static void	server_client_check_pane_resize(struct window_pane *);
@@ -382,6 +383,7 @@ server_client_set_session(struct client *c, struct session *s)
 	if (old != NULL && old->curw != NULL)
 		window_update_focus(old->curw->window);
 	if (s != NULL) {
+		server_restart_note_client_attached();
 		s->curw->window->latest = c;
 		recalculate_sizes();
 		window_update_focus(s->curw->window);
@@ -427,15 +429,20 @@ server_client_lost(struct client *c)
 	TAILQ_INSERT_TAIL(&dead_clients, c, entry);
 	log_debug("lost client %p", c);
 
-	cmd_wait_for_client_lost(c);
-	cmdq_next(c);
+	if (!server_restart_is_committed()) {
+		cmd_wait_for_client_lost(c);
+		cmdq_next(c);
 
-	if (c->flags & CLIENT_ATTACHED) {
-		server_client_attached_lost(c);
-		events_fire_client("client-detached", c);
+		if (c->flags & CLIENT_ATTACHED) {
+			server_client_attached_lost(c);
+			events_fire_client("client-detached", c);
+		}
+		if (c->name != NULL &&
+		    (c->flags & (CLIENT_CONTROL|CLIENT_TERMINAL)))
+			events_fire_client("client-closed", c);
+	} else if (c->session != NULL && c->session->attached > 0) {
+		c->session->attached--;
 	}
-	if (c->name != NULL && (c->flags & (CLIENT_CONTROL|CLIENT_TERMINAL)))
-		events_fire_client("client-closed", c);
 
 	c->session = NULL;
 	c->last_session = NULL;
@@ -487,6 +494,9 @@ server_client_lost(struct client *c)
 		c->fd = -1;
 	}
 	server_client_unref(c);
+
+	if (server_restart_is_committed())
+		return;
 
 	server_add_accept(0); /* may be more file descriptors now */
 
@@ -1933,6 +1943,16 @@ server_client_handle_key_after(struct client *c, struct key_event *event,
 	return (server_client_handle_key0(c, event, after, next, 0));
 }
 
+/* Drain exiting clients during committed server restart without touching panes. */
+void
+server_client_exit_loop(void)
+{
+	struct client	*c, *c1;
+
+	TAILQ_FOREACH_SAFE(c, &clients, entry, c1)
+		server_client_check_exit(c, 0);
+}
+
 /* Client functions that need to happen every loop. */
 void
 server_client_loop(void)
@@ -2225,17 +2245,14 @@ server_client_reset_state(struct client *c)
 	struct window_pane	*wp = w->active, *loop;
 	struct screen		*s = NULL;
 	struct options		*oo = c->session->options;
-	int			 mode = 0, cursor, flags, pane_mode = 0;
+	int			 mode = 0, cursor, pane_mode = 0;
 	u_int			 cx = 0, cy = 0, ox, oy, sx, sy, prompt = 0;
 	u_int			 sb_w;
 	struct visible_ranges	*r;
 
-	if (c->flags & (CLIENT_CONTROL|CLIENT_SUSPENDED))
+	if ((c->flags & (CLIENT_CONTROL|CLIENT_SUSPENDED)) ||
+	    (tty->flags & TTY_BLOCK))
 		return;
-
-	/* Disable the block flag. */
-	flags = (tty->flags & TTY_BLOCK);
-	tty->flags &= ~TTY_BLOCK;
 
 	/* Get mode from the menu if any, else from the screen. */
 	if (w->menu != NULL) {
@@ -2361,7 +2378,6 @@ server_client_reset_state(struct client *c)
 
 	/* All writing must be done, send a sync end (if it was started). */
 	tty_sync_end(tty);
-	tty->flags |= flags;
 }
 
 /* Repeat time callback. */
@@ -2488,6 +2504,32 @@ server_client_check_exit(struct client *c, int force)
 	case CLIENT_EXIT_DETACH:
 		proc_send(c->peer, c->exit_msgtype, -1, name, strlen(name) + 1);
 		break;
+	case CLIENT_EXIT_RESTART: {
+		struct msg_restarting	 mr;
+		const char		*sname = name != NULL ? name : "";
+		const char		*tpath = server_restart_target_path();
+		size_t			 slen, plen;
+
+		if (tpath == NULL)
+			tpath = "";
+		slen = strlen(sname) + 1;
+		plen = strlen(tpath) + 1;
+		memset(&mr, 0, sizeof mr);
+		mr.session_id = c->exit_session_id;
+		mr.generation = server_restart_generation() + 1;
+		mr.reattach_flags = c->flags &
+		    (CLIENT_READONLY|CLIENT_IGNORESIZE|CLIENT_UTF8);
+		mr.timeout_ms = 10000;
+		mr.instance_id = server_restart_instance_id();
+		size = sizeof mr + slen + plen;
+		data = xmalloc(size);
+		memcpy(data, &mr, sizeof mr);
+		memcpy(data + sizeof mr, sname, slen);
+		memcpy(data + sizeof mr + slen, tpath, plen);
+		proc_send(c->peer, MSG_RESTARTING, -1, data, size);
+		free(data);
+		break;
+	}
 	}
 }
 
@@ -2745,6 +2787,14 @@ server_client_dispatch(struct imsg *imsg, void *arg)
 
 	datalen = imsg->hdr.len - IMSG_HEADER_SIZE;
 
+	if (server_restart_is_committed()) {
+		if (imsg->hdr.type == MSG_EXITING && datalen == 0) {
+			tty_close(&c->tty);
+			proc_send(c->peer, MSG_EXITED, -1, NULL, 0);
+		}
+		return;
+	}
+
 	switch (imsg->hdr.type) {
 	case MSG_IDENTIFY_CLIENTPID:
 	case MSG_IDENTIFY_CWD:
@@ -2756,6 +2806,7 @@ server_client_dispatch(struct imsg *imsg, void *arg)
 	case MSG_IDENTIFY_STDOUT:
 	case MSG_IDENTIFY_TERM:
 	case MSG_IDENTIFY_TERMINFO:
+	case MSG_IDENTIFY_RESTART_EXPECT:
 	case MSG_IDENTIFY_TTYNAME:
 	case MSG_IDENTIFY_DONE:
 		if (server_client_dispatch_identify(c, imsg) != 0)
@@ -3006,6 +3057,48 @@ server_client_dispatch_identify(struct client *c, struct imsg *imsg)
 		c->term_caps[c->term_ncaps++] = xstrdup(data);
 		log_debug("client %p IDENTIFY_TERMINFO %s", c, data);
 		break;
+	case MSG_IDENTIFY_RESTART_EXPECT: {
+		struct msg_restart_expect	re, ack;
+		uint64_t			cur_inst;
+		uint32_t			cur_gen;
+
+		if (datalen != sizeof re)
+			return (-1);
+		if (c->flags & CLIENT_EXIT)
+			break;
+		memcpy(&re, data, sizeof re);
+		if (re.flags != 0 && re.flags != 1)
+			return (-1);
+		cur_inst = server_restart_instance_id();
+		cur_gen = server_restart_generation();
+		if (re.instance_id != 0 && re.instance_id != cur_inst) {
+			free(c->exit_message);
+			c->exit_message = xstrdup(
+			    "server instance mismatch during reattach");
+			c->exit_type = CLIENT_EXIT_RETURN;
+			c->retval = 1;
+			c->flags |= CLIENT_EXIT;
+		} else if (re.expected_generation > 1 &&
+		    cur_gen < re.expected_generation - 1) {
+			free(c->exit_message);
+			c->exit_message = xstrdup(
+			    "server generation mismatch during reattach");
+			c->exit_type = CLIENT_EXIT_RETURN;
+			c->retval = 1;
+			c->flags |= CLIENT_EXIT;
+		} else {
+			memset(&ack, 0, sizeof ack);
+			ack.instance_id = cur_inst;
+			ack.expected_generation = cur_gen;
+			proc_send(c->peer, MSG_RESTART_ACK, -1, &ack,
+			    sizeof ack);
+		}
+		log_debug("client %p IDENTIFY_RESTART_EXPECT inst=%llx/%llx "
+		    "gen=%u/%u", c, (unsigned long long)re.instance_id,
+		    (unsigned long long)cur_inst, re.expected_generation,
+		    cur_gen);
+		break;
+	}
 	case MSG_IDENTIFY_TTYNAME:
 		if (datalen == 0 || data[datalen - 1] != '\0')
 			return (-1);

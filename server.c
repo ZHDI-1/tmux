@@ -25,6 +25,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +35,9 @@
 #include <unistd.h>
 
 #include "tmux.h"
+#include "pane-runtime.h"
+#include "restart-exec.h"
+#include "restart-staging.h"
 
 /*
  * Main server functions.
@@ -102,6 +106,12 @@ server_check_marked(void)
 	return (cmd_find_valid_state(&marked_pane));
 }
 
+int
+server_get_fd(void)
+{
+	return (server_fd);
+}
+
 /* Create server socket. */
 int
 server_create_socket(uint64_t flags, char **cause)
@@ -122,6 +132,7 @@ server_create_socket(uint64_t flags, char **cause)
 
 	if ((fd = socket(AF_UNIX, SOCK_STREAM, 0)) == -1)
 		goto fail;
+	fcntl(fd, F_SETFD, FD_CLOEXEC);
 
 	if (flags & CLIENT_DEFAULTSOCKET)
 		mask = umask(S_IXUSR|S_IXGRP|S_IRWXO);
@@ -177,11 +188,14 @@ int
 server_start(struct tmuxproc *client, uint64_t flags, struct event_base *base,
     int lockfd, char *lockfile)
 {
-	int		 fd;
-	sigset_t	 set, oldset;
-	struct client	*c = NULL;
-	char		*cause = NULL;
-	struct timeval	 tv = { .tv_sec = 3600 };
+	int					 fd;
+	sigset_t				 set, oldset;
+	struct client				*c = NULL;
+	char					*cause = NULL;
+	struct timeval				 tv = { .tv_sec = 3600 };
+	const struct restart_transport_ops	*rtr = restart_exec_get_ops();
+	struct restart_activation		*act = NULL;
+	int					 restored = 0;
 
 	sigfillset(&set);
 	sigprocmask(SIG_BLOCK, &set, &oldset);
@@ -192,7 +206,8 @@ server_start(struct tmuxproc *client, uint64_t flags, struct event_base *base,
 			return (fd);
 		}
 	}
-	proc_clear_signals(client, 0);
+	if (client != NULL)
+		proc_clear_signals(client, 0);
 	server_client_flags = flags;
 
 	if (event_reinit(base) != 0)
@@ -200,6 +215,8 @@ server_start(struct tmuxproc *client, uint64_t flags, struct event_base *base,
 	server_proc = proc_start("server");
 
 	proc_set_signals(server_proc, server_signal);
+	if (restart_exec_activated())
+		sigdelset(&oldset, SIGCHLD);
 	sigprocmask(SIG_SETMASK, &oldset, NULL);
 
 	if (log_get_level() > 1)
@@ -216,25 +233,46 @@ server_start(struct tmuxproc *client, uint64_t flags, struct event_base *base,
 	TAILQ_INIT(&clients);
 	RB_INIT(&sessions);
 	key_bindings_init();
+	while (cmdq_next(NULL) != 0)
+		/* Synchronously materialize default key tables before restore. */;
 	control_build_events();
 	hooks_build_events();
 	TAILQ_INIT(&message_log);
 	gettimeofday(&start_time, NULL);
 
-#ifdef HAVE_KEYCTL
-	fork_session_keyring();
-#endif
+	server_acl_init();
 
 #ifdef HAVE_SYSTEMD
-	server_fd = systemd_create_socket(flags, &cause);
-#else
-	server_fd = server_create_socket(flags, &cause);
+	if (!restart_exec_activated())
+		server_fd = systemd_create_socket(flags, &cause);
+	else
 #endif
+	if (rtr->detect_activation(flags, &act, &server_fd, &cause) == 0 &&
+	    act != NULL && act->kind == RESTART_ACT_RESTORE) {
+		restored = 1;
+		if (server_restart_restore(act, &cause) != 0) {
+			restart_activation_free(act);
+			fprintf(stderr,
+			    "tmux live upgrade restore failed: %s\n",
+			    cause != NULL ? cause : "unknown error");
+			exit(1);
+		}
+		act = NULL;
+	} else if (act != NULL) {
+		restart_activation_free(act);
+		act = NULL;
+	}
+
+#ifdef HAVE_KEYCTL
+	if (!restored)
+		fork_session_keyring();
+#endif
+
 	if (server_fd != -1)
 		server_update_socket();
 	if (~flags & CLIENT_NOFORK)
 		c = server_client_create(fd);
-	else
+	else if (!restored)
 		options_set_number(global_options, "exit-empty", 0);
 
 	if (lockfd >= 0) {
@@ -257,16 +295,120 @@ server_start(struct tmuxproc *client, uint64_t flags, struct event_base *base,
 	evtimer_set(&server_ev_tidy, server_tidy_event, NULL);
 	evtimer_add(&server_ev_tidy, &tv);
 
-	server_acl_init();
-
 	server_add_accept(0);
-	proc_loop(server_proc, server_loop);
+	for (;;) {
+		proc_loop(server_proc, server_loop);
+		if (!server_restart_is_committed())
+			break;
+		if (server_restart_abort_exit_requested()) {
+			server_restart_resume_after_exec_fail();
+			server_exit = 1;
+			server_send_exit();
+			proc_reset_exit(server_proc);
+			continue;
+		}
+		if (server_restart_exec_finish(server_fd, &cause) == 0)
+			break;
+		server_add_message("restart-server failed: %s",
+		    cause != NULL ? cause : "exec error");
+		free(cause);
+		cause = NULL;
+		server_restart_resume_after_exec_fail();
+	}
 
 	job_kill_all();
 	prompt_save_history();
 
 	exit(0);
 }
+
+#ifdef HAVE_MALLOC_TRIM
+/* At most one trim may run. This thread owns no grid or event objects. */
+static pthread_mutex_t server_trim_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t server_trim_cond = PTHREAD_COND_INITIALIZER;
+static int server_trimming;
+static int server_trim_quiesced;
+static struct event server_trim_timer;
+static uint64_t server_trim_activity;
+static const struct timeval server_trim_delay = { .tv_usec = 400000 };
+
+static void *
+server_trim_thread(__unused void *arg)
+{
+	xpool_trim();
+	pthread_mutex_lock(&server_trim_mutex);
+	server_trimming = 0;
+	pthread_cond_broadcast(&server_trim_cond);
+	pthread_mutex_unlock(&server_trim_mutex);
+	return (NULL);
+}
+
+static void
+server_trim(__unused int fd, __unused short events, __unused void *arg)
+{
+	pthread_attr_t attr;
+	pthread_t thread;
+	uint64_t activity = xpool_trim_activity();
+
+	if (server_trim_quiesced || !xpool_should_trim())
+		return;
+	/* Keep reusable pages resident across a burst of slab allocation. */
+	if (activity != server_trim_activity) {
+		server_trim_activity = activity;
+		evtimer_add(&server_trim_timer, &server_trim_delay);
+		return;
+	}
+	pthread_mutex_lock(&server_trim_mutex);
+	if (server_trimming || server_trim_quiesced) {
+		pthread_mutex_unlock(&server_trim_mutex);
+		return;
+	}
+	server_trimming = 1;
+	pthread_mutex_unlock(&server_trim_mutex);
+	{
+		sigset_t	sset, oldsset;
+
+		sigfillset(&sset);
+		pthread_sigmask(SIG_BLOCK, &sset, &oldsset);
+		if (pthread_attr_init(&attr) == 0) {
+			if (pthread_attr_setdetachstate(&attr,
+			    PTHREAD_CREATE_DETACHED) == 0 &&
+			    pthread_create(&thread, &attr, server_trim_thread,
+			    NULL) == 0) {
+				pthread_attr_destroy(&attr);
+				pthread_sigmask(SIG_SETMASK, &oldsset, NULL);
+				return;
+			}
+			pthread_attr_destroy(&attr);
+		}
+		pthread_sigmask(SIG_SETMASK, &oldsset, NULL);
+	}
+	pthread_mutex_lock(&server_trim_mutex);
+	server_trimming = 0;
+	pthread_cond_broadcast(&server_trim_cond);
+	pthread_mutex_unlock(&server_trim_mutex);
+}
+
+static void
+server_schedule_trim(void)
+{
+	int running;
+
+	if (server_trim_quiesced || !xpool_should_trim())
+		return;
+	pthread_mutex_lock(&server_trim_mutex);
+	running = server_trimming;
+	pthread_mutex_unlock(&server_trim_mutex);
+	if (running)
+		return;
+	if (!event_initialized(&server_trim_timer))
+		evtimer_set(&server_trim_timer, server_trim, NULL);
+	if (!evtimer_pending(&server_trim_timer, NULL)) {
+		server_trim_activity = xpool_trim_activity();
+		evtimer_add(&server_trim_timer, &server_trim_delay);
+	}
+}
+#endif
 
 /* Reclaim abandoned history at a bounded rate on the event loop. */
 static struct event server_row_reclaim_timer;
@@ -276,8 +418,60 @@ server_row_reclaim(__unused int fd, __unused short events, __unused void *arg)
 {
 	struct timeval delay = { .tv_usec = 1000 };
 
-	if (grid_rows_reclaim(8))
+	if (grid_rows_reclaim(64))
 		evtimer_add(&server_row_reclaim_timer, &delay);
+	else {
+		xpool_worker_drain();
+#ifdef HAVE_MALLOC_TRIM
+		server_schedule_trim();
+#endif
+	}
+}
+
+void
+server_reclaim_quiesce(void)
+{
+	if (event_initialized(&server_row_reclaim_timer) &&
+	    evtimer_pending(&server_row_reclaim_timer, NULL))
+		evtimer_del(&server_row_reclaim_timer);
+#ifdef HAVE_MALLOC_TRIM
+	if (event_initialized(&server_trim_timer) &&
+	    evtimer_pending(&server_trim_timer, NULL))
+		evtimer_del(&server_trim_timer);
+	pthread_mutex_lock(&server_trim_mutex);
+	server_trim_quiesced = 1;
+	while (server_trimming)
+		pthread_cond_wait(&server_trim_cond, &server_trim_mutex);
+	pthread_mutex_unlock(&server_trim_mutex);
+#endif
+	while (grid_rows_reclaim(64))
+		;
+	xpool_worker_drain();
+}
+
+void
+server_reclaim_resume(void)
+{
+#ifdef HAVE_MALLOC_TRIM
+	pthread_mutex_lock(&server_trim_mutex);
+	server_trim_quiesced = 0;
+	pthread_mutex_unlock(&server_trim_mutex);
+#endif
+}
+
+u_int
+server_reclaim_active_threads(void)
+{
+#ifdef HAVE_MALLOC_TRIM
+	u_int n;
+
+	pthread_mutex_lock(&server_trim_mutex);
+	n = server_trimming ? 1 : 0;
+	pthread_mutex_unlock(&server_trim_mutex);
+	return (n);
+#else
+	return (0);
+#endif
 }
 
 /* Server loop callback. */
@@ -289,14 +483,32 @@ server_loop(void)
 
 	current_time = time(NULL);
 
+	if (server_restart_is_committed()) {
+		server_client_exit_loop();
+		return (TAILQ_EMPTY(&clients));
+	}
+
 	do {
 		items = cmdq_next(NULL);
+		if (server_restart_is_committed()) {
+			server_client_exit_loop();
+			return (TAILQ_EMPTY(&clients));
+		}
 		TAILQ_FOREACH(c, &clients, entry) {
 			if (c->flags & CLIENT_IDENTIFIED)
 				items += cmdq_next(c);
+			if (server_restart_is_committed()) {
+				server_client_exit_loop();
+				return (TAILQ_EMPTY(&clients));
+			}
 		}
-		TAILQ_FOREACH(c, &dead_clients, entry)
+		TAILQ_FOREACH(c, &dead_clients, entry) {
 			items += cmdq_next(c);
+			if (server_restart_is_committed()) {
+				server_client_exit_loop();
+				return (TAILQ_EMPTY(&clients));
+			}
+		}
 	} while (items != 0);
 
 	server_client_loop();
@@ -304,6 +516,9 @@ server_loop(void)
 		evtimer_set(&server_row_reclaim_timer, server_row_reclaim, NULL);
 	if (!evtimer_pending(&server_row_reclaim_timer, NULL))
 		server_row_reclaim(-1, 0, NULL);
+
+	if (server_restart_in_grace_period() && !server_exit)
+		return (0);
 
 	if (!options_get_number(global_options, "exit-empty") && !server_exit)
 		return (0);
@@ -420,6 +635,10 @@ server_accept(int fd, short events, __unused void *data)
 		close(newfd);
 		return;
 	}
+	if (fcntl(newfd, F_SETFD, FD_CLOEXEC) == -1) {
+		close(newfd);
+		return;
+	}
 	c = server_client_create(newfd);
 	if (!server_acl_join(c)) {
 		c->exit_message = xstrdup("access not allowed");
@@ -442,6 +661,8 @@ server_add_accept(int timeout)
 
 	if (event_initialized(&server_ev_accept))
 		event_del(&server_ev_accept);
+	if (timeout < 0 || server_restart_is_committed())
+		return;
 
 	if (timeout == 0) {
 		event_set(&server_ev_accept, server_fd, EV_READ, server_accept,
@@ -464,13 +685,23 @@ server_signal(int sig)
 	switch (sig) {
 	case SIGINT:
 	case SIGTERM:
+		if (server_restart_in_transaction()) {
+			server_restart_request_abort_exit();
+			break;
+		}
 		server_exit = 1;
 		server_send_exit();
 		break;
 	case SIGCHLD:
+		if (server_restart_in_transaction()) {
+			server_restart_mark_sigchld_pending();
+			break;
+		}
 		server_child_signal();
 		break;
 	case SIGUSR1:
+		if (server_restart_in_transaction())
+			break;
 #ifdef HAVE_SYSTEMD
 		if (systemd_activated())
 			break;
@@ -511,6 +742,12 @@ server_child_signal(void)
 		else if (WIFEXITED(status) || WIFSIGNALED(status))
 			server_child_exited(pid, status);
 	}
+}
+
+void
+server_child_sweep(void)
+{
+	server_child_signal();
 }
 
 /* Handle exited children. */

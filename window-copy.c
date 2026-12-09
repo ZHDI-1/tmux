@@ -1286,6 +1286,8 @@ window_copy_worker_finish(struct window_pane *wp, struct pane_work *work)
 	screen_resize(&data->screen, screen_size_x(data->backing),
 	    screen_size_y(data->backing), 0);
 	window_copy_resize_done(wme, cx, cy);
+	/* Layout redraw may already have painted the old view while we reflowed. */
+	wp->flags |= PANE_REDRAW|PANE_REDRAWSCROLLBAR;
 	return (1);
 
 discard:
@@ -4375,24 +4377,73 @@ window_copy_search_compare(const struct grid_cell *gc,
 	return (memcmp(ud->data, sud->data, ud->size) == 0);
 }
 
+static inline int
+window_copy_search_first_match(const struct grid_line *gl, u_int ax,
+    u_char ch0, u_char ch0_hi, utf8_char uc0, utf8_char uc0_hi, int cis)
+{
+	const struct grid_cell_entry	*gce;
+	const struct grid_extd_entry	*gee;
+
+	if (ax >= gl->cellsize)
+		return (ch0 == ' ');
+	gce = &gl->celldata[ax];
+	if (~gce->flags & GRID_FLAG_EXTENDED) {
+		if (gce->flags & GRID_FLAG_PADDING)
+			return (0);
+		if (cis)
+			return (gce->data.data == ch0 || gce->data.data == ch0_hi);
+		return (gce->data.data == ch0);
+	}
+	if (gce->offset >= gl->extdsize)
+		return (ch0 == ' ');
+	gee = &gl->extddata[gce->offset];
+	if (gee->flags & (GRID_FLAG_PADDING|GRID_FLAG_TAB))
+		return (0);
+	if (cis)
+		return (gee->data == uc0 || gee->data == uc0_hi);
+	return (gee->data == uc0);
+}
+
 static int
 window_copy_search_lr(struct grid *gd, struct grid *sgd, u_int *ppx, u_int py,
     u_int first, u_int last, int cis)
 {
 	u_int			 ax, bx, px, pywrap, endline, padding;
 	u_int			 row;
-	int			 matched;
+	int			 matched, fast0;
 	const struct grid_line	*gl, *first_row = grid_get_line(gd, py);
 	const struct grid_line	*needle = grid_get_line(sgd, 0);
 	struct grid_row_cursor	 reader = { 0 };
-	struct grid_cell	 gc;
+	struct grid_cell	 gc, sgc0;
+	u_char			 ch0 = 0, ch0_hi = 0;
+	utf8_char		 uc0 = 0, uc0_hi = 0;
+
+	if (sgd->sx == 0)
+		return (0);
+	grid_line_get_cell(needle, 0, &sgc0);
+	fast0 = (sgc0.data.size == 1 && sgc0.data.width == 1 &&
+	    sgc0.data.data[0] != '\t' && sgc0.data.data[0] < 0x80 &&
+	    !(sgc0.flags & GRID_FLAG_TAB));
+	if (fast0) {
+		ch0 = sgc0.data.data[0];
+		ch0_hi = cis ? (u_char)toupper(ch0) : ch0;
+		uc0 = utf8_build_one(ch0);
+		uc0_hi = utf8_build_one(ch0_hi);
+		if (ch0 != ' ' && last > first_row->cellused)
+			last = first_row->cellused;
+		if (first >= last)
+			return (0);
+	}
 
 	endline = gd->hsize + gd->sy - 1;
 	for (ax = first; ax < last; ax++) {
+		if (fast0 && !window_copy_search_first_match(first_row, ax,
+		    ch0, ch0_hi, uc0, uc0_hi, cis))
+			continue;
 		padding = 0;
 		row = py;
 		gl = first_row;
-		for (bx = 0; bx < sgd->sx; bx++) {
+		for (bx = fast0 ? 1 : 0; bx < sgd->sx; bx++) {
 			px = ax + bx + padding;
 			pywrap = py;
 			/* Wrap line. */
@@ -4438,18 +4489,40 @@ window_copy_search_rl(struct grid *gd,
 {
 	u_int			 ax, bx, px, pywrap, endline, padding;
 	u_int			 row;
-	int			 matched;
+	int			 matched, fast0;
 	const struct grid_line	*gl, *first_row = grid_get_line(gd, py);
 	const struct grid_line	*needle = grid_get_line(sgd, 0);
 	struct grid_row_cursor	 reader = { 0 };
-	struct grid_cell	 gc;
+	struct grid_cell	 gc, sgc0;
+	u_char			 ch0 = 0, ch0_hi = 0;
+	utf8_char		 uc0 = 0, uc0_hi = 0;
+
+	if (sgd->sx == 0)
+		return (0);
+	grid_line_get_cell(needle, 0, &sgc0);
+	fast0 = (sgc0.data.size == 1 && sgc0.data.width == 1 &&
+	    sgc0.data.data[0] != '\t' && sgc0.data.data[0] < 0x80 &&
+	    !(sgc0.flags & GRID_FLAG_TAB));
+	if (fast0) {
+		ch0 = sgc0.data.data[0];
+		ch0_hi = cis ? (u_char)toupper(ch0) : ch0;
+		uc0 = utf8_build_one(ch0);
+		uc0_hi = utf8_build_one(ch0_hi);
+		if (ch0 != ' ' && last > first_row->cellused)
+			last = first_row->cellused;
+		if (first >= last)
+			return (0);
+	}
 
 	endline = gd->hsize + gd->sy - 1;
 	for (ax = last; ax > first; ax--) {
+		if (fast0 && !window_copy_search_first_match(first_row, ax - 1,
+		    ch0, ch0_hi, uc0, uc0_hi, cis))
+			continue;
 		padding = 0;
 		row = py;
 		gl = first_row;
-		for (bx = 0; bx < sgd->sx; bx++) {
+		for (bx = fast0 ? 1 : 0; bx < sgd->sx; bx++) {
 			px = ax - 1 + bx + padding;
 			pywrap = py;
 			/* Wrap line. */
@@ -5669,6 +5742,39 @@ window_copy_update_style(struct window_mode_entry *wme, u_int fx, u_int fy,
 	}
 }
 
+/* Draw a plain projection when the copy viewport clips the block. */
+static void
+window_copy_write_sized_text(struct screen_write_ctx *ctx,
+    const struct sized_text_span *span, const struct grid_cell *style, u_int nx)
+{
+	struct grid_cell gc = *style;
+	const char *text = span->block->text;
+	size_t left = span->block->text_len, size, n;
+	u_int width;
+
+	if (span->row_offset == 0) {
+		for (; left != 0 && nx != 0; text += size, left -= size) {
+			size = text_sizing_grapheme(text, left, &width);
+			if (width == 0)
+				continue;
+			if (width > nx)
+				break;
+			if (size <= sizeof gc.data.data) {
+				memcpy(gc.data.data, text, size);
+				gc.data.width = width;
+				gc.data.size = gc.data.have = size;
+				screen_write_cell(ctx, &gc);
+			} else {
+				for (n = 0; n < width; n++)
+					screen_write_putc(ctx, &gc, ' ');
+			}
+			nx -= width;
+		}
+	}
+	while (nx-- != 0)
+		screen_write_putc(ctx, &gc, ' ');
+}
+
 static void
 window_copy_write_one(struct window_mode_entry *wme,
     struct screen_write_ctx *ctx, u_int px, u_int py, u_int fy, u_int nx,
@@ -5679,9 +5785,26 @@ window_copy_write_one(struct window_mode_entry *wme,
 	struct grid			*gd = data->backing->grid;
 	struct grid_cell		 gc;
 	u_int		 		 fx, i, width;
+	const struct sized_text_span	*span = NULL;
 
+	if (gd->sized_text != NULL)
+		span = text_sizing_span_at(text_sizing_line_at(gd, fy), 0);
+	if (ctx->wp == NULL && px == 0 && nx == screen_size_x(ctx->s))
+		grid_clear(ctx->s->grid, 0, ctx->s->grid->hsize + py, nx, 1, 8);
 	screen_write_cursormove(ctx, px, py, 0);
 	for (fx = 0; fx < nx; fx++) {
+		if (span != NULL && fx == span->x) {
+			width = span->block->bx;
+			if (width > nx - fx)
+				width = nx - fx;
+			gc = span->block->style;
+			window_copy_update_style(wme, fx, fy, &gc, mgc, cgc,
+			    mkgc, clgc);
+			window_copy_write_sized_text(ctx, span, &gc, width);
+			fx += width - 1;
+			span = TAILQ_NEXT(span, entry);
+			continue;
+		}
 		grid_get_cell(gd, fx, fy, &gc);
 		if (fx + gc.data.width <= nx) {
 #ifdef ENABLE_IMAGES
@@ -5871,59 +5994,99 @@ window_copy_get_current_offset(struct window_pane *wp, u_int *offset,
 	return (1);
 }
 
+struct window_copy_draw_styles {
+	struct format_tree	*ft;
+	struct grid_cell	 gc;
+	struct grid_cell	 mgc;
+	struct grid_cell	 cgc;
+	struct grid_cell	 mkgc;
+	struct grid_cell	 clgc;
+	struct grid_cell	 ln_gc;
+	struct grid_cell	 cur_ln_gc;
+	u_int			 width;
+	u_int			 content_sx;
+	int			 ln_mode;
+};
+
 static void
-window_copy_write_line(struct window_mode_entry *wme,
-    struct screen_write_ctx *ctx, u_int py)
+window_copy_draw_styles_init(struct window_mode_entry *wme,
+    struct window_copy_draw_styles *ds)
 {
 	struct window_pane		*wp = wme->wp;
 	struct window_copy_mode_data	*data = wme->data;
 	struct screen			*s = &data->screen;
 	struct options			*oo = wp->window->options;
-	struct grid_cell		 gc, mgc, cgc, mkgc, clgc, ln_gc;
-	struct grid_cell		 cur_ln_gc;
+	u_int				 sx = screen_size_x(s);
+
+	ds->width = window_copy_line_number_width(wme);
+	if (ds->width >= sx)
+		ds->content_sx = 1;
+	else if (ds->width != 0)
+		ds->content_sx = sx - ds->width;
+	else
+		ds->content_sx = sx;
+
+	ds->ft = format_create_defaults(NULL, NULL, NULL, NULL, wp);
+
+	style_apply(&ds->gc, oo, "copy-mode-position-style", ds->ft);
+	ds->gc.flags |= GRID_FLAG_NOPALETTE;
+	style_apply(&ds->mgc, oo, "copy-mode-match-style", ds->ft);
+	ds->mgc.flags |= GRID_FLAG_NOPALETTE;
+	style_apply(&ds->cgc, oo, "copy-mode-current-match-style", ds->ft);
+	ds->cgc.flags |= GRID_FLAG_NOPALETTE;
+	style_apply(&ds->mkgc, oo, "copy-mode-mark-style", ds->ft);
+	ds->mkgc.flags |= GRID_FLAG_NOPALETTE;
+	style_apply(&ds->clgc, oo, "copy-mode-current-line-style", ds->ft);
+	ds->clgc.flags |= GRID_FLAG_NOPALETTE;
+	ds->ln_mode = WINDOW_COPY_LINE_NUMBERS_OFF;
+	if (ds->width != 0) {
+		style_apply(&ds->ln_gc, oo, "copy-mode-line-number-style",
+		    ds->ft);
+		ds->ln_gc.flags |= GRID_FLAG_NOPALETTE;
+		style_apply(&ds->cur_ln_gc, oo,
+		    "copy-mode-current-line-number-style", ds->ft);
+		ds->cur_ln_gc.flags |= GRID_FLAG_NOPALETTE;
+		ds->ln_mode = window_copy_line_number_mode(wme);
+	}
+}
+
+static void
+window_copy_draw_styles_free(struct window_copy_draw_styles *ds)
+{
+	format_free(ds->ft);
+}
+
+static void
+window_copy_write_line_styled(struct window_mode_entry *wme,
+    struct screen_write_ctx *ctx, u_int py,
+    const struct window_copy_draw_styles *ds)
+{
+	struct window_pane		*wp = wme->wp;
+	struct window_copy_mode_data	*data = wme->data;
+	struct screen			*s = &data->screen;
+	struct options			*oo = wp->window->options;
+	struct grid_cell		 gc;
 	u_int				 sx = screen_size_x(s);
 	u_int				 hsize = screen_hsize(data->backing);
-	u_int				 width;
-	u_int				 absolute, line_number, content_sx;
+	u_int				 width = ds->width;
+	u_int				 content_sx = ds->content_sx;
+	u_int				 absolute, line_number;
+	u_int				 first = hsize - data->oy, origin;
+	const struct sized_text_span	*span;
+	const struct sized_text_block	*block;
 	const char			*value;
 	char				*expanded;
-	struct format_tree		*ft;
-	int				 current, mode;
+	int				 current, mode, position;
 #ifdef ENABLE_IMAGES
 	int				 flags;
 #endif
 
-	width  = window_copy_line_number_width(wme);
-	if (width >= sx)
-		content_sx = 1;
-	else if (width != 0)
-		content_sx = sx - width;
-	else
-		content_sx = sx;
-
 	screen_write_cursormove(ctx, 0, py, 0);
 
-	ft = format_create_defaults(NULL, NULL, NULL, NULL, wp);
-
-	style_apply(&gc, oo, "copy-mode-position-style", ft);
-	gc.flags |= GRID_FLAG_NOPALETTE;
-	style_apply(&mgc, oo, "copy-mode-match-style", ft);
-	mgc.flags |= GRID_FLAG_NOPALETTE;
-	style_apply(&cgc, oo, "copy-mode-current-match-style", ft);
-	cgc.flags |= GRID_FLAG_NOPALETTE;
-	style_apply(&mkgc, oo, "copy-mode-mark-style", ft);
-	mkgc.flags |= GRID_FLAG_NOPALETTE;
-	style_apply(&clgc, oo, "copy-mode-current-line-style", ft);
-	clgc.flags |= GRID_FLAG_NOPALETTE;
 	if (width != 0) {
-		style_apply(&ln_gc, oo, "copy-mode-line-number-style", ft);
-		ln_gc.flags |= GRID_FLAG_NOPALETTE;
-		style_apply(&cur_ln_gc, oo,
-		    "copy-mode-current-line-number-style", ft);
-		cur_ln_gc.flags |= GRID_FLAG_NOPALETTE;
 		current = (py == data->cy);
 		absolute = hsize - data->oy + py + 1;
-		mode = window_copy_line_number_mode(wme);
+		mode = ds->ln_mode;
 		if (mode == WINDOW_COPY_LINE_NUMBERS_DEFAULT) {
 			if (py < data->oy)
 				line_number = data->oy - py;
@@ -5938,12 +6101,13 @@ window_copy_write_line(struct window_mode_entry *wme,
 		else
 			line_number = data->cy - py;
 		screen_write_cursormove(ctx, 0, py, 0);
-		screen_write_nputs(ctx, width, current ? &cur_ln_gc : &ln_gc,
+		screen_write_nputs(ctx, width,
+		    current ? &ds->cur_ln_gc : &ds->ln_gc,
 		    "%*u ", (int)width - 1, line_number);
 	}
 
 	window_copy_write_one(wme, ctx, width, py, hsize - data->oy + py,
-	    content_sx, &mgc, &cgc, &mkgc, &clgc);
+	    content_sx, &ds->mgc, &ds->cgc, &ds->mkgc, &ds->clgc);
 
 #ifdef ENABLE_IMAGES
 	if (s->grid->images != NULL)
@@ -5956,13 +6120,16 @@ window_copy_write_line(struct window_mode_entry *wme,
 	ctx->flags |= SCREEN_WRITE_INPUT;
 #endif
 
-	if (py == 0 && s->rupper < s->rlower && !data->hide_position) {
+	position = 0;
+	if (s->rupper < s->rlower && !data->hide_position &&
+	    (py == 0 || data->backing->grid->sized_text != NULL)) {
 		value = options_get_string(oo, "copy-mode-position-format");
-		if (*value != '\0') {
-			expanded = format_expand(ft, value);
+		position = *value != '\0';
+		if (py == 0 && position) {
+			expanded = format_expand(ds->ft, value);
 			if (*expanded != '\0') {
 				screen_write_cursormove(ctx, width, 0, 0);
-				format_draw(ctx, &gc, content_sx, expanded,
+				format_draw(ctx, &ds->gc, content_sx, expanded,
 				    NULL, 0);
 			}
 			free(expanded);
@@ -5978,17 +6145,52 @@ window_copy_write_line(struct window_mode_entry *wme,
 #ifdef ENABLE_IMAGES
 	ctx->flags = flags;
 #endif
-	format_free(ft);
+	if (data->backing->grid->sized_text != NULL) {
+		span = text_sizing_span_at(text_sizing_line_at(data->backing->grid,
+		    first + py), 0);
+		for (; span != NULL; span = TAILQ_NEXT(span, entry)) {
+			block = span->block;
+			if (span->row_offset > py ||
+			    block->x + block->bx > content_sx || width >= sx)
+				continue;
+			origin = py - span->row_offset;
+			if (origin + block->meta.s > screen_size_y(s) ||
+			    (position && origin == 0))
+				continue;
+			gc = block->style;
+			window_copy_update_style(wme, block->x, first + origin,
+			    &gc, &ds->mgc, &ds->cgc, &ds->mkgc, &ds->clgc);
+			text_sizing_place(s->grid, width + block->x,
+			    s->grid->hsize + origin, block->bx, &block->meta,
+			    &gc, block->text, block->text_len);
+		}
+	}
+}
+
+static void
+window_copy_write_line(struct window_mode_entry *wme,
+    struct screen_write_ctx *ctx, u_int py)
+{
+	struct window_copy_draw_styles	ds;
+
+	window_copy_draw_styles_init(wme, &ds);
+	window_copy_write_line_styled(wme, ctx, py, &ds);
+	window_copy_draw_styles_free(&ds);
 }
 
 static void
 window_copy_write_lines(struct window_mode_entry *wme,
     struct screen_write_ctx *ctx, u_int py, u_int ny)
 {
-	u_int	yy;
+	struct window_copy_draw_styles	ds;
+	u_int				yy;
 
+	if (ny == 0)
+		return;
+	window_copy_draw_styles_init(wme, &ds);
 	for (yy = py; yy < py + ny; yy++)
-		window_copy_write_line(wme, ctx, yy);
+		window_copy_write_line_styled(wme, ctx, yy, &ds);
+	window_copy_draw_styles_free(&ds);
 }
 
 static void
@@ -6044,35 +6246,25 @@ window_copy_redraw_lines(struct window_mode_entry *wme, u_int py, u_int ny)
 	struct window_copy_mode_data	*data = wme->data;
 	struct screen			*s = &data->screen;
 	struct screen_write_ctx 	 ctx;
-	u_int				 i, off;
+	u_int				 off;
 
 #ifdef ENABLE_IMAGES
 	window_copy_update_image_refresh(data);
 #endif
 
-	if (window_copy_line_number_width(wme) != 0) {
-		screen_write_start(&ctx, &data->screen);
-		for (i = py; i < py + ny; i++)
-			window_copy_write_line(wme, &ctx, i);
-		screen_write_cursormove(&ctx,
-		    window_copy_cursor_offset(wme, data->cx, screen_size_x(s)),
-		    data->cy, 0);
-		screen_write_stop(&ctx);
-		wp->flags |= (PANE_REDRAW|PANE_REDRAWSCROLLBAR);
-		return;
-	}
-
-	if (window_pane_scrollbar_overlay_visible(wp))
-		screen_write_start(&ctx, &data->screen);
-	else
-		screen_write_start_pane(&ctx, wp, NULL);
-	for (i = py; i < py + ny; i++)
-		window_copy_write_line(wme, &ctx, i);
+	/*
+	 * Always update data->screen off-wire and defer presentation to the
+	 * event loop's batched tty_draw_line() pass (PANE_REDRAW). This avoids
+	 * cell-by-cell tty_cmd_cell floods and TTY_BLOCK 100ms stalls during
+	 * rapid C-d/C-u or j/k repeats.
+	 */
+	screen_write_start(&ctx, &data->screen);
+	window_copy_write_lines(wme, &ctx, py, ny);
 	off = window_copy_cursor_offset(wme, data->cx, screen_size_x(s));
 	screen_write_cursormove(&ctx, off, data->cy, 0);
 	screen_write_stop(&ctx);
 
-	window_pane_scrollbar_redraw(wp);
+	wp->flags |= (PANE_REDRAW|PANE_REDRAWSCROLLBAR);
 }
 
 static void
@@ -6857,8 +7049,26 @@ window_copy_copy_line(struct window_mode_entry *wme, char **buf, size_t *off,
 
 	if (sx < ex) {
 		const struct grid_line *gl = grid_get_line(gd, sy);
+		const struct sized_text_span *span = NULL;
+		const struct sized_text_block *block;
 
+		if (gd->sized_text != NULL)
+			span = text_sizing_span_at(text_sizing_line_at(gd, sy),
+			    sx);
 		for (i = sx; i < ex; i++) {
+			if (span != NULL && i >= span->x) {
+				block = span->block;
+				if (i == span->x && span->row_offset == 0) {
+					*buf = xrealloc(*buf, *off +
+					    block->text_len);
+					memcpy(*buf + *off, block->text,
+					    block->text_len);
+					*off += block->text_len;
+				}
+				i = span->x + block->bx - 1;
+				span = TAILQ_NEXT(span, entry);
+				continue;
+			}
 			grid_line_get_cell(gl, i, &gc);
 			if (gc.flags & GRID_FLAG_PADDING)
 				continue;
@@ -7550,35 +7760,14 @@ window_copy_scroll_up(struct window_mode_entry *wme, u_int ny)
 	}
 	window_copy_update_image_refresh(data);
 #endif
-	if (window_copy_line_numbers_active(wme)) {
-		if (window_copy_line_number_mode(wme) !=
-		    WINDOW_COPY_LINE_NUMBERS_ABSOLUTE) {
-			window_copy_redraw_screen(wme);
-			return;
-		}
-		screen_write_start(&ctx, &data->screen);
-		screen_write_cursormove(&ctx, 0, 0, 0);
-		screen_write_deleteline(&ctx, ny, 8);
-		window_copy_write_lines(wme, &ctx, screen_size_y(s) - ny, ny);
-		window_copy_write_line(wme, &ctx, 0);
-		if (screen_size_y(s) > 1)
-			window_copy_write_line(wme, &ctx, 1);
-		if (screen_size_y(s) > 3)
-			window_copy_write_line(wme, &ctx, screen_size_y(s) - 2);
-		if (s->sel != NULL && screen_size_y(s) > ny)
-			window_copy_write_line(wme, &ctx, screen_size_y(s) - ny - 1);
-		screen_write_cursormove(&ctx,
-		    window_copy_cursor_offset(wme, data->cx, screen_size_x(s)),
-		    data->cy, 0);
-		screen_write_stop(&ctx);
-		wp->flags |= (PANE_REDRAW|PANE_REDRAWSCROLLBAR);
+	if (window_copy_line_numbers_active(wme) &&
+	    window_copy_line_number_mode(wme) !=
+	    WINDOW_COPY_LINE_NUMBERS_ABSOLUTE) {
+		window_copy_redraw_screen(wme);
 		return;
 	}
 
-	if (window_pane_scrollbar_overlay_visible(wp))
-		screen_write_start(&ctx, &data->screen);
-	else
-		screen_write_start_pane(&ctx, wp, NULL);
+	screen_write_start(&ctx, &data->screen);
 	screen_write_cursormove(&ctx, 0, 0, 0);
 	screen_write_deleteline(&ctx, ny, 8);
 	window_copy_write_lines(wme, &ctx, screen_size_y(s) - ny, ny);
@@ -7593,7 +7782,7 @@ window_copy_scroll_up(struct window_mode_entry *wme, u_int ny)
 	    window_copy_cursor_offset(wme, data->cx, screen_size_x(s)), data->cy,
 	    0);
 	screen_write_stop(&ctx);
-	window_pane_scrollbar_redraw(wp);
+	wp->flags |= (PANE_REDRAW|PANE_REDRAWSCROLLBAR);
 }
 
 static void
@@ -7628,32 +7817,14 @@ window_copy_scroll_down(struct window_mode_entry *wme, u_int ny)
 	}
 	window_copy_update_image_refresh(data);
 #endif
-	if (window_copy_line_numbers_active(wme)) {
-		if (window_copy_line_number_mode(wme) !=
-		    WINDOW_COPY_LINE_NUMBERS_ABSOLUTE) {
-			window_copy_redraw_screen(wme);
-			return;
-		}
-		screen_write_start(&ctx, &data->screen);
-		screen_write_cursormove(&ctx, 0, 0, 0);
-		screen_write_insertline(&ctx, ny, 8);
-		window_copy_write_lines(wme, &ctx, 0, ny);
-		if (s->sel != NULL && screen_size_y(s) > ny)
-			window_copy_write_line(wme, &ctx, ny);
-		else if (ny == 1)
-			window_copy_write_line(wme, &ctx, 1);
-		screen_write_cursormove(&ctx,
-		    window_copy_cursor_offset(wme, data->cx, screen_size_x(s)),
-		    data->cy, 0);
-		screen_write_stop(&ctx);
-		wp->flags |= (PANE_REDRAW|PANE_REDRAWSCROLLBAR);
+	if (window_copy_line_numbers_active(wme) &&
+	    window_copy_line_number_mode(wme) !=
+	    WINDOW_COPY_LINE_NUMBERS_ABSOLUTE) {
+		window_copy_redraw_screen(wme);
 		return;
 	}
 
-	if (window_pane_scrollbar_overlay_visible(wp))
-		screen_write_start(&ctx, &data->screen);
-	else
-		screen_write_start_pane(&ctx, wp, NULL);
+	screen_write_start(&ctx, &data->screen);
 	screen_write_cursormove(&ctx, 0, 0, 0);
 	screen_write_insertline(&ctx, ny, 8);
 	window_copy_write_lines(wme, &ctx, 0, ny);
@@ -7664,7 +7835,7 @@ window_copy_scroll_down(struct window_mode_entry *wme, u_int ny)
 	screen_write_cursormove(&ctx, window_copy_cursor_offset(wme, data->cx,
 	    screen_size_x(s)), data->cy, 0);
 	screen_write_stop(&ctx);
-	window_pane_scrollbar_redraw(wp);
+	wp->flags |= (PANE_REDRAW|PANE_REDRAWSCROLLBAR);
 }
 
 static void

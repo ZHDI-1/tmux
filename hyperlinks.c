@@ -19,10 +19,12 @@
 
 #include <sys/types.h>
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "tmux.h"
+#include "restart-staging.h"
 
 /*
  * OSC 8 hyperlinks, described at:
@@ -45,13 +47,14 @@
 
 static long long hyperlinks_next_external_id = 1;
 static u_int global_hyperlinks_count;
+static pthread_mutex_t hyperlinks_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 struct hyperlinks_uri {
 	struct hyperlinks	*tree;
 
 	u_int			 inner;
 	const char		*internal_id;
-	const char		*external_id;
+	char			 external_id[24];
 	const char		*uri;
 
 	TAILQ_ENTRY(hyperlinks_uri) list_entry;
@@ -119,22 +122,32 @@ RB_PROTOTYPE_STATIC(hyperlinks_by_inner_tree, hyperlinks_uri, by_inner_entry,
 RB_GENERATE_STATIC(hyperlinks_by_inner_tree, hyperlinks_uri, by_inner_entry,
     hyperlinks_by_inner_cmp);
 
-/* Remove a hyperlink. */
 static void
-hyperlinks_remove(struct hyperlinks_uri *hlu)
+hyperlinks_unlink(struct hyperlinks_uri *hlu)
 {
 	struct hyperlinks	*hl = hlu->tree;
 
 	TAILQ_REMOVE(&global_hyperlinks, hlu, list_entry);
-	global_hyperlinks_count--;
+	__atomic_sub_fetch(&global_hyperlinks_count, 1, __ATOMIC_RELAXED);
 
 	RB_REMOVE(hyperlinks_by_inner_tree, &hl->by_inner, hlu);
 	RB_REMOVE(hyperlinks_by_uri_tree, &hl->by_uri, hlu);
+}
 
+static void
+hyperlinks_free_uri(struct hyperlinks_uri *hlu)
+{
 	free((void *)hlu->internal_id);
-	free((void *)hlu->external_id);
 	free((void *)hlu->uri);
 	free(hlu);
+}
+
+/* Remove a hyperlink. */
+static void
+hyperlinks_remove(struct hyperlinks_uri *hlu)
+{
+	hyperlinks_unlink(hlu);
+	hyperlinks_free_uri(hlu);
 }
 
 /* Store a new hyperlink or return if it already exists. */
@@ -142,8 +155,14 @@ u_int
 hyperlinks_put(struct hyperlinks *hl, const char *uri_in,
     const char *internal_id_in)
 {
-	struct hyperlinks_uri	 find, *hlu;
-	char			*uri, *internal_id, *external_id;
+	struct hyperlinks_uri	 find, *hlu, *evict;
+	struct hyperlinks_list	 doomed = TAILQ_HEAD_INITIALIZER(doomed);
+	char			*uri, *internal_id;
+	long long		 ext_id;
+	u_int			 inner;
+
+	if (hl == NULL)
+		return (0);
 
 	/*
 	 * Anonymous URI are stored with an empty internal ID and the tree
@@ -160,52 +179,108 @@ hyperlinks_put(struct hyperlinks *hl, const char *uri_in,
 	}
 
 	utf8_stravis(&internal_id, internal_id_in, VIS_OCTAL|VIS_CSTYLE);
+
+	hlu = xcalloc(1, sizeof *hlu);
+	ext_id = __atomic_fetch_add(&hyperlinks_next_external_id, 1,
+	    __ATOMIC_RELAXED);
+	xsnprintf(hlu->external_id, sizeof hlu->external_id, "tmux%llX",
+	    ext_id);
+
+	pthread_mutex_lock(&hyperlinks_mutex);
 	if (*internal_id != '\0') {
 		find.uri = uri;
 		find.internal_id = internal_id;
 
-		hlu = RB_FIND(hyperlinks_by_uri_tree, &hl->by_uri, &find);
-		if (hlu != NULL) {
-			free (uri);
-			free (internal_id);
-			return (hlu->inner);
+		evict = RB_FIND(hyperlinks_by_uri_tree, &hl->by_uri, &find);
+		if (evict != NULL) {
+			inner = evict->inner;
+			pthread_mutex_unlock(&hyperlinks_mutex);
+			free(hlu);
+			free(uri);
+			free(internal_id);
+			return (inner);
 		}
 	}
-	xasprintf(&external_id, "tmux%llX", hyperlinks_next_external_id++);
 
-	hlu = xcalloc(1, sizeof *hlu);
 	hlu->inner = hl->next_inner++;
 	hlu->internal_id = internal_id;
-	hlu->external_id = external_id;
 	hlu->uri = uri;
 	hlu->tree = hl;
 	RB_INSERT(hyperlinks_by_uri_tree, &hl->by_uri, hlu);
 	RB_INSERT(hyperlinks_by_inner_tree, &hl->by_inner, hlu);
 
 	TAILQ_INSERT_TAIL(&global_hyperlinks, hlu, list_entry);
-	if (++global_hyperlinks_count == MAX_HYPERLINKS)
-		hyperlinks_remove(TAILQ_FIRST(&global_hyperlinks));
+	__atomic_add_fetch(&global_hyperlinks_count, 1, __ATOMIC_RELAXED);
+	/*
+	 * Only evict on the main thread so pointers returned by hyperlinks_get()
+	 * remain valid for the duration of a main-thread draw/capture step.
+	 */
+	if (!pane_worker_thread) {
+		while (__atomic_load_n(&global_hyperlinks_count,
+		    __ATOMIC_RELAXED) > MAX_HYPERLINKS) {
+			evict = TAILQ_FIRST(&global_hyperlinks);
+			hyperlinks_unlink(evict);
+			TAILQ_INSERT_TAIL(&doomed, evict, list_entry);
+		}
+	}
+	inner = hlu->inner;
+	pthread_mutex_unlock(&hyperlinks_mutex);
 
-	return (hlu->inner);
+	while ((evict = TAILQ_FIRST(&doomed)) != NULL) {
+		TAILQ_REMOVE(&doomed, evict, list_entry);
+		hyperlinks_free_uri(evict);
+	}
+
+	return (inner);
 }
 
-/* Get hyperlink by inner number. */
+/* Reclaim excess hyperlinks accumulated by pane workers (main thread only). */
+void
+hyperlinks_gc(void)
+{
+	struct hyperlinks_list	 doomed = TAILQ_HEAD_INITIALIZER(doomed);
+	struct hyperlinks_uri	*evict;
+
+	if (__atomic_load_n(&global_hyperlinks_count, __ATOMIC_RELAXED) <=
+	    MAX_HYPERLINKS)
+		return;
+	pthread_mutex_lock(&hyperlinks_mutex);
+	while (__atomic_load_n(&global_hyperlinks_count, __ATOMIC_RELAXED) >
+	    MAX_HYPERLINKS) {
+		evict = TAILQ_FIRST(&global_hyperlinks);
+		hyperlinks_unlink(evict);
+		TAILQ_INSERT_TAIL(&doomed, evict, list_entry);
+	}
+	pthread_mutex_unlock(&hyperlinks_mutex);
+	while ((evict = TAILQ_FIRST(&doomed)) != NULL) {
+		TAILQ_REMOVE(&doomed, evict, list_entry);
+		hyperlinks_free_uri(evict);
+	}
+}
+
+/* Get hyperlink by inner number (main thread only). */
 int
 hyperlinks_get(struct hyperlinks *hl, u_int inner, const char **uri_out,
     const char **internal_id_out, const char **external_id_out)
 {
 	struct hyperlinks_uri	find, *hlu;
 
+	if (hl == NULL || inner == 0)
+		return (0);
 	find.inner = inner;
 
+	pthread_mutex_lock(&hyperlinks_mutex);
 	hlu = RB_FIND(hyperlinks_by_inner_tree, &hl->by_inner, &find);
-	if (hlu == NULL)
+	if (hlu == NULL) {
+		pthread_mutex_unlock(&hyperlinks_mutex);
 		return (0);
+	}
 	if (internal_id_out != NULL)
 		*internal_id_out = hlu->internal_id;
 	if (external_id_out != NULL)
 		*external_id_out = hlu->external_id;
 	*uri_out = hlu->uri;
+	pthread_mutex_unlock(&hyperlinks_mutex);
 	return (1);
 }
 
@@ -227,7 +302,11 @@ hyperlinks_init(void)
 struct hyperlinks *
 hyperlinks_copy(struct hyperlinks *hl)
 {
+	if (hl == NULL)
+		return (NULL);
+	pthread_mutex_lock(&hyperlinks_mutex);
 	hl->references++;
+	pthread_mutex_unlock(&hyperlinks_mutex);
 	return (hl);
 }
 
@@ -237,16 +316,54 @@ hyperlinks_reset(struct hyperlinks *hl)
 {
 	struct hyperlinks_uri	*hlu, *hlu1;
 
+	if (hl == NULL)
+		return;
+	pthread_mutex_lock(&hyperlinks_mutex);
 	RB_FOREACH_SAFE(hlu, hyperlinks_by_inner_tree, &hl->by_inner, hlu1)
 		hyperlinks_remove(hlu);
+	pthread_mutex_unlock(&hyperlinks_mutex);
 }
 
 /* Free hyperlink set. */
 void
 hyperlinks_free(struct hyperlinks *hl)
 {
-	if (--hl->references == 0) {
-		hyperlinks_reset(hl);
-		free(hl);
+	struct hyperlinks_uri	*hlu, *hlu1;
+	int			 drop;
+
+	if (hl == NULL)
+		return;
+	pthread_mutex_lock(&hyperlinks_mutex);
+	drop = (--hl->references == 0);
+	if (drop) {
+		RB_FOREACH_SAFE(hlu, hyperlinks_by_inner_tree, &hl->by_inner,
+		    hlu1)
+			hyperlinks_remove(hlu);
 	}
+	pthread_mutex_unlock(&hyperlinks_mutex);
+	if (drop)
+		free(hl);
+}
+
+int
+hyperlinks_get_entry(struct hyperlinks *hl, u_int inner,
+    const char **internal_id, const char **uri)
+{
+	struct hyperlinks_uri	find, *hlu;
+	int			found = 0;
+
+	if (hl == NULL || inner == 0)
+		return (0);
+	find.inner = inner;
+	pthread_mutex_lock(&hyperlinks_mutex);
+	hlu = RB_FIND(hyperlinks_by_inner_tree, &hl->by_inner, &find);
+	if (hlu != NULL) {
+		if (internal_id != NULL)
+			*internal_id = hlu->internal_id;
+		if (uri != NULL)
+			*uri = hlu->uri;
+		found = 1;
+	}
+	pthread_mutex_unlock(&hyperlinks_mutex);
+	return (found);
 }

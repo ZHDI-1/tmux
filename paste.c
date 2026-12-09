@@ -23,6 +23,7 @@
 #include <time.h>
 
 #include "tmux.h"
+#include "restart-staging.h"
 
 /*
  * Set of paste buffers. Note that paste buffer data is not necessarily a C
@@ -355,4 +356,49 @@ paste_make_sample(struct paste_buffer *pb)
 	if (pb->size > width || used > width)
 		strlcpy(buf + width, "...", 4);
 	return (buf);
+}
+
+void
+paste_get_counters(u_int *next_index, u_int *next_order)
+{
+	if (next_index != NULL)
+		*next_index = paste_next_index;
+	if (next_order != NULL)
+		*next_order = paste_next_order;
+}
+
+void
+paste_restore_state(u_int next_index, u_int next_order)
+{
+	struct paste_buffer	*pb, *pb1;
+
+	RB_FOREACH_SAFE(pb, paste_name_tree, &paste_by_name, pb1) {
+		RB_REMOVE(paste_name_tree, &paste_by_name, pb);
+		RB_REMOVE(paste_time_tree, &paste_by_time, pb);
+		free(pb->data);
+		free(pb->name);
+		free(pb);
+	}
+	paste_num_automatic = 0;
+	paste_next_index = next_index;
+	paste_next_order = next_order;
+}
+
+void
+paste_restore_buffer(const char *name, u_char *data, size_t size, int automatic,
+    u_int order, time_t created)
+{
+	struct paste_buffer	*pb;
+
+	pb = xcalloc(1, sizeof *pb);
+	pb->name = xstrdup(name);
+	pb->data = (char *)data;
+	pb->size = size;
+	pb->automatic = automatic ? 1 : 0;
+	pb->order = order;
+	pb->created = created;
+	if (pb->automatic)
+		paste_num_automatic++;
+	RB_INSERT(paste_name_tree, &paste_by_name, pb);
+	RB_INSERT(paste_time_tree, &paste_by_time, pb);
 }

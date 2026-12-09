@@ -27,6 +27,7 @@
 #include <time.h>
 
 #include "tmux.h"
+#include "restart-staging.h"
 #include <event2/buffer.h>
 
 /*
@@ -146,6 +147,8 @@ struct input_ctx {
 	int				 since_ground_pending;
 	struct event			 ground_timer;
 	int				 ground_timer_armed;
+	uint64_t			 ground_timer_deadline;
+	int				 worker_prompt_seen;
 #ifdef ENABLE_IMAGES
 	void				*kitty_state;
 #endif
@@ -173,6 +176,7 @@ static void	input_osc_10(struct input_ctx *, const char *);
 static void	input_osc_11(struct input_ctx *, const char *);
 static void	input_osc_12(struct input_ctx *, const char *);
 static void	input_osc_52(struct input_ctx *, const char *);
+static void	input_osc_66(struct input_ctx *, const char *);
 static void	input_osc_104(struct input_ctx *, const char *);
 static void	input_osc_110(struct input_ctx *, const char *);
 static void	input_osc_111(struct input_ctx *, const char *);
@@ -845,6 +849,7 @@ input_ground_timer_callback(__unused int fd, __unused short events, void *arg)
 
 	log_debug("%s: %s expired" , __func__, ictx->state->name);
 	ictx->ground_timer_armed = 0;
+	ictx->ground_timer_deadline = 0;
 	input_reset(ictx, 0);
 }
 
@@ -854,8 +859,11 @@ input_start_ground_timer(struct input_ctx *ictx)
 {
 	struct timeval	tv = { .tv_sec = 5, .tv_usec = 0 };
 
+	if (ictx->ctx.flags & SCREEN_WRITE_HEADLESS)
+		return;
 	event_add(&ictx->ground_timer, &tv);
 	ictx->ground_timer_armed = 1;
+	ictx->ground_timer_deadline = get_timer() + 5000;
 }
 
 /* Reset cell state to default. */
@@ -1037,6 +1045,8 @@ input_reset(struct input_ctx *ictx, int clear)
 struct evbuffer *
 input_pending(struct input_ctx *ictx)
 {
+	if (ictx == NULL)
+		return (NULL);
 	return (ictx->since_ground);
 }
 
@@ -1490,6 +1500,65 @@ input_local_csi(const u_char *buf, size_t len)
 	return (0);
 }
 
+/*
+ * Screen-local OSC operations that carry a complete terminator inside buf.
+ * Currently handles OSC 8 (hyperlinks) and OSC 133 B/I/P (grid-only marks).
+ */
+static size_t
+input_local_osc(const u_char *buf, size_t len)
+{
+	size_t	i, limit;
+	int	ok = 0;
+
+	if (len < 5 || buf[0] != '\033' || buf[1] != ']')
+		return (0);
+	if (buf[2] == '8' && buf[3] == ';')
+		ok = 1;
+	else if (len >= 7 && buf[2] == '1' && buf[3] == '3' && buf[4] == '3' &&
+	    buf[5] == ';' && (buf[6] == 'A' || buf[6] == 'N' ||
+	    buf[6] == 'B' || buf[6] == 'I' || buf[6] == 'P'))
+		ok = 1;
+	if (!ok)
+		return (0);
+	limit = len < 4096 ? len : 4096;
+	for (i = 3; i < limit; i++) {
+		if (buf[i] == '\007')
+			return (i + 1);
+		if (buf[i] == '\033') {
+			if (i + 1 < limit && buf[i + 1] == '\\')
+				return (i + 2);
+			return (0);
+		}
+		if (buf[i] == 0x18 || buf[i] == 0x1a)
+			return (0);
+	}
+	return (0);
+}
+
+/* Complete UTF-8 sequence (including combining/ZWJ/VS16) stays screen-local. */
+static size_t
+input_local_utf8(const u_char *buf, size_t len)
+{
+	u_char	b = buf[0];
+	size_t	need, i;
+
+	if (b < 0xc2 || b > 0xf4)
+		return (1);
+	if (b <= 0xdf)
+		need = 2;
+	else if (b <= 0xef)
+		need = 3;
+	else
+		need = 4;
+	if (len < need)
+		return (0);
+	for (i = 1; i < need; i++) {
+		if ((buf[i] & 0xc0) != 0x80)
+			return (0);
+	}
+	return (need);
+}
+
 /* Parse data. A headless run stops before the first external effect. */
 static size_t
 input_parse(struct input_ctx* ictx, const u_char* buf, size_t len)
@@ -1552,6 +1621,15 @@ input_parse(struct input_ctx* ictx, const u_char* buf, size_t len)
 		if (headless && off >= local_end) {
 			if (buf[off] == '\033') {
 				used = input_local_csi(buf + off, len - off);
+				if (used == 0)
+					used = input_local_osc(buf + off,
+					    len - off);
+				/* Other OSCs (e.g. title, OSC 66) stay on coordinator. */
+				if (used == 0)
+					break;
+				local_end = off + used;
+			} else if (buf[off] >= 0x80) {
+				used = input_local_utf8(buf + off, len - off);
 				if (used == 0)
 					break;
 				local_end = off + used;
@@ -1734,14 +1812,20 @@ input_worker_state(struct input_ctx *dst, const struct input_ctx *src)
 	dst->flags = src->flags;
 }
 
+int
+input_worker_ready(const struct input_ctx *src)
+{
+	return (src != NULL && src->state == &input_state_ground &&
+	    !src->utf8started && !src->since_ground_pending &&
+	    !src->ground_timer_armed && log_get_level() == 0);
+}
+
 struct input_ctx *
 input_worker_clone(const struct input_ctx *src)
 {
 	struct input_ctx *dst;
 
-	if (src == NULL || src->state != &input_state_ground ||
-	    src->utf8started || src->since_ground_pending ||
-	    src->ground_timer_armed || log_get_level() != 0)
+	if (!input_worker_ready(src))
 		return (NULL);
 	dst = xcalloc(1, sizeof *dst);
 	dst->state = &input_state_ground;
@@ -1776,6 +1860,10 @@ void
 input_worker_commit(struct window_pane *wp, const struct input_ctx *ictx)
 {
 	input_worker_state(wp->ictx, ictx);
+	if (ictx->worker_prompt_seen) {
+		wp->last_prompt_time = time(NULL);
+		events_fire_pane("pane-shell-prompt", wp);
+	}
 	input_pane_activity(wp);
 }
 
@@ -1932,6 +2020,7 @@ input_clear(struct input_ctx *ictx)
 	if (ictx->ground_timer_armed) {
 		event_del(&ictx->ground_timer);
 		ictx->ground_timer_armed = 0;
+		ictx->ground_timer_deadline = 0;
 	}
 
 	*ictx->interm_buf = '\0';
@@ -1955,6 +2044,7 @@ input_ground(struct input_ctx *ictx)
 	if (ictx->ground_timer_armed) {
 		event_del(&ictx->ground_timer);
 		ictx->ground_timer_armed = 0;
+		ictx->ground_timer_deadline = 0;
 	}
 	if (ictx->since_ground_pending) {
 		evbuffer_drain(ictx->since_ground,
@@ -1966,6 +2056,8 @@ input_ground(struct input_ctx *ictx)
 		ictx->input_space = INPUT_BUF_START;
 		ictx->input_buf = xrealloc(ictx->input_buf, INPUT_BUF_START);
 	}
+	ictx->input_len = 0;
+	ictx->input_buf[0] = '\0';
 }
 
 /* Output this character to the screen. */
@@ -3502,7 +3594,7 @@ input_exit_osc(struct input_ctx *ictx)
 	struct screen_write_ctx	*sctx = &ictx->ctx;
 	struct window_pane	*wp = ictx->wp;
 	u_char			*p = ictx->input_buf;
-	u_int			 option;
+	u_int			 option, digit;
 
 	if (ictx->flags & INPUT_DISCARD)
 		return;
@@ -3513,8 +3605,12 @@ input_exit_osc(struct input_ctx *ictx)
 	    ictx->input_end == INPUT_END_ST ? "ST" : "BEL");
 
 	option = 0;
-	while (*p >= '0' && *p <= '9')
-		option = option * 10 + *p++ - '0';
+	while (*p >= '0' && *p <= '9') {
+		digit = *p++ - '0';
+		if (option > (UINT_MAX - digit) / 10)
+			return;
+		option = option * 10 + digit;
+	}
 	if (*p != ';' && *p != '\0')
 		return;
 	if (*p == ';')
@@ -3558,6 +3654,9 @@ input_exit_osc(struct input_ctx *ictx)
 	case 52:
 		input_osc_52(ictx, p);
 		break;
+	case 66:
+		input_osc_66(ictx, p);
+		break;
 	case 104:
 		input_osc_104(ictx, p);
 		break;
@@ -3577,6 +3676,17 @@ input_exit_osc(struct input_ctx *ictx)
 		log_debug("%s: unknown '%u'", __func__, option);
 		break;
 	}
+}
+
+/* Store sized text in the pane grid so CPR sees its occupied columns. */
+static void
+input_osc_66(struct input_ctx *ictx, const char *p)
+{
+	struct sized_text_meta meta;
+	const char *text;
+
+	if (text_sizing_parse(p, &meta, &text))
+		screen_write_osc66(&ictx->ctx, &ictx->cell.cell, &meta, text);
 }
 
 /* APC string started. */
@@ -4145,7 +4255,8 @@ input_osc_133(struct input_ctx *ictx, const char *p)
 		if (wp != NULL) {
 			wp->last_prompt_time = time(NULL);
 			events_fire_pane("pane-shell-prompt", wp);
-		}
+		} else
+			ictx->worker_prompt_seen = 1;
 		break;
 	case 'P':
 		if (gl != NULL) {
@@ -4599,3 +4710,562 @@ input_report_current_theme(struct input_ctx *ictx)
 		}
 	}
 }
+
+/*
+ * Firewall 2: Stable logical state IDs and exact checkpoint encode/decode
+ * for struct input_ctx (preserves pen, saved state, and mid-sequence buffers).
+ */
+static struct input_state *const input_ckpt_states[] = {
+	&input_state_ground,
+	&input_state_esc_enter,
+	&input_state_esc_intermediate,
+	&input_state_csi_enter,
+	&input_state_csi_parameter,
+	&input_state_csi_intermediate,
+	&input_state_csi_ignore,
+	&input_state_dcs_enter,
+	&input_state_dcs_parameter,
+	&input_state_dcs_intermediate,
+	&input_state_dcs_handler,
+	&input_state_dcs_escape,
+	&input_state_dcs_ignore,
+	&input_state_osc_string,
+	&input_state_apc_string,
+	&input_state_rename_string,
+	&input_state_consume_st
+};
+
+static uint8_t
+input_state_to_id(const struct input_state *st)
+{
+	size_t	i;
+
+	for (i = 0; i < nitems(input_ckpt_states); i++) {
+		if (st == input_ckpt_states[i])
+			return ((uint8_t)i);
+	}
+	return (0);
+}
+
+struct inpt_buf {
+	u_char	*data;
+	size_t	 len;
+	size_t	 cap;
+};
+
+static void
+inpt_buf_put(struct inpt_buf *b, const void *src, size_t n)
+{
+	if (n == 0)
+		return;
+	if (b->len + n > b->cap) {
+		size_t	ncap = b->cap == 0 ? 256 : b->cap;
+
+		while (ncap < b->len + n)
+			ncap *= 2;
+		b->data = xrealloc(b->data, ncap);
+		b->cap = ncap;
+	}
+	memcpy(b->data + b->len, src, n);
+	b->len += n;
+}
+
+static void
+inpt_put_u8(struct inpt_buf *b, uint8_t v)
+{
+	inpt_buf_put(b, &v, 1);
+}
+
+static void
+inpt_put_u16(struct inpt_buf *b, uint16_t v)
+{
+	u_char	t[2];
+
+	t[0] = (u_char)(v & 0xff);
+	t[1] = (u_char)((v >> 8) & 0xff);
+	inpt_buf_put(b, t, 2);
+}
+
+static void
+inpt_put_u32(struct inpt_buf *b, uint32_t v)
+{
+	u_char	t[4];
+
+	t[0] = (u_char)(v & 0xff);
+	t[1] = (u_char)((v >> 8) & 0xff);
+	t[2] = (u_char)((v >> 16) & 0xff);
+	t[3] = (u_char)((v >> 24) & 0xff);
+	inpt_buf_put(b, t, 4);
+}
+
+static void
+inpt_put_str(struct inpt_buf *b, const char *s)
+{
+	uint32_t	n;
+
+	if (s == NULL)
+		s = "";
+	n = (uint32_t)strlen(s);
+	inpt_put_u32(b, n);
+	inpt_buf_put(b, s, n);
+}
+
+static void
+inpt_put_utf8(struct inpt_buf *b, const struct utf8_data *ud)
+{
+	uint8_t	sz = ud->size > UTF8_SIZE ? UTF8_SIZE : ud->size;
+	uint8_t	hv = ud->have > UTF8_SIZE ? UTF8_SIZE : ud->have;
+	uint8_t	store = sz > hv ? sz : hv;
+
+	inpt_put_u8(b, hv);
+	inpt_put_u8(b, sz);
+	inpt_put_u8(b, ud->width);
+	inpt_put_u8(b, store);
+	inpt_buf_put(b, ud->data, store);
+}
+
+static void
+inpt_put_icell(struct inpt_buf *b, const struct input_cell *ic,
+    struct hyperlinks *hl)
+{
+	const char	*id = NULL, *uri = NULL;
+	int		 has_link = 0;
+
+	inpt_put_utf8(b, &ic->cell.data);
+	inpt_put_u16(b, ic->cell.attr);
+	inpt_put_u8(b, ic->cell.flags);
+	inpt_put_u32(b, (uint32_t)ic->cell.fg);
+	inpt_put_u32(b, (uint32_t)ic->cell.bg);
+	inpt_put_u32(b, (uint32_t)ic->cell.us);
+	if (ic->cell.link != 0 && hl != NULL &&
+	    hyperlinks_get_entry(hl, ic->cell.link, &id, &uri))
+		has_link = 1;
+	inpt_put_u8(b, has_link ? 1 : 0);
+	if (has_link) {
+		inpt_put_str(b, id);
+		inpt_put_str(b, uri);
+	}
+	inpt_put_u32(b, (uint32_t)ic->set);
+	inpt_put_u32(b, (uint32_t)ic->g0set);
+	inpt_put_u32(b, (uint32_t)ic->g1set);
+}
+
+void
+input_export_queued_replies(struct input_ctx *ictx, u_char **buf, size_t *len)
+{
+	struct input_request	*ir;
+	size_t			 rlen;
+
+	if (ictx == NULL)
+		return;
+	TAILQ_FOREACH(ir, &ictx->requests, entry) {
+		if (ir->type != INPUT_REQUEST_QUEUE || ir->data == NULL)
+			continue;
+		rlen = strlen(ir->data);
+		if (rlen == 0)
+			continue;
+		*buf = xrealloc(*buf, *len + rlen);
+		memcpy(*buf + *len, ir->data, rlen);
+		*len += rlen;
+	}
+}
+
+int
+input_checkpoint_encode(struct input_ctx *ictx, u_char **out, size_t *outlen)
+{
+	struct inpt_buf		 b;
+	struct hyperlinks	*hl = NULL;
+	size_t			 sg_len, ilen, plen, inlen;
+
+	*out = NULL;
+	*outlen = 0;
+	if (ictx == NULL)
+		return (0);
+	if (ictx->wp != NULL)
+		hl = ictx->wp->base.hyperlinks;
+
+	ilen = ictx->interm_len;
+	if (ilen >= sizeof ictx->interm_buf)
+		return (-1);
+	plen = ictx->param_len;
+	if (plen >= sizeof ictx->param_buf)
+		return (-1);
+	if (ictx->state == &input_state_ground)
+		inlen = 0;
+	else {
+		inlen = ictx->input_len;
+		if (inlen >= ictx->input_space)
+			return (-1);
+	}
+
+	memset(&b, 0, sizeof b);
+	inpt_put_u8(&b, 1); /* blob schema version */
+	inpt_put_u8(&b, input_state_to_id(ictx->state));
+	inpt_put_u32(&b, (uint32_t)ictx->flags);
+	inpt_put_u32(&b, (uint32_t)ictx->ch);
+
+	inpt_put_icell(&b, &ictx->cell, hl);
+	inpt_put_icell(&b, &ictx->old_cell, hl);
+	inpt_put_u32(&b, ictx->old_cx);
+	inpt_put_u32(&b, ictx->old_cy);
+	inpt_put_u32(&b, (uint32_t)ictx->old_mode);
+
+	inpt_put_u8(&b, (uint8_t)ilen);
+	inpt_buf_put(&b, ictx->interm_buf, ilen);
+
+	inpt_put_u8(&b, (uint8_t)plen);
+	inpt_buf_put(&b, ictx->param_buf, plen);
+
+	inpt_put_u32(&b, (uint32_t)inlen);
+	inpt_buf_put(&b, ictx->input_buf, inlen);
+	inpt_put_u8(&b, (uint8_t)ictx->input_end);
+
+	inpt_put_utf8(&b, &ictx->utf8data);
+	inpt_put_u8(&b, ictx->utf8started ? 1 : 0);
+	inpt_put_utf8(&b, &ictx->last);
+
+	sg_len = ictx->since_ground != NULL ?
+	    EVBUFFER_LENGTH(ictx->since_ground) : 0;
+	inpt_put_u32(&b, (uint32_t)sg_len);
+	if (sg_len != 0)
+		inpt_buf_put(&b, EVBUFFER_DATA(ictx->since_ground), sg_len);
+	inpt_put_u8(&b, ictx->since_ground_pending ? 1 : 0);
+	inpt_put_u8(&b, ictx->worker_prompt_seen ? 1 : 0);
+	inpt_put_u32(&b, (uint32_t)(ictx->input_space > CKPT_MAX_BLOB ?
+	    CKPT_MAX_BLOB : ictx->input_space));
+	{
+		uint32_t	rem_ms = 0;
+
+		if (ictx->ground_timer_armed) {
+			uint64_t	now = get_timer();
+
+			if (ictx->ground_timer_deadline > now) {
+				uint64_t	d = ictx->ground_timer_deadline -
+						    now;
+
+				rem_ms = d > 5000 ? 5000 : (uint32_t)d;
+			} else
+				rem_ms = 1;
+		}
+		inpt_put_u32(&b, rem_ms);
+	}
+
+	*out = b.data;
+	*outlen = b.len;
+	return (0);
+}
+
+struct inpt_rd {
+	const u_char	*p;
+	size_t		 left;
+};
+
+static int
+inpt_get_bytes(struct inpt_rd *r, void *dst, size_t n)
+{
+	if (n > r->left)
+		return (-1);
+	if (n != 0) {
+		memcpy(dst, r->p, n);
+		r->p += n;
+		r->left -= n;
+	}
+	return (0);
+}
+
+static int
+inpt_get_u8(struct inpt_rd *r, uint8_t *v)
+{
+	return (inpt_get_bytes(r, v, 1));
+}
+
+static int
+inpt_get_u16(struct inpt_rd *r, uint16_t *v)
+{
+	u_char	t[2];
+
+	if (inpt_get_bytes(r, t, 2) != 0)
+		return (-1);
+	*v = (uint16_t)t[0] | ((uint16_t)t[1] << 8);
+	return (0);
+}
+
+static int
+inpt_get_u32(struct inpt_rd *r, uint32_t *v)
+{
+	u_char	t[4];
+
+	if (inpt_get_bytes(r, t, 4) != 0)
+		return (-1);
+	*v = (uint32_t)t[0] | ((uint32_t)t[1] << 8) |
+	    ((uint32_t)t[2] << 16) | ((uint32_t)t[3] << 24);
+	return (0);
+}
+
+static int
+inpt_get_str(struct inpt_rd *r, char **out)
+{
+	uint32_t	 n;
+	char		*s;
+
+	*out = NULL;
+	if (inpt_get_u32(r, &n) != 0 || n > 65536 || n > r->left)
+		return (-1);
+	s = xmalloc(n + 1);
+	if (inpt_get_bytes(r, s, n) != 0) {
+		free(s);
+		return (-1);
+	}
+	s[n] = '\0';
+	*out = s;
+	return (0);
+}
+
+static int
+inpt_get_utf8(struct inpt_rd *r, struct utf8_data *ud)
+{
+	uint8_t	hv, sz, w, store;
+
+	memset(ud, 0, sizeof *ud);
+	if (inpt_get_u8(r, &hv) != 0 || inpt_get_u8(r, &sz) != 0 ||
+	    inpt_get_u8(r, &w) != 0 || inpt_get_u8(r, &store) != 0)
+		return (-1);
+	if (hv > UTF8_SIZE || sz > UTF8_SIZE || store > UTF8_SIZE ||
+	    hv > store || sz > store)
+		return (-1);
+	if (inpt_get_bytes(r, ud->data, store) != 0)
+		return (-1);
+	ud->have = hv;
+	ud->size = sz;
+	ud->width = w;
+	return (0);
+}
+
+static int
+inpt_get_icell(struct inpt_rd *r, struct input_cell *ic, struct hyperlinks *hl)
+{
+	uint16_t	attr;
+	uint8_t		flags, has_link;
+	uint32_t	fg, bg, us, set, g0, g1;
+	char		*id = NULL, *uri = NULL;
+
+	memset(ic, 0, sizeof *ic);
+	if (inpt_get_utf8(r, &ic->cell.data) != 0 ||
+	    inpt_get_u16(r, &attr) != 0 ||
+	    inpt_get_u8(r, &flags) != 0 ||
+	    inpt_get_u32(r, &fg) != 0 ||
+	    inpt_get_u32(r, &bg) != 0 ||
+	    inpt_get_u32(r, &us) != 0 ||
+	    inpt_get_u8(r, &has_link) != 0)
+		return (-1);
+	ic->cell.attr = attr;
+	ic->cell.flags = flags;
+	ic->cell.fg = (int)fg;
+	ic->cell.bg = (int)bg;
+	ic->cell.us = (int)us;
+	if (has_link == 1) {
+		if (inpt_get_str(r, &id) != 0 || inpt_get_str(r, &uri) != 0) {
+			free(id);
+			free(uri);
+			return (-1);
+		}
+		if (hl != NULL)
+			ic->cell.link = hyperlinks_put(hl, uri, id);
+		free(id);
+		free(uri);
+	} else if (has_link != 0)
+		return (-1);
+	if (inpt_get_u32(r, &set) != 0 ||
+	    inpt_get_u32(r, &g0) != 0 ||
+	    inpt_get_u32(r, &g1) != 0)
+		return (-1);
+	ic->set = (int)set;
+	ic->g0set = (int)g0;
+	ic->g1set = (int)g1;
+	return (0);
+}
+
+static int
+input_state_uses_ground_timer(const struct input_state *s)
+{
+	return (s == &input_state_dcs_enter ||
+	    s == &input_state_dcs_parameter ||
+	    s == &input_state_dcs_intermediate ||
+	    s == &input_state_dcs_handler ||
+	    s == &input_state_dcs_escape ||
+	    s == &input_state_dcs_ignore ||
+	    s == &input_state_osc_string ||
+	    s == &input_state_apc_string ||
+	    s == &input_state_rename_string ||
+	    s == &input_state_consume_st);
+}
+
+int
+input_checkpoint_decode(struct input_ctx *ictx, const u_char *buf, size_t len,
+    size_t *out_alloc, char **cause)
+{
+	struct inpt_rd		 r;
+	struct hyperlinks	*hl = NULL;
+	uint8_t			 ver, sid, ilen, plen, iend, u8st, sgp, wps;
+	uint32_t		 flags, ch, ocx, ocy, omode, inlen, sglen;
+	uint32_t		 inspace, timer_rem_ms;
+	const u_char		*inbuf_ptr = NULL;
+	const u_char		*sgbuf_ptr = NULL;
+	struct input_cell	 cell, old_cell;
+	u_char			 ibuf[4], pbuf[64];
+	struct utf8_data	 u8d, last;
+
+	if (out_alloc != NULL)
+		*out_alloc = 0;
+	if (len == 0)
+		return (0);
+	if (ictx != NULL && ictx->wp != NULL)
+		hl = ictx->wp->base.hyperlinks;
+
+	r.p = buf;
+	r.left = len;
+
+	if (inpt_get_u8(&r, &ver) != 0 || ver != 1) {
+		xasprintf(cause, "unsupported INPT blob version");
+		return (-1);
+	}
+	if (inpt_get_u8(&r, &sid) != 0 || sid >= nitems(input_ckpt_states)) {
+		xasprintf(cause, "invalid INPT state id %u", sid);
+		return (-1);
+	}
+	if (inpt_get_u32(&r, &flags) != 0 ||
+	    inpt_get_u32(&r, &ch) != 0 ||
+	    inpt_get_icell(&r, &cell, hl) != 0 ||
+	    inpt_get_icell(&r, &old_cell, hl) != 0 ||
+	    inpt_get_u32(&r, &ocx) != 0 ||
+	    inpt_get_u32(&r, &ocy) != 0 ||
+	    inpt_get_u32(&r, &omode) != 0) {
+		xasprintf(cause, "truncated INPT header/cell");
+		return (-1);
+	}
+	if (inpt_get_u8(&r, &ilen) != 0 || ilen >= sizeof ibuf ||
+	    inpt_get_bytes(&r, ibuf, ilen) != 0) {
+		xasprintf(cause, "invalid INPT interm_buf");
+		return (-1);
+	}
+	if (inpt_get_u8(&r, &plen) != 0 || plen >= sizeof pbuf ||
+	    inpt_get_bytes(&r, pbuf, plen) != 0) {
+		xasprintf(cause, "invalid INPT param_buf");
+		return (-1);
+	}
+	if (inpt_get_u32(&r, &inlen) != 0 || inlen > r.left ||
+	    inlen >= CKPT_MAX_BLOB) {
+		xasprintf(cause, "invalid INPT input_buf len");
+		return (-1);
+	}
+	inbuf_ptr = r.p;
+	r.p += inlen;
+	r.left -= inlen;
+
+	if (inpt_get_u8(&r, &iend) != 0 ||
+	    (iend != INPUT_END_ST && iend != INPUT_END_BEL) ||
+	    inpt_get_utf8(&r, &u8d) != 0 ||
+	    inpt_get_u8(&r, &u8st) != 0 ||
+	    inpt_get_utf8(&r, &last) != 0 ||
+	    inpt_get_u32(&r, &sglen) != 0 || sglen > r.left) {
+		xasprintf(cause, "truncated INPT utf8/since_ground");
+		return (-1);
+	}
+	if (u8st > 1 || (u8st != 0 &&
+	    (u8d.size < 2 || u8d.size > UTF8_SIZE || u8d.have == 0 ||
+	    u8d.have >= u8d.size))) {
+		xasprintf(cause, "inconsistent INPT utf8 started/have/size");
+		return (-1);
+	}
+	sgbuf_ptr = r.p;
+	r.p += sglen;
+	r.left -= sglen;
+
+	if (inpt_get_u8(&r, &sgp) != 0 || inpt_get_u8(&r, &wps) != 0 ||
+	    inpt_get_u32(&r, &inspace) != 0 ||
+	    inpt_get_u32(&r, &timer_rem_ms) != 0 ||
+	    r.left != 0) {
+		xasprintf(cause, "trailing/missing bytes in INPT blob");
+		return (-1);
+	}
+	if (inspace < INPUT_BUF_START || inspace <= inlen ||
+	    inspace > CKPT_MAX_BLOB || timer_rem_ms > 5000) {
+		xasprintf(cause, "invalid INPT input_space (%u) or timer (%u)",
+		    inspace, timer_rem_ms);
+		return (-1);
+	}
+	if (input_state_uses_ground_timer(input_ckpt_states[sid])) {
+		if (timer_rem_ms == 0) {
+			xasprintf(cause,
+			    "INPT string state %u missing ground timer", sid);
+			return (-1);
+		}
+	} else if (timer_rem_ms != 0) {
+		xasprintf(cause,
+		    "INPT non-string state %u has unexpected ground timer %u",
+		    sid, timer_rem_ms);
+		return (-1);
+	}
+	if (out_alloc != NULL)
+		*out_alloc = (size_t)inspace;
+
+	if (ictx != NULL) {
+		if ((size_t)inspace > ictx->input_space) {
+			ictx->input_space = (size_t)inspace;
+			ictx->input_buf = xrealloc(ictx->input_buf,
+			    ictx->input_space);
+		}
+		if (inlen != 0)
+			memcpy(ictx->input_buf, inbuf_ptr, inlen);
+		ictx->input_buf[inlen] = '\0';
+		ictx->input_len = inlen;
+
+		evbuffer_drain(ictx->since_ground,
+		    EVBUFFER_LENGTH(ictx->since_ground));
+		if (sglen != 0)
+			evbuffer_add(ictx->since_ground, sgbuf_ptr, sglen);
+
+		ictx->state = input_ckpt_states[sid];
+		ictx->flags = (int)flags;
+		ictx->ch = (int)ch;
+		ictx->cell = cell;
+		ictx->old_cell = old_cell;
+		ictx->old_cx = ocx;
+		ictx->old_cy = ocy;
+		ictx->old_mode = (int)omode;
+		memcpy(ictx->interm_buf, ibuf, ilen);
+		ictx->interm_buf[ilen] = '\0';
+		ictx->interm_len = ilen;
+		memcpy(ictx->param_buf, pbuf, plen);
+		ictx->param_buf[plen] = '\0';
+		ictx->param_len = plen;
+		ictx->input_end = (enum input_end_type)iend;
+		ictx->utf8data = u8d;
+		ictx->utf8started = u8st ? 1 : 0;
+		ictx->last = last;
+		ictx->since_ground_pending = sgp ? 1 : 0;
+		ictx->worker_prompt_seen = wps ? 1 : 0;
+		if (timer_rem_ms != 0 &&
+		    !(ictx->ctx.flags & SCREEN_WRITE_HEADLESS)) {
+			struct timeval	tv;
+
+			tv.tv_sec = (time_t)(timer_rem_ms / 1000);
+			tv.tv_usec = (suseconds_t)((timer_rem_ms % 1000) * 1000);
+			event_add(&ictx->ground_timer, &tv);
+			ictx->ground_timer_armed = 1;
+			ictx->ground_timer_deadline = get_timer() +
+			    timer_rem_ms;
+		}
+	}
+	return (0);
+}
+
+#ifdef ENABLE_IMAGES
+void **
+input_kitty_state_ptr(struct input_ctx *ictx)
+{
+	if (ictx == NULL)
+		return (NULL);
+	return (&ictx->kitty_state);
+}
+#endif

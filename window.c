@@ -33,6 +33,8 @@
 #include <unistd.h>
 
 #include "tmux.h"
+#include "pane-runtime.h"
+#include "restart-staging.h"
 
 /*
  * Each window is attached to a number of panes, each of which is a pty. This
@@ -1840,6 +1842,23 @@ window_pane_error_callback(__unused struct bufferevent *bufev,
 }
 
 void
+window_pane_attach_restored_io(struct window_pane *wp)
+{
+	setblocking(wp->fd, 0);
+	if (wp->input == NULL) {
+		wp->input = evbuffer_new();
+		if (wp->input == NULL)
+			fatalx("out of memory");
+	}
+	wp->event = bufferevent_new(wp->fd, window_pane_read_callback,
+	    NULL, window_pane_error_callback, wp);
+	if (wp->event == NULL)
+		fatalx("out of memory");
+	if (wp->ictx == NULL)
+		wp->ictx = input_init(wp, &wp->palette);
+}
+
+void
 window_pane_set_event(struct window_pane *wp)
 {
 	setblocking(wp->fd, 0);
@@ -3191,4 +3210,111 @@ window_redraw_floating_pane(struct window_pane *wp, int oxoff, int oyoff,
 	window_damage_floating_pane(wp, oxoff, oyoff, osx, osy);
 	window_damage_floating_pane(wp, wp->xoff, wp->yoff, wp->sx, wp->sy);
 	server_status_window(wp->window);
+}
+
+void
+window_get_next_ids(u_int *win_id, u_int *pane_id)
+{
+	if (win_id != NULL)
+		*win_id = next_window_id;
+	if (pane_id != NULL)
+		*pane_id = next_window_pane_id;
+}
+
+void
+window_set_next_ids(u_int win_id, u_int pane_id)
+{
+	next_window_id = win_id;
+	next_window_pane_id = pane_id;
+}
+
+u_int
+window_get_next_active_point(void)
+{
+	return (next_active_point);
+}
+
+void
+window_set_next_active_point(u_int point)
+{
+	next_active_point = point;
+}
+
+struct window *
+window_create_restored(u_int id, u_int sx, u_int sy, u_int xpixel, u_int ypixel)
+{
+	struct window	*w;
+
+	if (xpixel == 0)
+		xpixel = DEFAULT_XPIXEL;
+	if (ypixel == 0)
+		ypixel = DEFAULT_YPIXEL;
+
+	w = xcalloc(1, sizeof *w);
+	w->name = xstrdup("");
+	TAILQ_INIT(&w->panes);
+	TAILQ_INIT(&w->z_index);
+	TAILQ_INIT(&w->last_panes);
+	TAILQ_INIT(&w->damage);
+	TAILQ_INIT(&w->winlinks);
+	w->lastlayout = -1;
+	w->sx = sx;
+	w->sy = sy;
+	w->manual_sx = sx;
+	w->manual_sy = sy;
+	w->xpixel = xpixel;
+	w->ypixel = ypixel;
+	w->options = options_create(global_w_options);
+	w->id = id;
+	RB_INSERT(windows, &windows, w);
+	return (w);
+}
+
+struct window_pane *
+window_pane_create_restored(struct window *w, u_int id, u_int sx, u_int sy,
+    u_int hlimit)
+{
+	struct window_pane	*wp;
+
+	wp = xcalloc(1, sizeof *wp);
+	wp->input = evbuffer_new();
+	if (wp->input == NULL)
+		fatalx("out of memory");
+	wp->references = 1;
+	wp->window = w;
+	wp->options = options_create(w->options);
+	wp->flags = PANE_STYLECHANGED;
+	wp->cmd_status = -1;
+	wp->id = id;
+	RB_INSERT(window_pane_tree, &all_window_panes, wp);
+	wp->fd = -1;
+	TAILQ_INIT(&wp->modes);
+	TAILQ_INIT(&wp->resize_queue);
+	wp->sx = sx;
+	wp->sy = sy;
+	wp->pipe_fd = -1;
+	wp->control_bg = -1;
+	wp->control_fg = -1;
+	style_set_scrollbar_style_from_option(&wp->scrollbar_style,
+	    wp->options);
+	colour_palette_init(&wp->palette);
+	colour_palette_from_option(&wp->palette, wp->options);
+	screen_init(&wp->base, sx, sy, hlimit);
+	wp->screen = &wp->base;
+	window_pane_default_cursor(wp);
+	screen_init(&wp->status_screen, 1, 1, 0);
+	style_ranges_init(&wp->border_status_line.ranges);
+	evtimer_set(&wp->sb_auto_timer, window_pane_scrollbar_timer, wp);
+	return (wp);
+}
+
+void
+window_pane_close_pipe(struct window_pane *wp)
+{
+	if (wp->pipe_fd != -1) {
+		bufferevent_free(wp->pipe_event);
+		wp->pipe_event = NULL;
+		close(wp->pipe_fd);
+		wp->pipe_fd = -1;
+	}
 }

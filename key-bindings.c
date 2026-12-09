@@ -23,6 +23,7 @@
 #include <string.h>
 
 #include "tmux.h"
+#include "restart-staging.h"
 
 #define DEFAULT_SESSION_MENU \
 	" #{S/t:#{?#{&&:#{<:#{loop_index},6},#{!:#{session_active}}},'Switch To #[underscore]#{session_name}' '' {switch-client -t=#{session_id}#} ,}}" \
@@ -813,4 +814,33 @@ key_bindings_has_repeat(struct key_binding **l, u_int n)
 			return (1);
 	}
 	return (0);
+}
+
+void
+key_bindings_clear_all(void)
+{
+	struct key_table	*table, *table1;
+
+	RB_FOREACH_SAFE(table, key_tables, &key_tables, table1) {
+		RB_REMOVE(key_tables, &key_tables, table);
+		key_bindings_unref_table(table);
+	}
+}
+
+void
+key_bindings_clear_active(void)
+{
+	struct key_table	*table, *table1;
+	struct key_binding	*bd, *bd1;
+
+	RB_FOREACH_SAFE(table, key_tables, &key_tables, table1) {
+		RB_FOREACH_SAFE(bd, key_bindings, &table->key_bindings, bd1) {
+			RB_REMOVE(key_bindings, &table->key_bindings, bd);
+			key_bindings_free(bd);
+		}
+		if (RB_EMPTY(&table->default_key_bindings)) {
+			RB_REMOVE(key_tables, &key_tables, table);
+			key_bindings_unref_table(table);
+		}
+	}
 }

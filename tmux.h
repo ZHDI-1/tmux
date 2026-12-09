@@ -883,6 +883,7 @@ struct colour_palette {
 #define GRID_LINE_START_OUTPUT 0x40
 #define GRID_LINE_END_OUTPUT 0x80
 #define GRID_LINE_HYPERLINK 0x100
+#define GRID_LINE_NON_UNIT_WIDTH 0x200
 
 /* All OSC 133 flags. */
 #define GRID_LINE_OSC133_FLAGS \
@@ -987,6 +988,46 @@ struct grid_line {
 #define GRID_SHARE_EXTD  0x2
 };
 
+struct sized_text_meta {
+	u_char	s;
+	u_char	w;
+	u_char	n;
+	u_char	d;
+	u_char	v;
+	u_char	h;
+};
+
+struct sized_text_span {
+	struct sized_text_block	*block;
+	struct sized_text_line	*line;
+	u_int			 x;
+	u_int			 row_offset;
+	TAILQ_ENTRY(sized_text_span) entry;
+};
+
+struct sized_text_block {
+	uint64_t		 origin_key;
+	u_int			 x;
+	u_int			 bx;
+	struct sized_text_meta	 meta;
+	struct grid_cell	 style;
+	size_t			 text_len;
+	char			*text;
+	TAILQ_ENTRY(sized_text_block) entry;
+	struct sized_text_span	 spans[];
+};
+
+TAILQ_HEAD(sized_text_spans, sized_text_span);
+
+struct sized_text_line {
+	uint64_t		 key;
+	uint64_t		 reflow_key;
+	u_int			 multiline;
+	struct sized_text_spans	 spans;
+	RB_ENTRY(sized_text_line) entry;
+};
+
+struct sized_text_store;
 struct grid_row_node;
 struct grid_row_leaf;
 struct grid_row_cursor {
@@ -1000,6 +1041,7 @@ struct grid_row_cursor {
 struct grid {
 	int			 flags;
 #define GRID_HISTORY 0x1 /* scroll lines into history */
+#define GRID_TEXTSIZING_REDRAW 0x2 /* redraw a changed sized text placement */
 
 	u_int			 sx;
 	u_int			 sy;
@@ -1023,6 +1065,7 @@ struct grid {
 	int			 row_clear_wrap;
 	int			 row_private_tree;
 	struct grid_line	 spare; /* arrays from one discarded line */
+	struct sized_text_store	*sized_text;
 #ifdef ENABLE_IMAGES
 	struct image_store	*images;
 #endif
@@ -1031,13 +1074,31 @@ struct grid {
 static inline int
 grid_worker_eligible(const struct grid *gd)
 {
+	if (gd->sized_text != NULL || (gd->flags & GRID_TEXTSIZING_REDRAW))
+		return (0);
 #ifdef ENABLE_IMAGES
 	return (gd->images == NULL);
 #else
-	(void)gd;
 	return (1);
 #endif
 }
+
+/* Opt-in allocator and radix accounting for isolated measurements. */
+extern int grid_memory_enabled;
+struct grid_memory {
+	uint64_t nodes, node_bytes, retired;
+	uint64_t slab_bytes, cached_bytes, slot_bytes, live_slots, large_bytes;
+};
+void grid_rows_memory(struct grid_memory *);
+void xpool_memory(struct grid_memory *);
+#ifdef HAVE_MALLOC_TRIM
+int xpool_should_trim(void);
+void xpool_note_bulk_retirement(u_int);
+uint64_t xpool_trim_activity(void);
+void xpool_trim(void);
+#endif
+void grid_rows_consume(struct grid *, u_int, u_int);
+int grid_rows_exclusive(const struct grid *);
 
 /* Enabled only for an explicitly traced worker parse. */
 struct grid_job_metrics {
@@ -1047,6 +1108,8 @@ struct grid_job_metrics {
 	uint64_t wrap_materializations;
 };
 extern __thread struct grid_job_metrics *grid_job_metrics;
+extern __thread const int *grid_reflow_cancel_ptr;
+extern __thread int grid_reflow_cancelled;
 
 /* Virtual cursor in a grid. */
 struct grid_reader {
@@ -1868,6 +1931,7 @@ struct tty_term {
 #define TERM_INVALIDMS 0x80
 #define TERM_NOREPLACE 0x100
 #define TERM_KITTYGRAPHICS 0x200
+#define TERM_TEXTSIZING 0x400
 	int		 flags;
 
 	LIST_ENTRY(tty_term) entry;
@@ -2008,6 +2072,7 @@ struct tty_ctx {
 #define TTY_CTX_SYNC 0x8
 #define TTY_CTX_CELL_INVALIDATE 0x20
 #define TTY_CTX_PANE_OBSCURED 0x40
+#define TTY_CTX_ALLOW_REDRAW 0x80
 
 	union {
 		u_int			 n;
@@ -2457,6 +2522,7 @@ struct client {
 #define CLIENT_NO_DETACH_ON_DESTROY 0x8000000000ULL
 #define CLIENT_CONTROL_DISCARD 0x10000000000ULL
 #define CLIENT_SIDESTATUSOFF 0x20000000000ULL
+#define CLIENT_CAP_RESTART_REATTACH 0x1000000000000000ULL
 #define CLIENT_ALLREDRAWFLAGS		\
 	(CLIENT_REDRAWWINDOW|		\
 	 CLIENT_REDRAWSTATUS|		\
@@ -2479,10 +2545,12 @@ struct client {
 	enum {
 		CLIENT_EXIT_RETURN,
 		CLIENT_EXIT_SHUTDOWN,
-		CLIENT_EXIT_DETACH
+		CLIENT_EXIT_DETACH,
+		CLIENT_EXIT_RESTART
 	}			 exit_type;
 	enum msgtype		 exit_msgtype;
 	char			*exit_session;
+	u_int			 exit_session_id;
 	char			*exit_message;
 
 	struct key_table	*keytable;
@@ -2748,6 +2816,8 @@ int	proc_send(struct tmuxpeer *, enum msgtype, int, const void *, size_t);
 struct tmuxproc *proc_start(const char *);
 void	proc_loop(struct tmuxproc *, int (*)(void));
 void	proc_exit(struct tmuxproc *);
+void	proc_abort(struct tmuxproc *);
+void	proc_reset_exit(struct tmuxproc *);
 void	proc_set_signals(struct tmuxproc *, void(*)(int));
 void	proc_clear_signals(struct tmuxproc *, int);
 struct tmuxpeer *proc_add_peer(struct tmuxproc *, int,
@@ -2946,6 +3016,7 @@ void	 hooks_monitor_add(struct cmdq_item *, struct options *,
 	    const char *, enum monitor_type, int, const char *,
 	    int, struct cmd_find_state *, struct session *);
 void	 hooks_monitor_remove(struct options *, const char *);
+void	 hooks_monitor_clear(struct options *);
 void	 hooks_monitor_free(void *);
 char	*hooks_monitor_to_string(struct options_entry *);
 int	 hooks_monitor_get(struct options_entry *, enum monitor_type *, int *,
@@ -3035,6 +3106,7 @@ typedef void (*job_free_cb) (void *);
 #define JOB_PTY 0x4
 #define JOB_DEFAULTSHELL 0x8
 #define JOB_SHOWSTDERR 0x10
+#define JOB_TRANSIENT 0x20
 struct job	*job_run(const char *, int, char **, struct environ *,
 		     struct session *, const char *, job_update_cb,
 		     job_complete_cb, job_free_cb, void *, int, int, int);
@@ -3047,6 +3119,7 @@ void		*job_get_data(struct job *);
 struct bufferevent *job_get_event(struct job *);
 void		 job_kill_all(void);
 int		 job_still_running(void);
+int		 job_has_user_running(void);
 void		 job_print_summary(struct cmdq_item *, int);
 
 /* environ.c */
@@ -3067,6 +3140,10 @@ void printflike(2, 3) environ_log(struct environ *, const char *, ...);
 struct environ *environ_for_session(struct session *, int);
 
 /* tty-draw.c */
+typedef int (*tty_sized_text_visible_cb)(void *, u_int, u_int, u_int, u_int);
+void	tty_draw_line_with_clip(struct tty *, struct screen *, u_int, u_int,
+	    u_int, u_int, u_int, const struct tty_style_ctx *,
+	    tty_sized_text_visible_cb, void *);
 void	tty_draw_line(struct tty *, struct screen *, u_int, u_int, u_int,
 	    u_int, u_int, const struct tty_style_ctx *);
 
@@ -3118,6 +3195,7 @@ const struct grid_cell *tty_check_codeset(struct tty *,
 void	tty_sync_start(struct tty *);
 void	tty_sync_end(struct tty *);
 int	tty_open(struct tty *, char **);
+void	tty_quiesce_input(struct tty *);
 void	tty_close(struct tty *);
 void	tty_free(struct tty *);
 void	tty_update_features(struct tty *);
@@ -3363,6 +3441,8 @@ struct cmdq_item *cmdq_append(struct client *, struct cmdq_item *);
 void printflike(4, 5) cmdq_insert_hook(struct session *, struct cmdq_item *,
 		     struct cmd_find_state *, const char *, ...);
 void		 cmdq_continue(struct cmdq_item *);
+int		 cmdq_coalesce_resize_pane(struct cmdq_item *,
+		     const struct cmd_entry *, char, const char *);
 u_int		 cmdq_next(struct client *);
 struct cmdq_item *cmdq_running(struct client *);
 void		 cmdq_add_flags(struct cmdq_item *, int);
@@ -3377,6 +3457,7 @@ void	cmd_wait_for_flush(void);
 
 /* client.c */
 int	client_main(struct event_base *, int, char **, uint64_t, int);
+void	client_add_feat_override(const char *);
 
 /* key-bindings.c */
 struct key_table *key_bindings_get_table(const char *, int);
@@ -3482,6 +3563,7 @@ void	 server_client_suspend(struct client *);
 void	 server_client_detach(struct client *, enum msgtype);
 void	 server_client_exec(struct client *, const char *);
 void	 server_client_loop(void);
+void	 server_client_exit_loop(void);
 const char *server_client_get_cwd(struct client *, struct session *);
 void	 server_client_set_flags(struct client *, const char *);
 void	 server_client_size_changed(struct client *, u_int, u_int);
@@ -3637,6 +3719,29 @@ int	 attributes_fromstring(const char *);
 /* fuzzy.c */
 bitstr_t	*fuzzy_match(const char *, const char *, u_int, u_int *);
 
+/* text-sizing.c */
+struct sized_text_line *text_sizing_line_at(struct grid *, u_int);
+const struct sized_text_span *text_sizing_span_at(const struct sized_text_line *,
+	     u_int);
+int	 text_sizing_contains(struct grid *, u_int, u_int);
+int	 text_sizing_visible(struct grid *);
+void	 text_sizing_free(struct grid *);
+void	 text_sizing_clear(struct grid *, u_int, u_int, u_int, u_int, u_int);
+void	 text_sizing_place(struct grid *, u_int, u_int, u_int,
+	     const struct sized_text_meta *, const struct grid_cell *,
+	     const char *, size_t);
+void	 text_sizing_copy(struct grid *, u_int, struct grid *, u_int, u_int);
+void	 text_sizing_move_cells(struct grid *, u_int, u_int, u_int, u_int, u_int);
+void	 text_sizing_move(struct grid *, u_int, u_int, u_int, u_int);
+void	 text_sizing_scroll_region(struct grid *, u_int, u_int, u_int);
+void	 text_sizing_reflow_prepare(struct grid *, u_int);
+void	 text_sizing_reflow_copy(struct grid *, u_int, u_int,
+	     const struct sized_text_line *, u_int, u_int);
+void	 text_sizing_reflow_finish(struct grid *, struct grid *);
+int	 text_sizing_parse(const char *, struct sized_text_meta *, const char **);
+void	 text_sizing_format(const struct sized_text_meta *, char *, size_t);
+size_t	 text_sizing_grapheme(const char *, size_t, u_int *);
+
 /* grid.c */
 extern const struct grid_cell grid_default_cell;
 void	 grid_check_is_clear(struct grid *);
@@ -3682,6 +3787,7 @@ void	 grid_trim_history(struct grid *, u_int);
 const struct grid_line *grid_rows_get(struct grid *, u_int);
 const struct grid_line *grid_rows_read(const struct grid *,
 	     struct grid_row_cursor *, u_int);
+struct grid_line *grid_rows_edit(struct grid *, u_int);
 void	 grid_rows_append(struct grid *, const struct grid_line *);
 void	 grid_rows_trim(struct grid *, u_int);
 void	 grid_rows_pop(struct grid *, u_int);
@@ -3691,12 +3797,17 @@ void	 grid_rows_return_tail(struct grid *, struct grid *);
 void	 grid_clear_wrapped(struct grid *, u_int);
 void	 grid_rows_release(struct grid *);
 int	 grid_rows_reclaim(u_int);
+void	 grid_rows_reclaim_scrolled(u_int);
 void	 grid_scroll_history_resize(struct grid *);
 void	 grid_resize_viewport(struct grid *, u_int, u_int);
 void	 grid_clear(struct grid *, u_int, u_int, u_int, u_int, u_int);
+void	 grid_clear_cells(struct grid *, u_int, u_int, u_int, u_int, u_int);
 void	 grid_clear_lines(struct grid *, u_int, u_int, u_int);
 void	 grid_move_lines(struct grid *, u_int, u_int, u_int, u_int);
 void	 grid_move_cells(struct grid *, u_int, u_int, u_int, u_int, u_int);
+char	*grid_string_line_with_sized_text(const struct grid_line *,
+	    const struct sized_text_line *, u_int, u_int, struct grid_cell **,
+	    int, struct screen *);
 char	*grid_string_cells(struct grid *, u_int, u_int, u_int,
 	     struct grid_cell **, int, struct screen *);
 void	 grid_duplicate_lines(struct grid *, u_int, struct grid *, u_int,
@@ -3813,6 +3924,8 @@ void	 screen_write_collect_cursormove(struct screen_write_ctx *, int, int, int);
 void	 screen_write_reverseindex(struct screen_write_ctx *, u_int);
 void	 screen_write_scrollregion(struct screen_write_ctx *, u_int, u_int);
 void	 screen_write_linefeed(struct screen_write_ctx *, int, u_int);
+void	 screen_write_osc66(struct screen_write_ctx *,
+	     const struct grid_cell *, const struct sized_text_meta *, const char *);
 void	 screen_write_scrollup(struct screen_write_ctx *, u_int, u_int);
 void	 screen_write_scrolldown(struct screen_write_ctx *, u_int, u_int);
 void	 screen_write_carriagereturn(struct screen_write_ctx *);
@@ -3932,14 +4045,17 @@ void		xpool_free_private(void *);
 void		xpool_release(void *);
 int		xpool_unique(void *);
 void		*xpool_reallocarray_private(void *, size_t, size_t);
+void		xpool_worker_drain(void);
+void		xpool_worker_cleanup(void);
 
-extern int pane_workers_enabled;
 extern __thread int pane_worker_thread;
 extern __thread time_t pane_worker_time;
 void		 pane_workers_init(void);
 struct pane_worker *pane_worker_create(struct window_pane *);
 void		 pane_worker_destroy(struct pane_worker *, void *);
 int		 pane_worker_busy(struct pane_worker *);
+void		 pane_worker_cancel_resize(struct pane_worker *);
+int		 pane_worker_cancelled(const struct pane_work *);
 int		 pane_worker_submit(struct pane_worker *, struct window_pane *,
 		     const u_char *, size_t, u_int, u_int, int);
 int		 pane_worker_submit_copy(struct pane_worker *, struct screen *,
@@ -3953,6 +4069,7 @@ struct pane_work *pane_worker_take(struct pane_worker *);
 size_t		 pane_worker_apply(struct pane_work *, struct window_pane *, FILE *);
 void		 pane_worker_reject(struct pane_work *, struct window_pane *, FILE *);
 void		 pane_worker_discard(struct pane_work *);
+int		 input_worker_ready(const struct input_ctx *);
 struct input_ctx *input_worker_clone(const struct input_ctx *);
 size_t		 input_worker_parse(struct input_ctx *, struct screen *,
 		     const u_char *, size_t, int);
@@ -4274,6 +4391,7 @@ char	*parse_window_name(const char *);
 /* monitor.c */
 struct monitor_set *monitor_create_client(struct client *, monitor_cb, void *);
 struct monitor_set *monitor_create_session(struct session *, monitor_cb, void *);
+struct session *monitor_bound_session(struct monitor_set *);
 void	monitor_destroy(struct monitor_set *);
 int	monitor_parse(const char *, char **, enum monitor_type *, int *,
 	    char **);
@@ -4348,6 +4466,8 @@ struct session_group *session_group_contains(struct session *);
 struct session_group *session_group_find(const char *);
 struct session_group *session_group_new(const char *);
 void		 session_group_add(struct session_group *, struct session *);
+void		 session_group_restore_add(struct session_group *,
+		     struct session *);
 void		 session_group_synchronize_to(struct session *);
 void		 session_group_synchronize_from(struct session *);
 u_int		 session_group_count(struct session_group *);
@@ -4499,6 +4619,7 @@ struct hyperlinks	*hyperlinks_init(void);
 struct hyperlinks	*hyperlinks_copy(struct hyperlinks *);
 void			 hyperlinks_reset(struct hyperlinks *);
 void			 hyperlinks_free(struct hyperlinks *);
+void			 hyperlinks_gc(void);
 
 /* json.c */
 struct json_node	*json_parse(const char *, char **);

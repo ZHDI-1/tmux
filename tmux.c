@@ -32,6 +32,7 @@
 #include <unistd.h>
 
 #include "tmux.h"
+#include "restart-exec.h"
 
 struct options	*global_options;	/* server options */
 struct options	*global_s_options;	/* session options */
@@ -454,6 +455,11 @@ main(int argc, char **argv)
 	setlocale(LC_TIME, "");
 	tzset();
 
+	restart_exec_set_binary_path(argv[0]);
+	restart_exec_consume_startup_env(argc, argv);
+	if (restart_exec_checking())
+		exit(restart_exec_check_mode());
+
 	if (**argv == '-')
 		flags = CLIENT_LOGIN;
 
@@ -468,6 +474,7 @@ main(int argc, char **argv)
 		switch (opt) {
 		case '2':
 			tty_parse_features("256", ":,", &feat, NULL);
+			client_add_feat_override("256");
 			break;
 		case 'c':
 			shell_command = optarg;
@@ -516,6 +523,7 @@ main(int argc, char **argv)
 			break;
 		case 'T':
 			tty_parse_features(optarg, ":,", &feat, NULL);
+			client_add_feat_override(optarg);
 			break;
 		case 'u':
 			flags |= CLIENT_UTF8;
@@ -619,6 +627,13 @@ main(int argc, char **argv)
 	}
 	socket_path = path;
 	free(label);
+
+	restart_exec_set_server_flags(flags);
+	if (restart_exec_activated()) {
+		server_start(NULL, flags | CLIENT_NOFORK, osdep_event_init(),
+		    -1, NULL);
+		exit(0);
+	}
 
 	/* Pass control to the client. */
 	exit(client_main(osdep_event_init(), argc, argv, flags, feat));

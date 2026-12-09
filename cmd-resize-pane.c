@@ -161,6 +161,10 @@ cmd_resize_pane_exec(struct cmd *self, struct cmdq_item *item)
 			cmdq_error(item, "adjustment %s", errstr);
 			return (CMD_RETURN_ERROR);
 		}
+		if (!args_has(args, 'x') && !args_has(args, 'y')) {
+			adjust += cmdq_coalesce_resize_pane(item,
+			    cmd_get_entry(self), flag, args_get(args, 't'));
+		}
 
 		type = LAYOUT_TOPBOTTOM;
 		if (flag == 'L' || flag == 'R')

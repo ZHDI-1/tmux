@@ -16,8 +16,15 @@
 #endif
 
 #include "tmux.h"
+#include "pane-runtime.h"
+
+struct pane_retired_grid {
+	struct grid			*grid;
+	struct pane_retired_grid	*next;
+};
 
 struct pane_work {
+	struct pane_worker *worker;
 	struct screen	 screen;
 	struct input_ctx *input;
 	const u_char	*bytes; /* Borrowed from the held gather slot. */
@@ -30,6 +37,7 @@ struct pane_work {
 	uint64_t	 copy_token;
 	u_int		 anchor_x, anchor_y;
 	u_int		 mapped_x, mapped_y;
+	int		 cancelled;
 	int		 trace;
 	uint64_t	 snapshot_ns, snapshot_bytes, snapshot_retains;
 	uint64_t	 queued_ns, started_ns, completed_ns, parse_cpu_ns, taken_ns;
@@ -41,25 +49,34 @@ struct pane_worker {
 	struct event	 event;	/* Coordinator only. */
 	int		 busy;	/* Coordinator only. */
 
+	pthread_t	 thread;
 	int		 notify[2];
 	pthread_mutex_t	 mutex;
 	pthread_cond_t	 work;
+	pthread_cond_t	 done;
 	int		 stop;
+	int		 detached;
+	int		 cancel_resize;
 	void		*retired_buffer;
+	struct pane_retired_grid *retired_grids;
 	struct pane_work *pending;
 	struct pane_work *complete;
 };
 
-int pane_workers_enabled;
+static pthread_mutex_t pane_worker_count_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pane_worker_count_cond = PTHREAD_COND_INITIALIZER;
+static u_int pane_worker_live_threads;
+
+int grid_memory_enabled;
 __thread int pane_worker_thread;
 __thread time_t pane_worker_time;
 
 void
 pane_workers_init(void)
 {
-	const char *value = getenv("TMUX_PANE_WORKERS");
+	const char *value = getenv("TMUX_GRID_MEMORY");
 
-	pane_workers_enabled = value != NULL && strcmp(value, "1") == 0;
+	grid_memory_enabled = value != NULL && strcmp(value, "1") == 0;
 }
 
 void
@@ -69,6 +86,8 @@ pane_worker_discard(struct pane_work *work)
 		return;
 	if (work->screen.grid != NULL)
 		grid_destroy(work->screen.grid);
+	if (work->screen.hyperlinks != NULL)
+		hyperlinks_free(work->screen.hyperlinks);
 	free(work->screen.tabs);
 	input_worker_free(work->input);
 	free(work);
@@ -113,11 +132,54 @@ pane_worker_record(struct pane_work *work, FILE *f, int accepted)
 	    m->branch_allocations, m->wrap_materializations);
 }
 
+static int
+pane_worker_retire_grid(struct pane_worker *worker, struct grid *gd)
+{
+	struct pane_retired_grid *node;
+
+	if (worker == NULL || gd == NULL || gd->hsize < 4096 ||
+	    gd->sized_text != NULL)
+		return (0);
+#ifdef ENABLE_IMAGES
+	if (gd->images != NULL)
+		return (0);
+#endif
+	node = xmalloc(sizeof *node);
+	node->grid = gd;
+	pthread_mutex_lock(&worker->mutex);
+	if (worker->stop) {
+		pthread_mutex_unlock(&worker->mutex);
+		free(node);
+		return (0);
+	}
+	node->next = worker->retired_grids;
+	worker->retired_grids = node;
+	pthread_cond_signal(&worker->work);
+	pthread_mutex_unlock(&worker->mutex);
+	return (1);
+}
+
+static void
+pane_worker_drain_retired(struct pane_retired_grid *list)
+{
+	struct pane_retired_grid *next;
+
+	while (list != NULL) {
+		next = list->next;
+		grid_destroy(list->grid);
+		free(list);
+		list = next;
+	}
+}
+
 void
 pane_worker_reject(struct pane_work *work, struct window_pane *wp, FILE *trace)
 {
 	if (work->input != NULL)
 		grid_rows_return_tail(wp->base.grid, work->screen.grid);
+	else if (work->screen.grid != NULL &&
+	    pane_worker_retire_grid(work->worker, work->screen.grid))
+		work->screen.grid = NULL;
 	pane_worker_record(work, trace, 0);
 	pane_worker_discard(work);
 }
@@ -137,6 +199,8 @@ pane_worker_run(void *arg)
 {
 	struct pane_worker *worker = arg;
 	struct pane_work *work;
+	struct pane_retired_grid *retired;
+	int detached;
 	uint64_t cpu = 0;
 
 	pane_worker_thread = 1;
@@ -145,13 +209,30 @@ pane_worker_run(void *arg)
 #endif
 	pthread_mutex_lock(&worker->mutex);
 	for (;;) {
-		while (!worker->stop && worker->pending == NULL)
+		while (!worker->stop && worker->pending == NULL &&
+		    worker->retired_grids == NULL)
 			pthread_cond_wait(&worker->work, &worker->mutex);
 		if (worker->stop)
 			break;
 		work = worker->pending;
-		worker->pending = NULL;
-		pthread_mutex_unlock(&worker->mutex);
+		if (work != NULL) {
+			__atomic_store_n(&worker->pending, NULL,
+			    __ATOMIC_RELAXED);
+			pthread_mutex_unlock(&worker->mutex);
+		} else {
+			retired = worker->retired_grids;
+			worker->retired_grids = NULL;
+			pthread_mutex_unlock(&worker->mutex);
+			pane_worker_drain_retired(retired);
+			while (grid_rows_reclaim(64)) {
+				if (__atomic_load_n(&worker->pending,
+				    __ATOMIC_RELAXED) != NULL)
+					break;
+			}
+			xpool_worker_drain();
+			pthread_mutex_lock(&worker->mutex);
+			continue;
+		}
 
 		pane_worker_time = work->time;
 		if (work->input != NULL) {
@@ -178,15 +259,25 @@ pane_worker_run(void *arg)
 			if (reflow)
 				grid_wrap_position(s->grid, work->anchor_x,
 				    work->anchor_y, &wx, &wy);
+			grid_reflow_cancel_ptr = &worker->cancel_resize;
 			screen_resize_cursor(s, work->sx, work->sy, 1, 0, 0);
-			if (reflow)
+			grid_reflow_cancel_ptr = NULL;
+			if (grid_reflow_cancelled)
+				work->cancelled = 1;
+			else if (reflow)
 				grid_unwrap_position(s->grid,
 				    &work->mapped_x, &work->mapped_y, wx, wy);
-		} else
+		} else {
+			grid_reflow_cancel_ptr = &worker->cancel_resize;
 			screen_resize(&work->screen, work->sx, work->sy, 1);
+			grid_reflow_cancel_ptr = NULL;
+			if (grid_reflow_cancelled)
+				work->cancelled = 1;
+		}
 
 		pthread_mutex_lock(&worker->mutex);
 		worker->complete = work;
+		pthread_cond_broadcast(&worker->done);
 		if (!worker->stop)
 			pane_worker_notify(worker);
 		pthread_mutex_unlock(&worker->mutex);
@@ -194,21 +285,35 @@ pane_worker_run(void *arg)
 		/* Every tree here is already unreachable from the worker screen. */
 		while (grid_rows_reclaim(64))
 			;
+		xpool_worker_drain();
 		pthread_mutex_lock(&worker->mutex);
 	}
 
+	retired = worker->retired_grids;
+	worker->retired_grids = NULL;
+	detached = worker->detached;
 	pthread_mutex_unlock(&worker->mutex);
 	pane_worker_discard(worker->pending);
 	pane_worker_discard(worker->complete);
+	pane_worker_drain_retired(retired);
 	free(worker->retired_buffer);
 	while (grid_rows_reclaim(64))
 		;
 	screen_write_worker_cleanup();
-	close(worker->notify[0]);
-	close(worker->notify[1]);
-	pthread_cond_destroy(&worker->work);
-	pthread_mutex_destroy(&worker->mutex);
-	free(worker);
+	xpool_worker_cleanup();
+	if (detached) {
+		close(worker->notify[0]);
+		close(worker->notify[1]);
+		pthread_cond_destroy(&worker->done);
+		pthread_cond_destroy(&worker->work);
+		pthread_mutex_destroy(&worker->mutex);
+		free(worker);
+	}
+	pthread_mutex_lock(&pane_worker_count_mutex);
+	pane_worker_live_threads--;
+	if (pane_worker_live_threads == 0)
+		pthread_cond_broadcast(&pane_worker_count_cond);
+	pthread_mutex_unlock(&pane_worker_count_mutex);
 	return (NULL);
 }
 
@@ -227,8 +332,6 @@ struct pane_worker *
 pane_worker_create(struct window_pane *wp)
 {
 	struct pane_worker *worker;
-	pthread_attr_t attr;
-	pthread_t thread;
 	sigset_t all, saved;
 	int i, error;
 
@@ -245,17 +348,24 @@ pane_worker_create(struct window_pane *wp)
 	}
 	if (pthread_mutex_init(&worker->mutex, NULL) != 0 ||
 	    pthread_cond_init(&worker->work, NULL) != 0 ||
-	    pthread_attr_init(&attr) != 0 ||
-	    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) != 0)
+	    pthread_cond_init(&worker->done, NULL) != 0)
 		fatalx("pane worker synchronization init failed");
+	pthread_mutex_lock(&pane_worker_count_mutex);
+	pane_worker_live_threads++;
+	pthread_mutex_unlock(&pane_worker_count_mutex);
 	sigfillset(&all);
 	pthread_sigmask(SIG_BLOCK, &all, &saved);
-	error = pthread_create(&thread, &attr, pane_worker_run, worker);
+	error = pthread_create(&worker->thread, NULL, pane_worker_run, worker);
 	pthread_sigmask(SIG_SETMASK, &saved, NULL);
-	pthread_attr_destroy(&attr);
 	if (error != 0) {
+		pthread_mutex_lock(&pane_worker_count_mutex);
+		pane_worker_live_threads--;
+		if (pane_worker_live_threads == 0)
+			pthread_cond_broadcast(&pane_worker_count_cond);
+		pthread_mutex_unlock(&pane_worker_count_mutex);
 		close(worker->notify[0]);
 		close(worker->notify[1]);
+		pthread_cond_destroy(&worker->done);
 		pthread_cond_destroy(&worker->work);
 		pthread_mutex_destroy(&worker->mutex);
 		free(worker);
@@ -278,16 +388,93 @@ pane_worker_destroy(struct pane_worker *worker, void *buffer)
 	}
 	event_del(&worker->event);
 	pthread_mutex_lock(&worker->mutex);
+	/* Detach before releasing the worker to exit and free itself. */
+	pthread_detach(worker->thread);
 	worker->retired_buffer = buffer;
+	worker->detached = 1;
 	worker->stop = 1;
 	pthread_cond_signal(&worker->work);
 	pthread_mutex_unlock(&worker->mutex);
+}
+
+struct pane_work *
+pane_worker_wait_complete(struct pane_worker *worker)
+{
+	struct pane_work *work;
+
+	if (!pane_worker_busy(worker))
+		return (NULL);
+	pthread_mutex_lock(&worker->mutex);
+	while (worker->complete == NULL)
+		pthread_cond_wait(&worker->done, &worker->mutex);
+	work = worker->complete;
+	worker->complete = NULL;
+	pthread_mutex_unlock(&worker->mutex);
+	worker->busy = 0;
+	if (work->trace)
+		work->taken_ns = pane_worker_clock(CLOCK_MONOTONIC);
+	return (work);
+}
+
+void
+pane_worker_quiesce_join(struct pane_worker *worker)
+{
+	if (worker == NULL)
+		return;
+	event_del(&worker->event);
+	pthread_mutex_lock(&worker->mutex);
+	worker->detached = 0;
+	worker->stop = 1;
+	pthread_cond_signal(&worker->work);
+	pthread_mutex_unlock(&worker->mutex);
+	if (pthread_join(worker->thread, NULL) != 0)
+		fatalx("pane worker join failed");
+	close(worker->notify[0]);
+	close(worker->notify[1]);
+	pthread_cond_destroy(&worker->done);
+	pthread_cond_destroy(&worker->work);
+	pthread_mutex_destroy(&worker->mutex);
+	free(worker);
+}
+
+void
+pane_worker_wait_all_zero(void)
+{
+	pthread_mutex_lock(&pane_worker_count_mutex);
+	while (pane_worker_live_threads != 0)
+		pthread_cond_wait(&pane_worker_count_cond,
+		    &pane_worker_count_mutex);
+	pthread_mutex_unlock(&pane_worker_count_mutex);
+}
+
+u_int
+pane_worker_active_threads(void)
+{
+	u_int n;
+
+	pthread_mutex_lock(&pane_worker_count_mutex);
+	n = pane_worker_live_threads;
+	pthread_mutex_unlock(&pane_worker_count_mutex);
+	return (n);
 }
 
 int
 pane_worker_busy(struct pane_worker *worker)
 {
 	return (worker != NULL && worker->busy);
+}
+
+void
+pane_worker_cancel_resize(struct pane_worker *worker)
+{
+	if (worker != NULL)
+		__atomic_store_n(&worker->cancel_resize, 1, __ATOMIC_RELEASE);
+}
+
+int
+pane_worker_cancelled(const struct pane_work *work)
+{
+	return (work != NULL && work->cancelled);
 }
 
 static struct pane_work *
@@ -310,6 +497,7 @@ pane_worker_snapshot(struct screen *src)
 	dst->grid->scroll_generation = src->grid->scroll_generation;
 	dst->grid->scroll_added = src->grid->scroll_added;
 	dst->grid->scroll_collected = src->grid->scroll_collected;
+	dst->hyperlinks = hyperlinks_copy(src->hyperlinks);
 
 	tabs_size = bitstr_size(screen_size_x(src)) * sizeof *src->tabs;
 	dst->tabs = xmalloc(tabs_size);
@@ -320,9 +508,10 @@ pane_worker_snapshot(struct screen *src)
 static void
 pane_worker_queue(struct pane_worker *worker, struct pane_work *work)
 {
+	work->worker = worker;
 	worker->busy = 1;
 	pthread_mutex_lock(&worker->mutex);
-	worker->pending = work;
+	__atomic_store_n(&worker->pending, work, __ATOMIC_RELEASE);
 	pthread_cond_signal(&worker->work);
 	pthread_mutex_unlock(&worker->mutex);
 }
@@ -337,6 +526,7 @@ pane_worker_submit(struct pane_worker *worker, struct window_pane *wp,
 	uint64_t cpu = 0;
 	u_int y;
 
+	/* Grid overlays are owned by the coordinator. */
 	if (worker == NULL || worker->busy || !grid_worker_eligible(src->grid) ||
 	    SCREEN_IS_ALTERNATE(src) || src->sel != NULL ||
 	    (bytes == NULL && (src->mode & MODE_SYNC)))
@@ -369,6 +559,8 @@ pane_worker_submit(struct pane_worker *worker, struct window_pane *wp,
 		    options_get_number(wp->options, "scroll-on-clear");
 	}
 
+	if (bytes == NULL)
+		__atomic_store_n(&worker->cancel_resize, 0, __ATOMIC_RELAXED);
 	if (trace)
 		work->queued_ns = pane_worker_clock(CLOCK_MONOTONIC);
 	pane_worker_queue(worker, work);
@@ -389,6 +581,7 @@ pane_worker_submit_copy(struct pane_worker *worker, struct screen *src,
 	work->anchor_x = cx;
 	work->anchor_y = cy;
 	work->copy_token = token;
+	__atomic_store_n(&worker->cancel_resize, 0, __ATOMIC_RELAXED);
 	pane_worker_queue(worker, work);
 	return (1);
 }
@@ -419,13 +612,24 @@ pane_worker_take(struct pane_worker *worker)
 }
 
 static void
-pane_worker_swap_screen(struct screen *dst, struct screen *src)
+pane_worker_swap_screen(struct pane_worker *worker, struct screen *dst,
+    struct screen *src, int async_retire)
 {
-	if (dst->write_list != NULL && screen_size_y(src) != screen_size_y(dst))
+	u_int	hlimit = dst->grid->hlimit;
+
+	if (dst->write_list != NULL &&
+	    (screen_size_x(src) != screen_size_x(dst) ||
+	    screen_size_y(src) != screen_size_y(dst)))
 		screen_write_free_list(dst);
-	grid_destroy(dst->grid);
+	if (!async_retire || !pane_worker_retire_grid(worker, dst->grid))
+		grid_destroy(dst->grid);
 	dst->grid = src->grid;
 	src->grid = NULL;
+	if (dst->grid->hlimit != hlimit) {
+		dst->grid->hlimit = hlimit;
+		if (dst->grid->hsize > hlimit)
+			grid_collect_history(dst->grid, 1);
+	}
 	dst->cx = src->cx;
 	dst->cy = src->cy;
 	dst->rupper = src->rupper;
@@ -449,7 +653,7 @@ pane_worker_apply_copy(struct pane_work *work, struct screen *dst,
 		grid_wrap_position(dst->grid, *cx, *cy, &wx, &wy);
 		grid_unwrap_position(work->screen.grid, cx, cy, wx, wy);
 	}
-	pane_worker_swap_screen(dst, &work->screen);
+	pane_worker_swap_screen(work->worker, dst, &work->screen, 1);
 	pane_worker_discard(work);
 }
 
@@ -459,13 +663,18 @@ pane_worker_apply(struct pane_work *work, struct window_pane *wp, FILE *trace)
 	struct screen *dst = &wp->base;
 	struct window_mode_entry *wme;
 	size_t used = work->used;
+	u_int previous = dst->grid->scroll_added;
 
 	if (work->input == NULL || used != 0) {
-		pane_worker_swap_screen(dst, &work->screen);
+		pane_worker_swap_screen(work->worker, dst, &work->screen,
+		    work->input == NULL);
 
-		if (work->input != NULL)
+		if (work->input != NULL) {
 			input_worker_commit(wp, work->input);
-		else {
+			hyperlinks_gc();
+			/* Unpublishing the previous root retires it on main. */
+			grid_rows_reclaim_scrolled(dst->grid->scroll_added - previous);
+		} else {
 			/* A mode may have opened after layout changed. */
 			wme = TAILQ_FIRST(&wp->modes);
 			if (wme != NULL && wme->mode->resize != NULL &&
