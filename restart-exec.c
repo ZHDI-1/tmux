@@ -298,15 +298,23 @@ restart_open_verified_binary(const char *target_path, int *out_fd,
 #ifdef __linux__
 	{
 		unsigned char	magic[2];
+		ssize_t		nr;
 
 		/*
 		 * Linux fexecve() on an O_CLOEXEC FD fails with ENOENT for #!
 		 * scripts (fs/binfmt_script.c), whereas probe dup2(bin_fd, 3)
-		 * clears CLOEXEC. Reject scripts upfront so probe and handoff
-		 * agree identically.
+		 * clears CLOEXEC. Reject scripts or unreadable targets upfront
+		 * so probe and handoff agree identically.
 		 */
-		if (pread(fd, magic, sizeof magic, 0) == sizeof magic &&
-		    magic[0] == '#' && magic[1] == '!') {
+		nr = pread(fd, magic, sizeof magic, 0);
+		if (nr < (ssize_t)sizeof magic) {
+			xasprintf(cause,
+			    "cannot read restart target %s header: %s",
+			    resolved, nr < 0 ? strerror(errno) : "too short");
+			close(fd);
+			return (-1);
+		}
+		if (magic[0] == '#' && magic[1] == '!') {
 			xasprintf(cause,
 			    "restart target %s is a script; native executable "
 			    "required", resolved);
@@ -1092,7 +1100,9 @@ restart_exec_handoff(int listen_fd, char **cause)
 	}
 	if (restart_clear_cloexec(restart_armed_ckpt_fd, NULL) != 0) {
 		saved_errno = errno;
-		fcntl(use_lfd, F_SETFD, listen_saved);
+		if (fcntl(use_lfd, F_SETFD, listen_saved) == -1)
+			log_debug("%s: restore cloexec listen fd %d failed: %s",
+			    __func__, use_lfd, strerror(errno));
 		goto fail_cloexec;
 	}
 	for (k = 0; k < restart_armed_fd_count; k++) {
@@ -1166,10 +1176,18 @@ fail_exec_env:
 
 	unsetenv(RESTART_ENV_HANDOFF);
 fail_partial:
-	fcntl(use_lfd, F_SETFD, listen_saved);
-	fcntl(restart_armed_ckpt_fd, F_SETFD, FD_CLOEXEC);
-	for (k = 0; k < cleared; k++)
-		fcntl(restart_armed_fds[k].fd, F_SETFD, saved_flags[k]);
+	if (fcntl(use_lfd, F_SETFD, listen_saved) == -1)
+		log_debug("%s: restore cloexec listen fd %d failed: %s",
+		    __func__, use_lfd, strerror(errno));
+	if (fcntl(restart_armed_ckpt_fd, F_SETFD, FD_CLOEXEC) == -1)
+		log_debug("%s: restore cloexec ckpt fd %d failed: %s",
+		    __func__, restart_armed_ckpt_fd, strerror(errno));
+	for (k = 0; k < cleared; k++) {
+		if (fcntl(restart_armed_fds[k].fd, F_SETFD,
+		    saved_flags[k]) == -1)
+			log_debug("%s: restore cloexec pane fd %d failed: %s",
+			    __func__, restart_armed_fds[k].fd, strerror(errno));
+	}
 fail_cloexec:
 	free(saved_flags);
 	xasprintf(cause, "exec %s failed: %s", argv0 != NULL ? argv0 :

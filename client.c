@@ -78,6 +78,7 @@ static int		 client_expect_set;
 static int		 client_expect_have_uid;
 static uid_t		 client_expect_uid;
 static int		 client_awaiting_restart_ack;
+static int		 client_protocol_failed;
 static uint64_t		 client_expect_instance;
 static uint32_t		 client_expect_gen;
 static struct event	 client_reattach_timer;
@@ -189,16 +190,26 @@ client_add_feat_override(const char *s)
 }
 
 static void
+client_abort_reattach(const char *msg)
+{
+	client_protocol_failed = 1;
+	client_awaiting_restart_ack = 0;
+	client_exittype = 0;
+	client_pending_id_clear();
+	client_exitreason = CLIENT_EXIT_MESSAGE_PROVIDED;
+	free(client_exitmessage);
+	client_exitmessage = xstrdup(msg);
+	client_exitval = 1;
+	proc_abort(client_proc);
+}
+
+static void
 client_reattach_timeout_cb(__unused int fd, __unused short events,
     __unused void *arg)
 {
 	if (client_attached)
 		return;
-	client_exitreason = CLIENT_EXIT_MESSAGE_PROVIDED;
-	free(client_exitmessage);
-	client_exitmessage = xstrdup("server restart reattach timed out");
-	client_exitval = 1;
-	proc_exit(client_proc);
+	client_abort_reattach("server restart reattach timed out");
 }
 
 static __dead void	 client_exec(const char *,const char *);
@@ -445,22 +456,46 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 		unsetenv(CLIENT_ENV_REATTACH_MS);
 	}
 	if ((reattach_env = getenv(CLIENT_ENV_REATTACH_ID)) != NULL) {
-		unsigned long long	inst = 0;
-		unsigned int		gen = 0;
-		unsigned long		uid_v = 0;
-		int			n;
+		char			*end = NULL;
+		unsigned long long	 inst, gen, uid_v = 0;
+		int			 ok = 0, have_uid = 0;
 
-		n = sscanf(reattach_env, "%llx:%u:%lu", &inst, &gen, &uid_v);
-		if (n >= 2 && inst != 0) {
-			client_expect_set = 1;
-			client_expect_instance = (uint64_t)inst;
-			client_expect_gen = (uint32_t)gen;
-			if (n == 3) {
-				client_expect_have_uid = 1;
-				client_expect_uid = (uid_t)uid_v;
+		errno = 0;
+		inst = strtoull(reattach_env, &end, 16);
+		if (errno == 0 && inst != 0 && end != reattach_env &&
+		    *end == ':') {
+			const char	*p = end + 1;
+
+			errno = 0;
+			gen = strtoull(p, &end, 10);
+			if (errno == 0 && gen <= UINT32_MAX && end != p) {
+				if (*end == '\0') {
+					ok = 1;
+				} else if (*end == ':') {
+					p = end + 1;
+					errno = 0;
+					uid_v = strtoull(p, &end, 10);
+					if (errno == 0 && end != p &&
+					    *end == '\0' &&
+					    (uid_t)uid_v != (uid_t)-1) {
+						have_uid = 1;
+						ok = 1;
+					}
+				}
 			}
 		}
 		unsetenv(CLIENT_ENV_REATTACH_ID);
+		if (!ok) {
+			fprintf(stderr, "invalid %s\n", CLIENT_ENV_REATTACH_ID);
+			return (1);
+		}
+		client_expect_set = 1;
+		client_expect_instance = (uint64_t)inst;
+		client_expect_gen = (uint32_t)gen;
+		if (have_uid) {
+			client_expect_have_uid = 1;
+			client_expect_uid = (uid_t)uid_v;
+		}
 	}
 
 	/* Set up the initial command. */
@@ -521,12 +556,16 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 	}
 	client_peer = proc_add_peer(client_proc, fd, client_dispatch, NULL);
 #if defined(HAVE_GETPEEREID) || defined(HAVE_SO_PEERCRED) || defined(HAVE_GETPEERUCRED)
-	if (client_expect_set && client_expect_have_uid &&
-	    proc_get_peer_uid(client_peer) != client_expect_uid) {
-		fprintf(stderr, "server peer UID mismatch during reattach\n");
-		proc_remove_peer(client_peer);
-		client_peer = NULL;
-		return (1);
+	if (client_expect_set && client_expect_have_uid) {
+		uid_t	puid = proc_get_peer_uid(client_peer);
+
+		if (puid == (uid_t)-1 || puid != client_expect_uid) {
+			fprintf(stderr,
+			    "server peer UID mismatch during reattach\n");
+			proc_remove_peer(client_peer);
+			client_peer = NULL;
+			return (1);
+		}
 	}
 #endif
 
@@ -650,18 +689,25 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 		client_attached = 0;
 		client_exitflag = 0;
 		client_exitval = 0;
+		client_protocol_failed = 0;
 		client_exitreason = CLIENT_EXIT_NONE;
 		client_exittype = 0;
 		client_reattach_wait_ms = client_restart_timeout_ms != 0 ?
 		    client_restart_timeout_ms : 10000;
 		client_reattach_deadline = 0;
-		if (client_restart_instance != 0) {
-			client_expect_set = 1;
-			client_expect_instance = client_restart_instance;
-			client_expect_gen = client_restart_gen;
-			client_expect_have_uid = client_restart_have_peer_uid;
-			client_expect_uid = client_restart_peer_uid;
+		if (client_restart_instance == 0) {
+			client_exitreason = CLIENT_EXIT_MESSAGE_PROVIDED;
+			free(client_exitmessage);
+			client_exitmessage = xstrdup(
+			    "missing server instance id during reattach");
+			client_exitval = 1;
+			break;
 		}
+		client_expect_set = 1;
+		client_expect_instance = client_restart_instance;
+		client_expect_gen = client_restart_gen;
+		client_expect_have_uid = client_restart_have_peer_uid;
+		client_expect_uid = client_restart_peer_uid;
 
 		fd = client_connect(base, socket_path, CLIENT_NOSTARTSERVER);
 		if (fd == -1) {
@@ -674,16 +720,19 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 		client_peer = proc_add_peer(client_proc, fd, client_dispatch,
 		    NULL);
 #if defined(HAVE_GETPEEREID) || defined(HAVE_SO_PEERCRED) || defined(HAVE_GETPEERUCRED)
-		if (client_expect_set && client_expect_have_uid &&
-		    proc_get_peer_uid(client_peer) != client_expect_uid) {
-			client_exitreason = CLIENT_EXIT_MESSAGE_PROVIDED;
-			free(client_exitmessage);
-			client_exitmessage = xstrdup(
-			    "server peer UID mismatch during reattach");
-			client_exitval = 1;
-			proc_remove_peer(client_peer);
-			client_peer = NULL;
-			break;
+		if (client_expect_set && client_expect_have_uid) {
+			uid_t	puid = proc_get_peer_uid(client_peer);
+
+			if (puid == (uid_t)-1 || puid != client_expect_uid) {
+				client_exitreason = CLIENT_EXIT_MESSAGE_PROVIDED;
+				free(client_exitmessage);
+				client_exitmessage = xstrdup(
+				    "server peer UID mismatch during reattach");
+				client_exitval = 1;
+				proc_remove_peer(client_peer);
+				client_peer = NULL;
+				break;
+			}
 		}
 #endif
 
@@ -882,10 +931,12 @@ client_open_trusted_target(const char *path)
 #ifdef __linux__
 	{
 		unsigned char	magic[2];
+		ssize_t		nr;
 
-		/* Reject shebang scripts: Linux fexecve() on O_CLOEXEC fails. */
-		if (pread(fd, magic, sizeof magic, 0) == sizeof magic &&
-		    magic[0] == '#' && magic[1] == '!') {
+		/* Reject shebang scripts or unreadable targets before fexecve(). */
+		nr = pread(fd, magic, sizeof magic, 0);
+		if (nr < (ssize_t)sizeof magic ||
+		    (magic[0] == '#' && magic[1] == '!')) {
 			close(fd);
 			return (-1);
 		}
@@ -954,19 +1005,30 @@ client_try_exec_reattach(void)
 	xsnprintf(sidbuf, sizeof sidbuf, "$%u", client_restart_sid);
 	xsnprintf(msbuf, sizeof msbuf, "%u",
 	    client_restart_timeout_ms != 0 ? client_restart_timeout_ms : 10000);
-	setenv(CLIENT_ENV_REATTACH_MS, msbuf, 1);
-	if (client_restart_instance != 0) {
-		if (client_restart_have_peer_uid) {
-			xsnprintf(idbuf, sizeof idbuf, "%llx:%u:%lu",
-			    (unsigned long long)client_restart_instance,
-			    client_restart_gen,
-			    (unsigned long)client_restart_peer_uid);
-		} else {
-			xsnprintf(idbuf, sizeof idbuf, "%llx:%u",
-			    (unsigned long long)client_restart_instance,
-			    client_restart_gen);
-		}
-		setenv(CLIENT_ENV_REATTACH_ID, idbuf, 1);
+	if (setenv(CLIENT_ENV_REATTACH_MS, msbuf, 1) != 0) {
+		close(target_fd);
+		return;
+	}
+	if (client_restart_instance == 0) {
+		unsetenv(CLIENT_ENV_REATTACH_MS);
+		close(target_fd);
+		return;
+	}
+	if (client_restart_have_peer_uid) {
+		xsnprintf(idbuf, sizeof idbuf, "%llx:%u:%lu",
+		    (unsigned long long)client_restart_instance,
+		    client_restart_gen,
+		    (unsigned long)client_restart_peer_uid);
+	} else {
+		xsnprintf(idbuf, sizeof idbuf, "%llx:%u",
+		    (unsigned long long)client_restart_instance,
+		    client_restart_gen);
+	}
+	if (setenv(CLIENT_ENV_REATTACH_ID, idbuf, 1) != 0) {
+		unsetenv(CLIENT_ENV_REATTACH_MS);
+		unsetenv(CLIENT_ENV_REATTACH_ID);
+		close(target_fd);
+		return;
 	}
 
 	argv[argc++] = (char *)target;
@@ -1015,6 +1077,8 @@ client_try_exec_reattach(void)
 	fexecve(target_fd, argv, environ);
 #endif
 	close(target_fd);
+	unsetenv(CLIENT_ENV_REATTACH_MS);
+	unsetenv(CLIENT_ENV_REATTACH_ID);
 	log_open("client");
 	proc_set_signals(client_proc, client_signal);
 }
@@ -1108,6 +1172,9 @@ client_file_check_cb(__unused struct client *c, __unused const char *path,
 static void
 client_dispatch(struct imsg *imsg, __unused void *arg)
 {
+	if (client_protocol_failed)
+		return;
+
 	if (imsg == NULL) {
 		if (!client_exitflag) {
 			client_exitreason = CLIENT_EXIT_LOST_SERVER;
@@ -1172,6 +1239,9 @@ client_dispatch_wait(struct imsg *imsg)
 		pledge_applied = 1;
 	}
 
+	if (client_protocol_failed)
+		return;
+
 	data = imsg->data;
 	datalen = imsg->hdr.len - IMSG_HEADER_SIZE;
 
@@ -1180,12 +1250,8 @@ client_dispatch_wait(struct imsg *imsg)
 	    imsg->hdr.type != MSG_EXIT &&
 	    imsg->hdr.type != MSG_SHUTDOWN &&
 	    imsg->hdr.type != MSG_VERSION) {
-		client_exitreason = CLIENT_EXIT_MESSAGE_PROVIDED;
-		free(client_exitmessage);
-		client_exitmessage = xstrdup(
+		client_abort_reattach(
 		    "unverified server instance during reattach");
-		client_exitval = 1;
-		proc_exit(client_proc);
 		return;
 	}
 
@@ -1200,24 +1266,17 @@ client_dispatch_wait(struct imsg *imsg)
 		struct msg_restart_expect	ack;
 
 		if (!client_awaiting_restart_ack || datalen != sizeof ack) {
-			client_exitreason = CLIENT_EXIT_MESSAGE_PROVIDED;
-			free(client_exitmessage);
-			client_exitmessage = xstrdup(
+			client_abort_reattach(
 			    "invalid server restart ack during reattach");
-			client_exitval = 1;
-			proc_exit(client_proc);
 			break;
 		}
 		memcpy(&ack, data, sizeof ack);
-		if (ack.instance_id != client_expect_instance ||
+		if (ack.flags != 0 ||
+		    ack.instance_id != client_expect_instance ||
 		    (client_expect_gen > 1 &&
 		    ack.expected_generation < client_expect_gen - 1)) {
-			client_exitreason = CLIENT_EXIT_MESSAGE_PROVIDED;
-			free(client_exitmessage);
-			client_exitmessage = xstrdup(
+			client_abort_reattach(
 			    "server instance mismatch during reattach");
-			client_exitval = 1;
-			proc_exit(client_proc);
 			break;
 		}
 		client_awaiting_restart_ack = 0;
@@ -1369,6 +1428,11 @@ client_dispatch_attached(struct imsg *imsg)
 		if (p < end)
 			tpath = p;
 
+		if (mr.instance_id == 0) {
+			client_abort_reattach(
+			    "invalid server instance id in MSG_RESTARTING");
+			break;
+		}
 		client_restart_sid = mr.session_id;
 		client_restart_gen = mr.generation;
 		client_restart_instance = mr.instance_id;
@@ -1376,10 +1440,17 @@ client_dispatch_attached(struct imsg *imsg)
 		client_restart_timeout_ms = mr.timeout_ms;
 #if defined(HAVE_GETPEEREID) || defined(HAVE_SO_PEERCRED) || defined(HAVE_GETPEERUCRED)
 		if (client_peer != NULL) {
-			client_restart_have_peer_uid = 1;
-			client_restart_peer_uid = proc_get_peer_uid(client_peer);
-			client_restart_peer_same_uid =
-			    (client_restart_peer_uid == geteuid());
+			uid_t	puid = proc_get_peer_uid(client_peer);
+
+			if (puid != (uid_t)-1) {
+				client_restart_have_peer_uid = 1;
+				client_restart_peer_uid = puid;
+				client_restart_peer_same_uid =
+				    (puid == geteuid());
+			} else {
+				client_restart_have_peer_uid = 0;
+				client_restart_peer_same_uid = 0;
+			}
 		} else {
 			client_restart_have_peer_uid = 0;
 			client_restart_peer_same_uid = 0;

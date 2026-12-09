@@ -3067,6 +3067,8 @@ server_client_dispatch_identify(struct client *c, struct imsg *imsg)
 		if (c->flags & CLIENT_EXIT)
 			break;
 		memcpy(&re, data, sizeof re);
+		if (re.flags != 0 && re.flags != 1)
+			return (-1);
 		cur_inst = server_restart_instance_id();
 		cur_gen = server_restart_generation();
 		if (re.instance_id != 0 && re.instance_id != cur_inst) {

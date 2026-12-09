@@ -193,23 +193,32 @@ validate_layout_node(const struct stg_layout_node *node, u_int win_id,
 	if (node == NULL)
 		return (0);
 	if (node->type == LAYOUT_WINDOWPANE) {
-		if (node->has_pane) {
-			if (!u32_idx_find(pane_map, node->pane_id, &pidx) ||
-			    st->panes[pidx].window_id != win_id) {
-				xasprintf(cause,
-				    "layout leaf references invalid pane %%%u "
-				    "for window @%u", node->pane_id, win_id);
-				return (-1);
-			}
-			if (seen_map != NULL &&
-			    u32_idx_insert(seen_map, node->pane_id, pidx) != 0) {
-				xasprintf(cause,
-				    "layout duplicates pane %%%u for window @%u",
-				    node->pane_id, win_id);
-				return (-1);
-			}
+		if (!node->has_pane) {
+			xasprintf(cause,
+			    "layout leaf missing pane for window @%u", win_id);
+			return (-1);
+		}
+		if (!u32_idx_find(pane_map, node->pane_id, &pidx) ||
+		    st->panes[pidx].window_id != win_id) {
+			xasprintf(cause,
+			    "layout leaf references invalid pane %%%u "
+			    "for window @%u", node->pane_id, win_id);
+			return (-1);
+		}
+		if (seen_map != NULL &&
+		    u32_idx_insert(seen_map, node->pane_id, pidx) != 0) {
+			xasprintf(cause,
+			    "layout duplicates pane %%%u for window @%u",
+			    node->pane_id, win_id);
+			return (-1);
 		}
 		return (0);
+	}
+	if (node->child_count == 0) {
+		xasprintf(cause,
+		    "layout internal node has zero children for window @%u",
+		    win_id);
+		return (-1);
 	}
 	for (i = 0; i < node->child_count; i++) {
 		if (validate_layout_node(&node->children[i], win_id, st,
@@ -625,6 +634,12 @@ restart_staging_validate(struct restart_staging *st,
 
 			memset(&lr_map, 0, sizeof lr_map);
 			memset(&slr_map, 0, sizeof slr_map);
+			if (sw->pane_order_count != 0 && !sw->has_active) {
+				xasprintf(cause,
+				    "window @%u with panes is missing active "
+				    "pane", sw->id);
+				goto out;
+			}
 			if (sw->pane_order_count != 0 &&
 			    sw->layout_root == NULL) {
 				xasprintf(cause,
@@ -636,6 +651,13 @@ restart_staging_validate(struct restart_staging *st,
 			    sw->saved_layout_root == NULL) {
 				xasprintf(cause,
 				    "zoomed window @%u is missing "
+				    "saved_layout_root", sw->id);
+				goto out;
+			}
+			if (!(sw->flags & WINDOW_ZOOMED) &&
+			    sw->saved_layout_root != NULL) {
+				xasprintf(cause,
+				    "unzoomed window @%u must not carry "
 				    "saved_layout_root", sw->id);
 				goto out;
 			}

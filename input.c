@@ -5085,6 +5085,21 @@ inpt_get_icell(struct inpt_rd *r, struct input_cell *ic, struct hyperlinks *hl)
 	return (0);
 }
 
+static int
+input_state_uses_ground_timer(const struct input_state *s)
+{
+	return (s == &input_state_dcs_enter ||
+	    s == &input_state_dcs_parameter ||
+	    s == &input_state_dcs_intermediate ||
+	    s == &input_state_dcs_handler ||
+	    s == &input_state_dcs_escape ||
+	    s == &input_state_dcs_ignore ||
+	    s == &input_state_osc_string ||
+	    s == &input_state_apc_string ||
+	    s == &input_state_rename_string ||
+	    s == &input_state_consume_st);
+}
+
 int
 input_checkpoint_decode(struct input_ctx *ictx, const u_char *buf, size_t len,
     size_t *out_alloc, char **cause)
@@ -5177,6 +5192,18 @@ input_checkpoint_decode(struct input_ctx *ictx, const u_char *buf, size_t len,
 	    inspace > CKPT_MAX_BLOB || timer_rem_ms > 5000) {
 		xasprintf(cause, "invalid INPT input_space (%u) or timer (%u)",
 		    inspace, timer_rem_ms);
+		return (-1);
+	}
+	if (input_state_uses_ground_timer(input_ckpt_states[sid])) {
+		if (timer_rem_ms == 0) {
+			xasprintf(cause,
+			    "INPT string state %u missing ground timer", sid);
+			return (-1);
+		}
+	} else if (timer_rem_ms != 0) {
+		xasprintf(cause,
+		    "INPT non-string state %u has unexpected ground timer %u",
+		    sid, timer_rem_ms);
 		return (-1);
 	}
 	if (out_alloc != NULL)

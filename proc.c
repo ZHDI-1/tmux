@@ -246,6 +246,12 @@ proc_exit(struct tmuxproc *tp)
 }
 
 void
+proc_abort(struct tmuxproc *tp)
+{
+	tp->exit = 1;
+}
+
+void
 proc_reset_exit(struct tmuxproc *tp)
 {
 	tp->exit = 0;

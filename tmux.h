@@ -2816,6 +2816,7 @@ int	proc_send(struct tmuxpeer *, enum msgtype, int, const void *, size_t);
 struct tmuxproc *proc_start(const char *);
 void	proc_loop(struct tmuxproc *, int (*)(void));
 void	proc_exit(struct tmuxproc *);
+void	proc_abort(struct tmuxproc *);
 void	proc_reset_exit(struct tmuxproc *);
 void	proc_set_signals(struct tmuxproc *, void(*)(int));
 void	proc_clear_signals(struct tmuxproc *, int);
@@ -3015,6 +3016,7 @@ void	 hooks_monitor_add(struct cmdq_item *, struct options *,
 	    const char *, enum monitor_type, int, const char *,
 	    int, struct cmd_find_state *, struct session *);
 void	 hooks_monitor_remove(struct options *, const char *);
+void	 hooks_monitor_clear(struct options *);
 void	 hooks_monitor_free(void *);
 char	*hooks_monitor_to_string(struct options_entry *);
 int	 hooks_monitor_get(struct options_entry *, enum monitor_type *, int *,

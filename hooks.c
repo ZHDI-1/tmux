@@ -364,6 +364,26 @@ hooks_monitor_remove(struct options *oo, const char *name)
 	}
 }
 
+/* Remove all hook monitors owned by an options table. */
+void
+hooks_monitor_clear(struct options *oo)
+{
+	struct options_entry	*o;
+	struct hooks_monitor	*hm;
+
+	if (oo == NULL)
+		return;
+	o = options_first(oo);
+	while (o != NULL) {
+		hm = options_get_monitor_data(o);
+		if (hm != NULL) {
+			options_set_monitor_data(o, NULL);
+			hooks_monitor_free(hm);
+		}
+		o = options_next(o);
+	}
+}
+
 /* Handle a hook monitor event. */
 static void
 hooks_monitor_hook_cb(const char *name, struct event_payload *ep,
@@ -565,7 +585,15 @@ hooks_monitor_get_full(struct options_entry *o, enum monitor_type *type,
 	 * pointer that may dangle after its session is destroyed.
 	 */
 	ms_sess = monitor_bound_session(hm->set);
-	if (ms_sess != NULL && session_find_by_id(ms_sess->id) == ms_sess) {
+	if (ms_sess != NULL) {
+		/*
+		 * If a session-bound monitor's target session was already
+		 * destroyed, the monitor is permanently dormant; omit it from
+		 * checkpointing rather than downgrading it to an unbound
+		 * monitor that could fire on a different surviving session.
+		 */
+		if (session_find_by_id(ms_sess->id) != ms_sess)
+			return (0);
 		if (has_session != NULL)
 			*has_session = 1;
 		if (session_id != NULL)

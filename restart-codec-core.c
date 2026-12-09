@@ -1889,6 +1889,9 @@ decode_layt(struct ckpt_reader *r, __unused uint16_t ver,
 		if (ckpt_get_u8(r, &has_root, cause) != 0)
 			return (-1);
 		if (has_root == 1) {
+			if (ckpt_reader_charge_alloc(r,
+			    sizeof *sw->layout_root, cause) != 0)
+				return (-1);
 			sw->layout_root = xcalloc(1, sizeof *sw->layout_root);
 			if (decode_layout_node(r, sw->layout_root, 0,
 			    cause) != 0)
@@ -1900,6 +1903,9 @@ decode_layt(struct ckpt_reader *r, __unused uint16_t ver,
 		if (ckpt_get_u8(r, &has_saved, cause) != 0)
 			return (-1);
 		if (has_saved == 1) {
+			if (ckpt_reader_charge_alloc(r,
+			    sizeof *sw->saved_layout_root, cause) != 0)
+				return (-1);
 			sw->saved_layout_root = xcalloc(1,
 			    sizeof *sw->saved_layout_root);
 			if (decode_layout_node(r, sw->saved_layout_root, 0,

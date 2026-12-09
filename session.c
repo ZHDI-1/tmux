@@ -225,6 +225,12 @@ session_destroy(struct session *s, int notify, const char *from)
 
 	free((void *)s->cwd);
 
+	/*
+	 * Break any session -> s->options -> hook monitor -> session reference
+	 * cycle and stop session-owned monitor timers once the session is dead.
+	 */
+	hooks_monitor_clear(s->options);
+
 	session_remove_ref(s, __func__);
 }
 
