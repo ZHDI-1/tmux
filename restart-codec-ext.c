@@ -70,6 +70,10 @@ decode_inpt(struct ckpt_reader *r, __unused uint16_t ver,
 	u_char		*blob;
 	size_t		 blen;
 
+	if (st->has_inpt) {
+		xasprintf(cause, "duplicate INPT chunk");
+		return (-1);
+	}
 	if (ckpt_get_varint(r, &count, cause) != 0)
 		return (-1);
 	if (count > MAX_EXT_ITEMS) {
@@ -89,10 +93,16 @@ decode_inpt(struct ckpt_reader *r, __unused uint16_t ver,
 			    tid);
 			return (-1);
 		}
+		if (t->has_inpt) {
+			free(blob);
+			xasprintf(cause, "duplicate INPT for term %u", tid);
+			return (-1);
+		}
 		if (input_checkpoint_decode(NULL, blob, blen, cause) != 0) {
 			free(blob);
 			return (-1);
 		}
+		t->has_inpt = 1;
 		if (validate_only) {
 			free(blob);
 		} else {
@@ -101,6 +111,7 @@ decode_inpt(struct ckpt_reader *r, __unused uint16_t ver,
 			t->input_blob_len = blen;
 		}
 	}
+	st->has_inpt = 1;
 	return (0);
 }
 
@@ -150,6 +161,10 @@ decode_os66(struct ckpt_reader *r, __unused uint16_t ver,
 {
 	uint64_t	count, i;
 
+	if (st->has_os66) {
+		xasprintf(cause, "duplicate OS66 chunk");
+		return (-1);
+	}
 	if (ckpt_get_varint(r, &count, cause) != 0)
 		return (-1);
 	if (count > MAX_EXT_ITEMS) {
@@ -157,21 +172,21 @@ decode_os66(struct ckpt_reader *r, __unused uint16_t ver,
 		    (unsigned long long)count);
 		return (-1);
 	}
-	if (count == 0)
+	if (count == 0) {
+		st->has_os66 = 1;
 		return (0);
-
-	if (!validate_only) {
-		st->osc66_blocks = xcalloc((size_t)count,
-		    sizeof *st->osc66_blocks);
-		st->osc66_count = (size_t)count;
 	}
+	if (ckpt_reader_charge_alloc(r,
+	    (size_t)count * sizeof *st->osc66_blocks, cause) != 0)
+		return (-1);
+
+	/* Always populate metadata so probe & restore validate OS66 refs identically. */
+	st->osc66_blocks = xcalloc((size_t)count, sizeof *st->osc66_blocks);
+	st->osc66_count = (size_t)count;
 	for (i = 0; i < count; i++) {
-		struct stg_osc66_block	 tmp, *b;
+		struct stg_osc66_block	*b = &st->osc66_blocks[i];
 		u_char			*tbuf = NULL;
 		size_t			 tlen = 0;
-
-		memset(&tmp, 0, sizeof tmp);
-		b = validate_only ? &tmp : &st->osc66_blocks[i];
 
 		if (ckpt_get_u32(r, &b->term_id, cause) != 0 ||
 		    ckpt_get_u8(r, &b->grid_slot, cause) != 0 ||
@@ -206,6 +221,7 @@ decode_os66(struct ckpt_reader *r, __unused uint16_t ver,
 			b->text_len = tlen;
 		}
 	}
+	st->has_os66 = 1;
 	return (0);
 }
 
@@ -216,11 +232,13 @@ restart_apply_osc66(struct restart_staging *st)
 
 	for (i = 0; i < st->osc66_count; i++) {
 		const struct stg_osc66_block	*b = &st->osc66_blocks[i];
+		struct stg_term			*t;
 		struct window_pane		*wp;
 		struct grid			*gd;
 		struct grid_cell		 style;
 
-		wp = window_pane_find_by_id(b->term_id);
+		t = restart_staging_find_term(st, b->term_id);
+		wp = t != NULL ? t->restored_wp : NULL;
 		if (wp == NULL)
 			continue;
 		gd = (b->grid_slot == RESTART_GRID_SLOT_PRIMARY) ?
@@ -259,6 +277,10 @@ decode_imgd(struct ckpt_reader *r, __unused uint16_t ver,
 	uint64_t	count, i, stride, poff;
 	int32_t		itype;
 
+	if (st->has_imgd) {
+		xasprintf(cause, "duplicate IMGD chunk");
+		return (-1);
+	}
 	if (ckpt_get_varint(r, &count, cause) != 0)
 		return (-1);
 	if (count > 4096) {
@@ -266,8 +288,13 @@ decode_imgd(struct ckpt_reader *r, __unused uint16_t ver,
 		    (unsigned long long)count);
 		return (-1);
 	}
-	if (count == 0)
+	if (count == 0) {
+		st->has_imgd = 1;
 		return (0);
+	}
+	if (ckpt_reader_charge_alloc(r,
+	    (size_t)count * sizeof *st->images, cause) != 0)
+		return (-1);
 
 	/* Always populate metadata so probe & restore validate identically. */
 	st->images = xcalloc((size_t)count, sizeof *st->images);
@@ -315,6 +342,7 @@ decode_imgd(struct ckpt_reader *r, __unused uint16_t ver,
 			d->pixel_offset = (size_t)poff;
 		}
 	}
+	st->has_imgd = 1;
 	return (0);
 }
 
@@ -362,14 +390,23 @@ decode_imgp(struct ckpt_reader *r, __unused uint16_t ver,
 	uint64_t	count, scount, i, j;
 	int32_t		scroll;
 
+	if (st->has_imgp) {
+		xasprintf(cause, "duplicate IMGP chunk");
+		return (-1);
+	}
 	if (ckpt_get_varint(r, &count, cause) != 0)
 		return (-1);
 	if (count > MAX_EXT_ITEMS) {
 		xasprintf(cause, "too many IMGP placements");
 		return (-1);
 	}
-	if (count == 0)
+	if (count == 0) {
+		st->has_imgp = 1;
 		return (0);
+	}
+	if (ckpt_reader_charge_alloc(r,
+	    (size_t)count * sizeof *st->img_placements, cause) != 0)
+		return (-1);
 
 	/* Always populate IMGP records so probe validates refs identically. */
 	st->img_placements = xcalloc((size_t)count,
@@ -407,6 +444,7 @@ decode_imgp(struct ckpt_reader *r, __unused uint16_t ver,
 				return (-1);
 		}
 	}
+	st->has_imgp = 1;
 	return (0);
 }
 
@@ -449,14 +487,23 @@ decode_kity(struct ckpt_reader *r, __unused uint16_t ver,
 {
 	uint64_t	count, pcount, i, j;
 
+	if (st->has_kity) {
+		xasprintf(cause, "duplicate KITY chunk");
+		return (-1);
+	}
 	if (ckpt_get_varint(r, &count, cause) != 0)
 		return (-1);
 	if (count > MAX_EXT_ITEMS) {
 		xasprintf(cause, "too many KITY entries");
 		return (-1);
 	}
-	if (count == 0)
+	if (count == 0) {
+		st->has_kity = 1;
 		return (0);
+	}
+	if (ckpt_reader_charge_alloc(r,
+	    (size_t)count * sizeof *st->kitty_maps, cause) != 0)
+		return (-1);
 
 	st->kitty_maps = xcalloc((size_t)count, sizeof *st->kitty_maps);
 	st->kitty_map_count = (size_t)count;
@@ -473,6 +520,10 @@ decode_kity(struct ckpt_reader *r, __unused uint16_t ver,
 			return (-1);
 		}
 		if (pcount != 0) {
+			if (ckpt_reader_charge_alloc(r,
+			    (size_t)pcount * sizeof *km->placements,
+			    cause) != 0)
+				return (-1);
 			km->placements = xcalloc((size_t)pcount,
 			    sizeof *km->placements);
 			km->placement_count = (size_t)pcount;
@@ -485,6 +536,7 @@ decode_kity(struct ckpt_reader *r, __unused uint16_t ver,
 			}
 		}
 	}
+	st->has_kity = 1;
 	return (0);
 }
 
@@ -529,14 +581,16 @@ restart_apply_images(struct restart_staging *st)
 			    parent);
 	}
 
-	/* Place images onto restored grids. */
+	/* Place images onto restored grids (mapped via stg_term.restored_wp). */
 	for (i = 0; i < st->img_placement_count; i++) {
 		const struct stg_image_placement *p = &st->img_placements[i];
+		struct stg_term			 *t;
 		struct window_pane		 *wp;
 		struct grid			 *gd;
 		struct image			 *im;
 
-		wp = window_pane_find_by_id(p->term_id);
+		t = restart_staging_find_term(st, p->term_id);
+		wp = t != NULL ? t->restored_wp : NULL;
 		if (wp == NULL)
 			continue;
 		gd = (p->grid_slot == RESTART_GRID_SLOT_PRIMARY) ?
@@ -553,13 +607,15 @@ restart_apply_images(struct restart_staging *st)
 	/* Restore Kitty image ID & placement ownership BEFORE dropping refs. */
 	for (i = 0; i < st->kitty_map_count; i++) {
 		const struct stg_kitty_map	*km = &st->kitty_maps[i];
+		struct stg_term			*t;
 		struct window_pane		*wp;
 		struct image			*root_im;
 		void				**kp;
 		u_int				*pkids = NULL;
 		struct image			**pims = NULL;
 
-		wp = window_pane_find_by_id(km->term_id);
+		t = restart_staging_find_term(st, km->term_id);
+		wp = t != NULL ? t->restored_wp : NULL;
 		if (wp == NULL || wp->ictx == NULL)
 			continue;
 		kp = input_kitty_state_ptr(wp->ictx);

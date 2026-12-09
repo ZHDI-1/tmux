@@ -3193,6 +3193,7 @@ const struct grid_cell *tty_check_codeset(struct tty *,
 void	tty_sync_start(struct tty *);
 void	tty_sync_end(struct tty *);
 int	tty_open(struct tty *, char **);
+void	tty_quiesce_input(struct tty *);
 void	tty_close(struct tty *);
 void	tty_free(struct tty *);
 void	tty_update_features(struct tty *);

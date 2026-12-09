@@ -1313,8 +1313,11 @@ kitty_checkpoint_count(void *state)
 
 	if (ks == NULL)
 		return (0);
-	TAILQ_FOREACH(map, &ks->images, entry)
+	TAILQ_FOREACH(map, &ks->images, entry) {
+		if (map->kitty_id == 0 || image_find(map->image_id) == NULL)
+			continue;
 		count++;
+	}
 	return (count);
 }
 
@@ -1331,15 +1334,23 @@ kitty_checkpoint_encode(struct ckpt_writer *w, u_int term_id, void *state,
 		return (0);
 	/* Emit in reverse order so restore insert-head preserves order. */
 	TAILQ_FOREACH_REVERSE(map, &ks->images, kitty_image_maps, entry) {
+		if (map->kitty_id == 0 || image_find(map->image_id) == NULL)
+			continue;
 		pcount = 0;
-		TAILQ_FOREACH(kpl, &map->placements, entry)
-			pcount++;
+		TAILQ_FOREACH(kpl, &map->placements, entry) {
+			if (kpl->kitty_id != 0 &&
+			    image_find(kpl->image_id) != NULL)
+				pcount++;
+		}
 		if (ckpt_put_u32(w, term_id, cause) != 0 ||
 		    ckpt_put_u32(w, map->kitty_id, cause) != 0 ||
 		    ckpt_put_u32(w, map->image_id, cause) != 0 ||
 		    ckpt_put_varint(w, pcount, cause) != 0)
 			return (-1);
 		TAILQ_FOREACH(kpl, &map->placements, entry) {
+			if (kpl->kitty_id == 0 ||
+			    image_find(kpl->image_id) == NULL)
+				continue;
 			if (ckpt_put_u32(w, kpl->kitty_id, cause) != 0 ||
 			    ckpt_put_u32(w, kpl->image_id, cause) != 0)
 				return (-1);

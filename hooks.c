@@ -536,10 +536,11 @@ hooks_foreach_custom_event(void (*cb)(const char *, void *), void *arg)
 	}
 }
 
-/* Get all parts of a hook monitor including its notification flags. */
+/* Get all parts of a hook monitor including notification flags & target session. */
 int
 hooks_monitor_get_full(struct options_entry *o, enum monitor_type *type,
-    int *id, const char **format, int *flags)
+    int *id, const char **format, int *flags, int *has_session,
+    u_int *session_id)
 {
 	struct hooks_monitor	*hm = options_get_monitor_data(o);
 
@@ -553,5 +554,15 @@ hooks_monitor_get_full(struct options_entry *o, enum monitor_type *type,
 		*format = hm->format;
 	if (flags != NULL)
 		*flags = hm->flags;
+	if (has_session != NULL)
+		*has_session = 0;
+	if (session_id != NULL)
+		*session_id = 0;
+	if (hm->fs.s != NULL && session_find_by_id(hm->fs.s->id) == hm->fs.s) {
+		if (has_session != NULL)
+			*has_session = 1;
+		if (session_id != NULL)
+			*session_id = hm->fs.s->id;
+	}
 	return (1);
 }

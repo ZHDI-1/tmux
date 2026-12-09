@@ -106,6 +106,8 @@ struct stg_wait_channel {
 struct stg_hook_monitor {
 	uint8_t	 scope;
 	u_int	 owner_id;
+	uint8_t	 has_target_session;
+	u_int	 target_session_id;
 	char	*name;
 	int	 type;
 	int	 id;
@@ -233,6 +235,10 @@ struct stg_term {
 	uint8_t			 has_alt_screen;
 	uint8_t			 has_primary_grid;
 	uint8_t			 has_alt_grid;
+	uint8_t			 has_inpt;
+	uint8_t			 has_pdio;
+	u_int			 primary_sx, primary_sy;
+	u_int			 alt_sx, alt_sy;
 
 	/* Decoded live grid objects & hyperlinks (NULL during validate_only). */
 	struct grid		*primary_grid;
@@ -245,6 +251,10 @@ struct stg_term {
 
 	/* Architecture-independent pending I/O from PDIO chunk. */
 	struct pane_pending_io	 pending_io;
+
+	/* Pre-claimed PTY FD and restored pane pointer during publish. */
+	int			 claimed_fd;
+	struct window_pane	*restored_wp;
 };
 
 /* Layout pane slot referencing a logical term_id. */
@@ -375,12 +385,21 @@ struct restart_staging {
 	size_t				 hook_monitor_count;
 
 	/* PAST */
+	int				 has_past;
 	u_int				 paste_next_index;
 	u_int				 paste_next_order;
 	struct stg_paste_buf		*paste_bufs;
 	size_t				 paste_count;
 
-	/* SESS / WIND / TERM / PANE */
+	/* SESS / WIND / LAYT / TERM / PANE / GRID / PDIO / INPT */
+	int				 has_sess;
+	int				 has_wind;
+	int				 has_layt;
+	int				 has_term;
+	int				 has_pane;
+	int				 has_grid;
+	int				 has_pdio;
+	int				 has_inpt;
 	struct stg_session		*sessions;
 	size_t				 session_count;
 	struct stg_window		*windows;
@@ -391,6 +410,10 @@ struct restart_staging {
 	size_t				 pane_count;
 
 	/* Ancillary: OSC 66 & Images */
+	int				 has_os66;
+	int				 has_imgd;
+	int				 has_imgp;
+	int				 has_kity;
 	struct stg_osc66_block		*osc66_blocks;
 	size_t				 osc66_count;
 	struct stg_image_data		*images;
@@ -465,7 +488,13 @@ void	 key_bindings_clear_all(void);
 void	 key_bindings_clear_active(void);
 void	 hooks_foreach_custom_event(void (*)(const char *, void *), void *);
 int	 hooks_monitor_get_full(struct options_entry *, enum monitor_type *,
-	     int *, const char **, int *);
+	     int *, const char **, int *, int *, u_int *);
+int	 cmd_run_shell_has_pending(void);
+void	 cmd_run_shell_cancel_pending(void);
+int	 cmdq_has_trailing_commands(struct cmdq_item *);
+void	 server_restart_request_abort_exit(void);
+int	 server_restart_abort_exit_requested(void);
+int	 server_get_fd(void);
 void	 proc_set_peer_read(struct tmuxpeer *, int);
 void	 server_child_sweep(void);
 void	 session_group_restore_add(struct session_group *, struct session *);

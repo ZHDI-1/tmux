@@ -41,6 +41,12 @@ cmd_restart_server_exec(struct cmd *self, struct cmdq_item *item)
 	if (args_count(args) == 1)
 		target = args_string(args, 0);
 
+	if (cmdq_has_trailing_commands(item)) {
+		cmdq_error(item,
+		    "restart-server cannot be followed by queued commands");
+		return (CMD_RETURN_ERROR);
+	}
+
 	if (server_restart_start(cmdq_get_client(item), target, flags,
 	    &cause) != 0) {
 		cmdq_error(item, "%s",

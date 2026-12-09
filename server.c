@@ -106,6 +106,12 @@ server_check_marked(void)
 	return (cmd_find_valid_state(&marked_pane));
 }
 
+int
+server_get_fd(void)
+{
+	return (server_fd);
+}
+
 /* Create server socket. */
 int
 server_create_socket(uint64_t flags, char **cause)
@@ -126,6 +132,7 @@ server_create_socket(uint64_t flags, char **cause)
 
 	if ((fd = socket(AF_UNIX, SOCK_STREAM, 0)) == -1)
 		goto fail;
+	fcntl(fd, F_SETFD, FD_CLOEXEC);
 
 	if (flags & CLIENT_DEFAULTSOCKET)
 		mask = umask(S_IXUSR|S_IXGRP|S_IRWXO);
@@ -293,6 +300,13 @@ server_start(struct tmuxproc *client, uint64_t flags, struct event_base *base,
 		proc_loop(server_proc, server_loop);
 		if (!server_restart_is_committed())
 			break;
+		if (server_restart_abort_exit_requested()) {
+			server_restart_resume_after_exec_fail();
+			server_exit = 1;
+			server_send_exit();
+			proc_reset_exit(server_proc);
+			continue;
+		}
 		if (server_restart_exec_finish(server_fd, &cause) == 0)
 			break;
 		server_add_message("restart-server failed: %s",
@@ -667,6 +681,10 @@ server_signal(int sig)
 	switch (sig) {
 	case SIGINT:
 	case SIGTERM:
+		if (server_restart_in_transaction()) {
+			server_restart_request_abort_exit();
+			break;
+		}
 		server_exit = 1;
 		server_send_exit();
 		break;

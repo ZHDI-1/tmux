@@ -211,12 +211,17 @@ job_run(const char *cmd, int argc, char **argv, struct environ *e,
 		ws.ws_col = sx;
 		ws.ws_row = sy;
 		pid = fdforkpty(ptm_fd, &master, tty, NULL, &ws);
-		if (pid > 0)
-			fcntl(master, F_SETFD, FD_CLOEXEC);
+		if (pid > 0 && fcntl(master, F_SETFD, FD_CLOEXEC) == -1)
+			log_debug("%s: fcntl CLOEXEC failed on job pty: %s",
+			    __func__, strerror(errno));
 	} else {
 		if (socketpair(AF_UNIX, SOCK_STREAM, PF_UNSPEC, out) != 0)
 			goto fail;
-		fcntl(out[0], F_SETFD, FD_CLOEXEC);
+		if (fcntl(out[0], F_SETFD, FD_CLOEXEC) == -1) {
+			close(out[0]);
+			close(out[1]);
+			goto fail;
+		}
 #ifdef JOB_HAVE_SPAWN
 		if (cmd != NULL) {
 			errno = job_spawn_shell(&pid, shell, argv0, cmd, env, cwd,
@@ -539,16 +544,14 @@ job_still_running(void)
 	return (0);
 }
 
-/* Are any user-initiated jobs (including run-shell -b or JOB_CLOSED) active? */
+/* Are any non-transient user jobs still active, closing, or draining output? */
 int
 job_has_user_running(void)
 {
 	struct job	*job;
 
 	LIST_FOREACH(job, &all_jobs, entry) {
-		if ((~job->flags & JOB_TRANSIENT) &&
-		    (job->state == JOB_RUNNING || job->state == JOB_CLOSED ||
-		    job->pid != -1))
+		if (~job->flags & JOB_TRANSIENT)
 			return (1);
 	}
 	return (0);

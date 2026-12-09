@@ -461,6 +461,25 @@ cmdq_offer_key(struct cmdq_item *item)
 	return (r);
 }
 
+/* Return 1 if item has further queued commands after it on this queue. */
+int
+cmdq_has_trailing_commands(struct cmdq_item *item)
+{
+	struct cmdq_item	*next;
+
+	if (item == NULL)
+		return (0);
+	if (item->cmdlist != NULL && item->cmd != NULL &&
+	    cmd_list_next(item->cmd) != NULL)
+		return (1);
+	for (next = TAILQ_NEXT(item, entry); next != NULL;
+	    next = TAILQ_NEXT(next, entry)) {
+		if (next->type == CMDQ_COMMAND)
+			return (1);
+	}
+	return (0);
+}
+
 /* Remove an item. */
 static void
 cmdq_remove(struct cmdq_item *item)

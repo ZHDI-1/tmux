@@ -5007,7 +5007,8 @@ inpt_get_utf8(struct inpt_rd *r, struct utf8_data *ud)
 	if (inpt_get_u8(r, &hv) != 0 || inpt_get_u8(r, &sz) != 0 ||
 	    inpt_get_u8(r, &w) != 0 || inpt_get_u8(r, &store) != 0)
 		return (-1);
-	if (hv > UTF8_SIZE || sz > UTF8_SIZE || store > UTF8_SIZE)
+	if (hv > UTF8_SIZE || sz > UTF8_SIZE || store > UTF8_SIZE ||
+	    hv > store || sz > store)
 		return (-1);
 	if (inpt_get_bytes(r, ud->data, store) != 0)
 		return (-1);
@@ -5116,10 +5117,24 @@ input_checkpoint_decode(struct input_ctx *ictx, const u_char *buf, size_t len,
 	}
 	if (ictx != NULL) {
 		size_t	need = (size_t)inlen + 1;
+		size_t	space = INPUT_BUF_START;
 
-		if (need > ictx->input_space) {
-			ictx->input_space = need < INPUT_BUF_START ?
-			    INPUT_BUF_START : need;
+		/*
+		 * Match input_input()'s power-of-two capacity ladder up to
+		 * input_buffer_size so resuming a long partial OSC/DCS/APC in
+		 * the upper half of input_buffer_size does not spuriously trip
+		 * INPUT_DISCARD on the next byte.
+		 */
+		while (space < need && space <= SIZE_MAX / 2) {
+			if (space * 2 > input_buffer_size) {
+				space = need > input_buffer_size ?
+				    need : input_buffer_size;
+				break;
+			}
+			space *= 2;
+		}
+		if (space > ictx->input_space) {
+			ictx->input_space = space;
 			ictx->input_buf = xrealloc(ictx->input_buf,
 			    ictx->input_space);
 		}
@@ -5141,6 +5156,12 @@ input_checkpoint_decode(struct input_ctx *ictx, const u_char *buf, size_t len,
 	    inpt_get_utf8(&r, &last) != 0 ||
 	    inpt_get_u32(&r, &sglen) != 0 || sglen > r.left) {
 		xasprintf(cause, "truncated INPT utf8/since_ground");
+		return (-1);
+	}
+	if (u8st > 1 || (u8st != 0 &&
+	    (u8d.size < 2 || u8d.size > UTF8_SIZE || u8d.have == 0 ||
+	    u8d.have >= u8d.size))) {
+		xasprintf(cause, "inconsistent INPT utf8 started/have/size");
 		return (-1);
 	}
 	if (ictx != NULL) {
@@ -5179,7 +5200,21 @@ input_checkpoint_decode(struct input_ctx *ictx, const u_char *buf, size_t len,
 		ictx->last = last;
 		ictx->since_ground_pending = sgp ? 1 : 0;
 		ictx->worker_prompt_seen = wps ? 1 : 0;
-		if (ictx->state != &input_state_ground)
+		/*
+		 * Only re-arm the 5s ground timeout for string states that
+		 * normally arm it (DCS/OSC/APC/rename/consume_st), never for
+		 * ESC or CSI states.
+		 */
+		if (ictx->state == &input_state_dcs_enter ||
+		    ictx->state == &input_state_dcs_parameter ||
+		    ictx->state == &input_state_dcs_intermediate ||
+		    ictx->state == &input_state_dcs_handler ||
+		    ictx->state == &input_state_dcs_escape ||
+		    ictx->state == &input_state_dcs_ignore ||
+		    ictx->state == &input_state_osc_string ||
+		    ictx->state == &input_state_apc_string ||
+		    ictx->state == &input_state_rename_string ||
+		    ictx->state == &input_state_consume_st)
 			input_start_ground_timer(ictx);
 	}
 	return (0);

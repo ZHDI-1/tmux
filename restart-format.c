@@ -912,6 +912,19 @@ ckpt_get_optstr(struct ckpt_reader *r, char **out, size_t maxlen, char **cause)
 }
 
 int
+ckpt_reader_charge_alloc(struct ckpt_reader *r, size_t bytes, char **cause)
+{
+	if (bytes == 0)
+		return (0);
+	if (bytes > CKPT_MAX_TOTAL_ALLOC - r->total_alloc) {
+		xasprintf(cause, "checkpoint staging memory budget exceeded");
+		return (-1);
+	}
+	r->total_alloc += bytes;
+	return (0);
+}
+
+int
 ckpt_get_blob(struct ckpt_reader *r, u_char **out, size_t *outlen,
     size_t maxlen, char **cause)
 {
@@ -936,11 +949,8 @@ ckpt_get_blob(struct ckpt_reader *r, u_char **out, size_t *outlen,
 	}
 	if (len == 0)
 		return (0);
-	if (len > CKPT_MAX_TOTAL_ALLOC - r->total_alloc) {
-		xasprintf(cause, "checkpoint staging memory budget exceeded");
+	if (ckpt_reader_charge_alloc(r, (size_t)len, cause) != 0)
 		return (-1);
-	}
-	r->total_alloc += len;
 	buf = xmalloc((size_t)len);
 	if (ckpt_get_bytes(r, buf, (size_t)len, cause) != 0) {
 		free(buf);
@@ -974,6 +984,13 @@ ckpt_skip_blob(struct ckpt_reader *r, size_t *outlen, size_t maxlen,
 		    (unsigned long long)len, r->cur_hdr.fourcc);
 		return (-1);
 	}
+	/*
+	 * Enforce the exact same logical staging allocation budget in probe
+	 * mode as in real restore so probe never accepts a checkpoint that
+	 * restore would reject for exceeding CKPT_MAX_TOTAL_ALLOC.
+	 */
+	if (ckpt_reader_charge_alloc(r, (size_t)len, cause) != 0)
+		return (-1);
 	left = len;
 	while (left != 0) {
 		take = left > CKPT_IO_BUFSIZE ? CKPT_IO_BUFSIZE : (size_t)left;

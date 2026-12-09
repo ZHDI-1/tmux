@@ -10,6 +10,7 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "tmux.h"
 #include "restart-staging.h"
@@ -180,6 +181,10 @@ restart_staging_free(struct restart_staging *st)
 			hyperlinks_free(t->hyperlinks);
 		free(t->input_blob);
 		pane_pending_io_free(&t->pending_io);
+		if (t->claimed_fd >= 0) {
+			close(t->claimed_fd);
+			t->claimed_fd = -1;
+		}
 	}
 	free(st->terms);
 
@@ -763,6 +768,10 @@ decode_keys(struct ckpt_reader *r, __unused uint16_t ver,
 	uint64_t	tcount, bcount, i, j;
 	uint8_t		rep;
 
+	if (st->has_keys) {
+		xasprintf(cause, "duplicate KEYS chunk");
+		return (-1);
+	}
 	if (ckpt_get_varint(r, &tcount, cause) != 0)
 		return (-1);
 	if (tcount > 1024) {
@@ -771,6 +780,9 @@ decode_keys(struct ckpt_reader *r, __unused uint16_t ver,
 		return (-1);
 	}
 	if (tcount != 0) {
+		if (ckpt_reader_charge_alloc(r,
+		    (size_t)tcount * sizeof *st->key_tables, cause) != 0)
+			return (-1);
 		st->key_tables = xcalloc((size_t)tcount,
 		    sizeof *st->key_tables);
 		st->key_table_count = (size_t)tcount;
@@ -856,6 +868,10 @@ decode_past(struct ckpt_reader *r, __unused uint16_t ver,
 	u_char		*blob;
 	size_t		 blen;
 
+	if (st->has_past) {
+		xasprintf(cause, "duplicate PAST chunk");
+		return (-1);
+	}
 	if (ckpt_get_u32(r, &st->paste_next_index, cause) != 0 ||
 	    ckpt_get_u32(r, &st->paste_next_order, cause) != 0 ||
 	    ckpt_get_varint(r, &count, cause) != 0)
@@ -865,8 +881,13 @@ decode_past(struct ckpt_reader *r, __unused uint16_t ver,
 		    (unsigned long long)count);
 		return (-1);
 	}
-	if (count == 0)
+	if (count == 0) {
+		st->has_past = 1;
 		return (0);
+	}
+	if (ckpt_reader_charge_alloc(r,
+	    (size_t)count * sizeof *st->paste_bufs, cause) != 0)
+		return (-1);
 
 	if (!validate_only) {
 		st->paste_bufs = xcalloc((size_t)count,
@@ -901,6 +922,7 @@ decode_past(struct ckpt_reader *r, __unused uint16_t ver,
 			st->paste_bufs[i].size = blen;
 		}
 	}
+	st->has_past = 1;
 	return (0);
 }
 
@@ -1028,13 +1050,15 @@ hook_collect_options_monitors(struct hook_collect_ctx *hc, uint8_t scope,
 {
 	struct options_entry	*o;
 	enum monitor_type	 type;
-	int			 id, flags;
+	int			 id, flags, has_s;
+	u_int			 sid;
 	const char		*fmt;
 
 	if (oo == NULL)
 		return;
 	for (o = options_first(oo); o != NULL; o = options_next(o)) {
-		if (!hooks_monitor_get_full(o, &type, &id, &fmt, &flags))
+		if (!hooks_monitor_get_full(o, &type, &id, &fmt, &flags,
+		    &has_s, &sid))
 			continue;
 		if (hc->mon_count == hc->mon_cap) {
 			hc->mon_cap = hc->mon_cap == 0 ? 8 : hc->mon_cap * 2;
@@ -1043,6 +1067,8 @@ hook_collect_options_monitors(struct hook_collect_ctx *hc, uint8_t scope,
 		}
 		hc->mons[hc->mon_count].scope = scope;
 		hc->mons[hc->mon_count].owner_id = owner_id;
+		hc->mons[hc->mon_count].has_target_session = has_s ? 1 : 0;
+		hc->mons[hc->mon_count].target_session_id = sid;
 		hc->mons[hc->mon_count].name = xstrdup(options_name(o));
 		hc->mons[hc->mon_count].type = (int)type;
 		hc->mons[hc->mon_count].id = id;
@@ -1099,6 +1125,10 @@ encode_hook(struct ckpt_writer *w, __unused const struct restart_encode_ctx *ctx
 	for (i = 0; i < hc.mon_count; i++) {
 		if (ckpt_put_u8(w, hc.mons[i].scope, cause) != 0 ||
 		    ckpt_put_u32(w, hc.mons[i].owner_id, cause) != 0 ||
+		    ckpt_put_u8(w, hc.mons[i].has_target_session, cause) != 0 ||
+		    (hc.mons[i].has_target_session &&
+		    ckpt_put_u32(w, hc.mons[i].target_session_id,
+		    cause) != 0) ||
 		    ckpt_put_str(w, hc.mons[i].name, cause) != 0 ||
 		    ckpt_put_i32(w, hc.mons[i].type, cause) != 0 ||
 		    ckpt_put_i32(w, hc.mons[i].id, cause) != 0 ||
@@ -1164,7 +1194,18 @@ decode_hook(struct ckpt_reader *r, __unused uint16_t ver,
 
 			if (ckpt_get_u8(r, &hm->scope, cause) != 0 ||
 			    ckpt_get_u32(r, &hm->owner_id, cause) != 0 ||
-			    ckpt_get_str(r, &hm->name, 4096, cause) != 0 ||
+			    ckpt_get_u8(r, &hm->has_target_session,
+			    cause) != 0)
+				return (-1);
+			if (hm->has_target_session > 1) {
+				xasprintf(cause, "invalid HOOK target session flag");
+				return (-1);
+			}
+			if (hm->has_target_session &&
+			    ckpt_get_u32(r, &hm->target_session_id,
+			    cause) != 0)
+				return (-1);
+			if (ckpt_get_str(r, &hm->name, 4096, cause) != 0 ||
 			    ckpt_get_i32(r, &mtype, cause) != 0 ||
 			    ckpt_get_i32(r, &mid, cause) != 0 ||
 			    ckpt_get_str(r, &hm->format, 0, cause) != 0 ||
@@ -1188,13 +1229,16 @@ decode_hook(struct ckpt_reader *r, __unused uint16_t ver,
 /* =========================================================================
  * Section 5: SESS (Sessions, winlinks, groups)
  * ========================================================================= */
-/* Portable logical POSIX termios encoding (ABI-independent). */
+/* Portable logical POSIX termios encoding (covers all standard c_cc slots). */
+#define RESTART_TERMIOS_CC_SLOTS	17
+
 static int
 encode_termios_portable(struct ckpt_writer *w, const struct termios *tio,
     char **cause)
 {
-	uint8_t	cc[12];
+	uint8_t	cc[RESTART_TERMIOS_CC_SLOTS];
 
+	memset(cc, 0, sizeof cc);
 	cc[0] = (uint8_t)tio->c_cc[VERASE];
 	cc[1] = (uint8_t)tio->c_cc[VINTR];
 	cc[2] = (uint8_t)tio->c_cc[VQUIT];
@@ -1208,8 +1252,21 @@ encode_termios_portable(struct ckpt_writer *w, const struct termios *tio,
 	cc[10] = (uint8_t)tio->c_cc[VTIME];
 #ifdef VWERASE
 	cc[11] = (uint8_t)tio->c_cc[VWERASE];
-#else
-	cc[11] = 0;
+#endif
+#ifdef VLNEXT
+	cc[12] = (uint8_t)tio->c_cc[VLNEXT];
+#endif
+#ifdef VREPRINT
+	cc[13] = (uint8_t)tio->c_cc[VREPRINT];
+#endif
+#ifdef VDISCARD
+	cc[14] = (uint8_t)tio->c_cc[VDISCARD];
+#endif
+#ifdef VEOL2
+	cc[15] = (uint8_t)tio->c_cc[VEOL2];
+#endif
+#ifdef VSTATUS
+	cc[16] = (uint8_t)tio->c_cc[VSTATUS];
 #endif
 	if (ckpt_put_u64(w, (uint64_t)tio->c_iflag, cause) != 0 ||
 	    ckpt_put_u64(w, (uint64_t)tio->c_oflag, cause) != 0 ||
@@ -1228,7 +1285,7 @@ decode_termios_portable(struct ckpt_reader *r, struct termios *tio,
     char **cause)
 {
 	uint64_t	iflag, oflag, cflag, lflag, ispeed, ospeed;
-	uint8_t		cc_len, cc[12];
+	uint8_t		cc_len, cc[RESTART_TERMIOS_CC_SLOTS];
 
 	memset(tio, 0, sizeof *tio);
 	memset(cc, 0, sizeof cc);
@@ -1265,6 +1322,21 @@ decode_termios_portable(struct ckpt_reader *r, struct termios *tio,
 	tio->c_cc[VTIME] = (cc_t)cc[10];
 #ifdef VWERASE
 	tio->c_cc[VWERASE] = (cc_t)cc[11];
+#endif
+#ifdef VLNEXT
+	tio->c_cc[VLNEXT] = (cc_t)cc[12];
+#endif
+#ifdef VREPRINT
+	tio->c_cc[VREPRINT] = (cc_t)cc[13];
+#endif
+#ifdef VDISCARD
+	tio->c_cc[VDISCARD] = (cc_t)cc[14];
+#endif
+#ifdef VEOL2
+	tio->c_cc[VEOL2] = (cc_t)cc[15];
+#endif
+#ifdef VSTATUS
+	tio->c_cc[VSTATUS] = (cc_t)cc[16];
 #endif
 	return (0);
 }
@@ -1356,6 +1428,10 @@ decode_sess(struct ckpt_reader *r, __unused uint16_t ver,
 	uint8_t		has_tio;
 	int32_t		flags, curw, idx;
 
+	if (st->has_sess) {
+		xasprintf(cause, "duplicate SESS chunk");
+		return (-1);
+	}
 	if (ckpt_get_varint(r, &count, cause) != 0)
 		return (-1);
 	if (count > MAX_ENTITIES) {
@@ -1363,8 +1439,13 @@ decode_sess(struct ckpt_reader *r, __unused uint16_t ver,
 		    (unsigned long long)count);
 		return (-1);
 	}
-	if (count == 0)
+	if (count == 0) {
+		st->has_sess = 1;
 		return (0);
+	}
+	if (ckpt_reader_charge_alloc(r,
+	    (size_t)count * sizeof *st->sessions, cause) != 0)
+		return (-1);
 
 	st->sessions = xcalloc((size_t)count, sizeof *st->sessions);
 	st->session_count = (size_t)count;
@@ -1442,6 +1523,7 @@ decode_sess(struct ckpt_reader *r, __unused uint16_t ver,
 			}
 		}
 	}
+	st->has_sess = 1;
 	return (0);
 }
 
@@ -1562,6 +1644,10 @@ decode_wind(struct ckpt_reader *r, __unused uint16_t ver,
 	uint64_t	count, i;
 	int32_t		lastlayout, flags;
 
+	if (st->has_wind) {
+		xasprintf(cause, "duplicate WIND chunk");
+		return (-1);
+	}
 	if (ckpt_get_varint(r, &count, cause) != 0)
 		return (-1);
 	if (count > MAX_ENTITIES) {
@@ -1569,8 +1655,13 @@ decode_wind(struct ckpt_reader *r, __unused uint16_t ver,
 		    (unsigned long long)count);
 		return (-1);
 	}
-	if (count == 0)
+	if (count == 0) {
+		st->has_wind = 1;
 		return (0);
+	}
+	if (ckpt_reader_charge_alloc(r,
+	    (size_t)count * sizeof *st->windows, cause) != 0)
+		return (-1);
 
 	st->windows = xcalloc((size_t)count, sizeof *st->windows);
 	st->window_count = (size_t)count;
@@ -1624,6 +1715,7 @@ decode_wind(struct ckpt_reader *r, __unused uint16_t ver,
 		    cause) != 0)
 			return (-1);
 	}
+	st->has_wind = 1;
 	return (0);
 }
 
@@ -1765,6 +1857,10 @@ decode_layt(struct ckpt_reader *r, __unused uint16_t ver,
 	uint32_t	wid;
 	uint8_t		has_root, has_saved;
 
+	if (st->has_layt) {
+		xasprintf(cause, "duplicate LAYT chunk");
+		return (-1);
+	}
 	if (ckpt_get_varint(r, &count, cause) != 0)
 		return (-1);
 	if (count > MAX_ENTITIES) {
@@ -1779,6 +1875,11 @@ decode_layt(struct ckpt_reader *r, __unused uint16_t ver,
 		sw = restart_staging_find_window(st, wid);
 		if (sw == NULL) {
 			xasprintf(cause, "LAYT references unknown window @%u",
+			    wid);
+			return (-1);
+		}
+		if (sw->layout_root != NULL || sw->saved_layout_root != NULL) {
+			xasprintf(cause, "duplicate LAYT entry for window @%u",
 			    wid);
 			return (-1);
 		}
@@ -1806,6 +1907,7 @@ decode_layt(struct ckpt_reader *r, __unused uint16_t ver,
 			return (-1);
 		}
 	}
+	st->has_layt = 1;
 	return (0);
 }
 
@@ -1942,6 +2044,10 @@ decode_term(struct ckpt_reader *r, __unused uint16_t ver,
 	char		*tty = NULL;
 	int		 k;
 
+	if (st->has_term) {
+		xasprintf(cause, "duplicate TERM chunk");
+		return (-1);
+	}
 	if (ckpt_get_varint(r, &count, cause) != 0)
 		return (-1);
 	if (count > MAX_ENTITIES) {
@@ -1949,11 +2055,18 @@ decode_term(struct ckpt_reader *r, __unused uint16_t ver,
 		    (unsigned long long)count);
 		return (-1);
 	}
-	if (count == 0)
+	if (count == 0) {
+		st->has_term = 1;
 		return (0);
+	}
+	if (ckpt_reader_charge_alloc(r,
+	    (size_t)count * sizeof *st->terms, cause) != 0)
+		return (-1);
 
 	st->terms = xcalloc((size_t)count, sizeof *st->terms);
 	st->term_count = (size_t)count;
+	for (i = 0; i < count; i++)
+		st->terms[i].claimed_fd = -1;
 
 	for (i = 0; i < count; i++) {
 		struct stg_term	*t = &st->terms[i];
@@ -2103,6 +2216,7 @@ decode_term(struct ckpt_reader *r, __unused uint16_t ver,
 			return (-1);
 		}
 	}
+	st->has_term = 1;
 	return (0);
 }
 
@@ -2166,6 +2280,10 @@ decode_pane(struct ckpt_reader *r, __unused uint16_t ver,
 	int32_t		v32;
 	uint8_t		bflag;
 
+	if (st->has_pane) {
+		xasprintf(cause, "duplicate PANE chunk");
+		return (-1);
+	}
 	if (ckpt_get_varint(r, &count, cause) != 0)
 		return (-1);
 	if (count > MAX_ENTITIES) {
@@ -2173,8 +2291,13 @@ decode_pane(struct ckpt_reader *r, __unused uint16_t ver,
 		    (unsigned long long)count);
 		return (-1);
 	}
-	if (count == 0)
+	if (count == 0) {
+		st->has_pane = 1;
 		return (0);
+	}
+	if (ckpt_reader_charge_alloc(r,
+	    (size_t)count * sizeof *st->panes, cause) != 0)
+		return (-1);
 
 	st->panes = xcalloc((size_t)count, sizeof *st->panes);
 	st->pane_count = (size_t)count;
@@ -2228,6 +2351,7 @@ decode_pane(struct ckpt_reader *r, __unused uint16_t ver,
 			return (-1);
 		sp->searchregex = v32;
 	}
+	st->has_pane = 1;
 	return (0);
 }
 
@@ -2287,6 +2411,10 @@ decode_pdio(struct ckpt_reader *r, __unused uint16_t ver,
 	uint8_t		 eof;
 	int32_t		 err;
 
+	if (st->has_pdio) {
+		xasprintf(cause, "duplicate PDIO chunk");
+		return (-1);
+	}
 	if (ckpt_get_varint(r, &count, cause) != 0)
 		return (-1);
 	if (count > MAX_ENTITIES) {
@@ -2325,6 +2453,13 @@ decode_pdio(struct ckpt_reader *r, __unused uint16_t ver,
 			    tid);
 			return (-1);
 		}
+		if (t->has_pdio) {
+			free(in_data);
+			free(out_data);
+			xasprintf(cause, "duplicate PDIO for term %u", tid);
+			return (-1);
+		}
+		t->has_pdio = 1;
 		if (!validate_only) {
 			pane_pending_io_free(&t->pending_io);
 			t->pending_io.in_data = in_data;
@@ -2335,6 +2470,7 @@ decode_pdio(struct ckpt_reader *r, __unused uint16_t ver,
 			t->pending_io.io_errno = err;
 		}
 	}
+	st->has_pdio = 1;
 	return (0);
 }
 

@@ -73,11 +73,100 @@ static char		*client_restart_target;
 static uint32_t		 client_reattach_wait_ms;
 static uint64_t		 client_reattach_deadline;
 static int		 client_expect_set;
+static int		 client_awaiting_restart_ack;
 static uint64_t		 client_expect_instance;
 static uint32_t		 client_expect_gen;
 static struct event	 client_reattach_timer;
 static char		*client_feat_override;
 static struct client_files client_files = RB_INITIALIZER(&client_files);
+
+struct client_pending_identify {
+	char		*ttynam;
+	char		*termname;
+	char		**caps;
+	u_int		 ncaps;
+	char		*cwd;
+	int		 feat;
+	enum msgtype	 msg;
+	int		 argc;
+	char		**argv;
+};
+static struct client_pending_identify	 client_pending_id;
+
+static void
+client_pending_id_clear(void)
+{
+	int	i;
+
+	free(client_pending_id.ttynam);
+	free(client_pending_id.termname);
+	if (client_pending_id.caps != NULL)
+		tty_term_free_list(client_pending_id.caps,
+		    client_pending_id.ncaps);
+	free(client_pending_id.cwd);
+	for (i = 0; i < client_pending_id.argc; i++)
+		free(client_pending_id.argv[i]);
+	free(client_pending_id.argv);
+	memset(&client_pending_id, 0, sizeof client_pending_id);
+}
+
+static void
+client_pending_id_save(const char *ttynam, const char *termname, char **caps,
+    u_int ncaps, const char *cwd, int feat, enum msgtype msg, int argc,
+    char **argv)
+{
+	int	i;
+
+	client_pending_id_clear();
+	client_pending_id.ttynam = xstrdup(ttynam != NULL ? ttynam : "");
+	client_pending_id.termname = xstrdup(termname != NULL ? termname : "");
+	client_pending_id.caps = caps;
+	client_pending_id.ncaps = ncaps;
+	client_pending_id.cwd = xstrdup(cwd != NULL ? cwd : "");
+	client_pending_id.feat = feat;
+	client_pending_id.msg = msg;
+	client_pending_id.argc = argc;
+	if (argc > 0) {
+		client_pending_id.argv = xcalloc((size_t)argc,
+		    sizeof *client_pending_id.argv);
+		for (i = 0; i < argc; i++)
+			client_pending_id.argv[i] = xstrdup(argv[i]);
+	}
+}
+
+static int
+client_send_initial_command(enum msgtype msg, int argc, char **argv)
+{
+	struct msg_command	*data;
+	size_t			 size;
+	int			 i;
+
+	if (msg == MSG_COMMAND) {
+		size = 0;
+		for (i = 0; i < argc; i++)
+			size += strlen(argv[i]) + 1;
+		if (size > MAX_IMSGSIZE - (sizeof *data)) {
+			fprintf(stderr, "command too long\n");
+			return (-1);
+		}
+		data = xmalloc((sizeof *data) + size);
+		data->argc = argc;
+		if (cmd_pack_argv(argc, argv, (char *)(data + 1), size) != 0) {
+			fprintf(stderr, "command too long\n");
+			free(data);
+			return (-1);
+		}
+		size += sizeof *data;
+		if (proc_send(client_peer, msg, -1, data, size) != 0) {
+			fprintf(stderr, "failed to send command\n");
+			free(data);
+			return (-1);
+		}
+		free(data);
+	} else if (msg == MSG_SHELL)
+		proc_send(client_peer, msg, -1, NULL, 0);
+	return (0);
+}
 
 void
 client_add_feat_override(const char *s)
@@ -115,6 +204,9 @@ static int		 client_connect(struct event_base *, const char *,
 			     uint64_t);
 static void		 client_send_identify(const char *, const char *,
 			     char **, u_int, const char *, int);
+static void		 client_send_identify_rest(const char *, const char *,
+			     char **, u_int, const char *, int);
+static void		 client_send_restart_expect(void);
 static void		 client_signal(int);
 static void		 client_dispatch(struct imsg *, void *);
 static void		 client_dispatch_attached(struct imsg *);
@@ -330,13 +422,11 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
     int feat)
 {
 	struct cmd_parse_result	*pr;
-	struct msg_command	*data;
-	int			 fd, i;
+	int			 fd;
 	const char		*ttynam, *termname, *cwd, *reattach_env;
 	pid_t			 ppid;
 	enum msgtype		 msg;
 	struct termios		 tio, saved_tio;
-	size_t			 size;
 	char			**caps = NULL, *cause;
 	u_int			 ncaps = 0;
 	struct args_value	*values;
@@ -483,41 +573,24 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 		tcsetattr(STDIN_FILENO, TCSANOW, &tio);
 	}
 
-	/* Send identify messages. */
-	client_send_identify(ttynam, termname, caps, ncaps, cwd, feat);
-	tty_term_free_list(caps, ncaps);
-	proc_flush_peer(client_peer);
-
-	/* Send first command. */
-	if (msg == MSG_COMMAND) {
-		/* How big is the command? */
-		size = 0;
-		for (i = 0; i < argc; i++)
-			size += strlen(argv[i]) + 1;
-		if (size > MAX_IMSGSIZE - (sizeof *data)) {
-			fprintf(stderr, "command too long\n");
+	/*
+	 * On restart reattach, verify server instance identity BEFORE sending
+	 * stdin/stdout FDs, environment, or command, and keep all writes
+	 * non-blocking under client_reattach_timer.
+	 */
+	if (client_expect_set) {
+		client_pending_id_save(ttynam, termname, caps, ncaps, cwd, feat,
+		    msg, argc, argv);
+		client_send_restart_expect();
+		client_awaiting_restart_ack = 1;
+	} else {
+		client_send_identify(ttynam, termname, caps, ncaps, cwd, feat);
+		tty_term_free_list(caps, ncaps);
+		if (client_reattach_deadline == 0)
+			proc_flush_peer(client_peer);
+		if (client_send_initial_command(msg, argc, argv) != 0)
 			return (1);
-		}
-		data = xmalloc((sizeof *data) + size);
-
-		/* Prepare command for server. */
-		data->argc = argc;
-		if (cmd_pack_argv(argc, argv, (char *)(data + 1), size) != 0) {
-			fprintf(stderr, "command too long\n");
-			free(data);
-			return (1);
-		}
-		size += sizeof *data;
-
-		/* Send the command. */
-		if (proc_send(client_peer, msg, -1, data, size) != 0) {
-			fprintf(stderr, "failed to send command\n");
-			free(data);
-			return (1);
-		}
-		free(data);
-	} else if (msg == MSG_SHELL)
-		proc_send(client_peer, msg, -1, NULL, 0);
+	}
 
 	/* Start main loop (loops only on in-process fallback reattach). */
 	for (;;) {
@@ -536,11 +609,13 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 		proc_loop(client_proc, NULL);
 		if (event_initialized(&client_reattach_timer))
 			evtimer_del(&client_reattach_timer);
+		client_pending_id_clear();
+		client_awaiting_restart_ack = 0;
 
 		if (client_exittype != MSG_RESTARTING)
 			break;
 
-		/* Decision 1-A: execv into upgraded client binary if valid. */
+		/* Decision 1-A: fexecve/execv into upgraded client binary if valid. */
 		client_try_exec_reattach();
 
 		/* Fallback: in-process reconnect without starting a server. */
@@ -583,9 +658,6 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 		client_flags = (flags & ~CLIENT_STARTSERVER) |
 		    CLIENT_WRITE_ACK | CLIENT_CAP_RESTART_REATTACH |
 		    client_restart_flags;
-		client_send_identify(ttynam, termname, caps, ncaps, cwd, feat);
-		tty_term_free_list(caps, ncaps);
-		proc_flush_peer(client_peer);
 
 		{
 			char	*rargv[8];
@@ -603,15 +675,22 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 				rargv[rargc++] = (char *)"-f";
 				rargv[rargc++] = (char *)"ignore-size";
 			}
-			size = 0;
-			for (i = 0; i < rargc; i++)
-				size += strlen(rargv[i]) + 1;
-			data = xmalloc(sizeof *data + size);
-			data->argc = rargc;
-			cmd_pack_argv(rargc, rargv, (char *)(data + 1), size);
-			size += sizeof *data;
-			proc_send(client_peer, MSG_COMMAND, -1, data, size);
-			free(data);
+			if (client_expect_set) {
+				client_pending_id_save(ttynam, termname, caps,
+				    ncaps, cwd, feat, MSG_COMMAND, rargc,
+				    rargv);
+				client_send_restart_expect();
+				client_awaiting_restart_ack = 1;
+			} else {
+				client_send_identify(ttynam, termname, caps,
+				    ncaps, cwd, feat);
+				tty_term_free_list(caps, ncaps);
+				if (client_send_initial_command(MSG_COMMAND,
+				    rargc, rargv) != 0) {
+					client_exitval = 1;
+					break;
+				}
+			}
 		}
 	}
 
@@ -654,21 +733,32 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 	return (client_exitval);
 }
 
-/* Send identify messages to server. */
+/* Send only flags + instance expectation before delivering FDs/environ. */
 static void
-client_send_identify(const char *ttynam, const char *termname, char **caps,
+client_send_restart_expect(void)
+{
+	uint64_t			 flags = client_flags;
+	struct msg_restart_expect	 re;
+
+	proc_send(client_peer, MSG_IDENTIFY_LONGFLAGS, -1, &flags,
+	    sizeof flags);
+	memset(&re, 0, sizeof re);
+	re.instance_id = client_expect_instance;
+	re.expected_generation = client_expect_gen;
+	proc_send(client_peer, MSG_IDENTIFY_RESTART_EXPECT, -1, &re,
+	    sizeof re);
+}
+
+/* Send remaining identify messages after optional instance verification. */
+static void
+client_send_identify_rest(const char *ttynam, const char *termname, char **caps,
     u_int ncaps, const char *cwd, int feat)
 {
 	char	**ss;
 	size_t	  sslen;
 	int	  fd;
-	uint64_t  flags = client_flags;
 	pid_t	  pid;
 	u_int	  i;
-
-	proc_send(client_peer, MSG_IDENTIFY_LONGFLAGS, -1, &flags, sizeof flags);
-	proc_send(client_peer, MSG_IDENTIFY_LONGFLAGS, -1, &client_flags,
-	    sizeof client_flags);
 
 	proc_send(client_peer, MSG_IDENTIFY_TERM, -1, termname,
 	    strlen(termname) + 1);
@@ -707,40 +797,65 @@ client_send_identify(const char *ttynam, const char *termname, char **caps,
 		proc_send(client_peer, MSG_IDENTIFY_ENVIRON, -1, *ss, sslen);
 	}
 
-	if (client_expect_set) {
-		struct msg_restart_expect	re;
-
-		memset(&re, 0, sizeof re);
-		re.instance_id = client_expect_instance;
-		re.expected_generation = client_expect_gen;
-		proc_send(client_peer, MSG_IDENTIFY_RESTART_EXPECT, -1, &re,
-		    sizeof re);
-		client_expect_set = 0;
-	}
-
 	proc_send(client_peer, MSG_IDENTIFY_DONE, -1, NULL, 0);
 }
 
+/* Send identify messages to server (normal non-reattach path). */
+static void
+client_send_identify(const char *ttynam, const char *termname, char **caps,
+    u_int ncaps, const char *cwd, int feat)
+{
+	uint64_t	flags = client_flags;
+
+	proc_send(client_peer, MSG_IDENTIFY_LONGFLAGS, -1, &flags, sizeof flags);
+	proc_send(client_peer, MSG_IDENTIFY_LONGFLAGS, -1, &client_flags,
+	    sizeof client_flags);
+	client_send_identify_rest(ttynam, termname, caps, ncaps, cwd, feat);
+}
+
 /*
- * Trust check before execv'ing a binary path: require an absolute, regular,
- * executable, non-world-writable, non-setuid/setgid binary owned by either
- * the client's effective UID or root (UID 0).
+ * Open and validate a target binary FD before self-upgrade exec:
+ * require an absolute path, non-blocking O_RDONLY|O_CLOEXEC open, regular
+ * file on fstat(fd), not group/world-writable, not setuid/setgid, owned by
+ * our effective UID or root (0), and executable by us. Returning the pinned
+ * FD eliminates path re-resolution TOCTOU between stat() and fexecve().
  */
 static int
-client_target_trusted(const char *path)
+client_open_trusted_target(const char *path)
 {
 	struct stat	sb;
 	uid_t		euid = geteuid();
+	int		fd;
 
 	if (path == NULL || path[0] != '/')
-		return (0);
-	if (stat(path, &sb) != 0 || !S_ISREG(sb.st_mode))
-		return (0);
-	if ((sb.st_mode & (S_IWOTH|S_ISUID|S_ISGID)) != 0)
-		return (0);
-	if (sb.st_uid != euid && sb.st_uid != 0)
-		return (0);
-	return (access(path, X_OK) == 0);
+		return (-1);
+	fd = open(path, O_RDONLY|O_NONBLOCK|O_CLOEXEC);
+	if (fd == -1)
+		return (-1);
+	if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+		close(fd);
+		return (-1);
+	}
+	if ((sb.st_mode & (S_IWGRP|S_IWOTH|S_ISUID|S_ISGID)) != 0) {
+		close(fd);
+		return (-1);
+	}
+	if (sb.st_uid != euid && sb.st_uid != 0) {
+		close(fd);
+		return (-1);
+	}
+	if (sb.st_uid == euid) {
+		if (!(sb.st_mode & S_IXUSR)) {
+			close(fd);
+			return (-1);
+		}
+	} else {
+		if (!(sb.st_mode & S_IXOTH) && access(path, X_OK) != 0) {
+			close(fd);
+			return (-1);
+		}
+	}
+	return (fd);
 }
 
 /*
@@ -759,22 +874,27 @@ client_socket_same_uid(void)
 	return (sb.st_uid == geteuid());
 }
 
-/* Attempt to execv() into the replacement client binary for seamless reattach. */
+/* Attempt to fexecve()/execv() into the replacement client binary. */
 static void
 client_try_exec_reattach(void)
 {
-	const char	*target;
+	extern char	**environ;
+	const char	*target = NULL;
 	char		*argv[20];
 	char		 sidbuf[32], msbuf[32], idbuf[64];
-	int		 argc = 0;
+	int		 argc = 0, target_fd = -1;
 
-	if (client_restart_peer_same_uid && client_socket_same_uid() &&
-	    client_target_trusted(client_restart_target))
-		target = client_restart_target;
-	else if (client_target_trusted(restart_exec_default_binary_path()))
+	if (client_restart_peer_same_uid && client_socket_same_uid()) {
+		target_fd = client_open_trusted_target(client_restart_target);
+		if (target_fd != -1)
+			target = client_restart_target;
+	}
+	if (target_fd == -1) {
 		target = restart_exec_default_binary_path();
-	else
-		return;
+		target_fd = client_open_trusted_target(target);
+		if (target_fd == -1)
+			return;
+	}
 
 	xsnprintf(sidbuf, sizeof sidbuf, "$%u", client_restart_sid);
 	xsnprintf(msbuf, sizeof msbuf, "%u",
@@ -811,10 +931,10 @@ client_try_exec_reattach(void)
 	argv[argc] = NULL;
 
 	/*
-	 * Note: only close extra fds and reset signals right before execv;
-	 * if execv somehow fails we return cleanly and fall back in-process.
+	 * Note: only close extra fds and reset signals right before exec;
+	 * if fexecve/execv somehow fails we close target_fd and fall back.
 	 */
-	log_debug("%s: execv %s attach-session -t %s", __func__, target,
+	log_debug("%s: fexecve %s attach-session -t %s", __func__, target,
 	    sidbuf);
 	if (client_peer != NULL) {
 		proc_remove_peer(client_peer);
@@ -825,7 +945,14 @@ client_try_exec_reattach(void)
 	setblocking(STDOUT_FILENO, 1);
 	setblocking(STDERR_FILENO, 1);
 	log_close();
+#ifdef __linux__
+	fexecve(target_fd, argv, environ);
+	if (errno == ENOSYS)
+		execv(target, argv);
+#else
 	execv(target, argv);
+#endif
+	close(target_fd);
 	log_open("client");
 	proc_set_signals(client_proc, client_signal);
 }
@@ -986,6 +1113,20 @@ client_dispatch_wait(struct imsg *imsg)
 	data = imsg->data;
 	datalen = imsg->hdr.len - IMSG_HEADER_SIZE;
 
+	if (client_awaiting_restart_ack &&
+	    imsg->hdr.type != MSG_RESTART_ACK &&
+	    imsg->hdr.type != MSG_EXIT &&
+	    imsg->hdr.type != MSG_SHUTDOWN &&
+	    imsg->hdr.type != MSG_VERSION) {
+		client_exitreason = CLIENT_EXIT_MESSAGE_PROVIDED;
+		free(client_exitmessage);
+		client_exitmessage = xstrdup(
+		    "unverified server instance during reattach");
+		client_exitval = 1;
+		proc_exit(client_proc);
+		return;
+	}
+
 	switch (imsg->hdr.type) {
 	case MSG_EXIT:
 	case MSG_SHUTDOWN:
@@ -993,9 +1134,56 @@ client_dispatch_wait(struct imsg *imsg)
 		client_exitflag = 1;
 		client_exit();
 		break;
+	case MSG_RESTART_ACK: {
+		struct msg_restart_expect	ack;
+
+		if (!client_awaiting_restart_ack || datalen != sizeof ack) {
+			client_exitreason = CLIENT_EXIT_MESSAGE_PROVIDED;
+			free(client_exitmessage);
+			client_exitmessage = xstrdup(
+			    "invalid server restart ack during reattach");
+			client_exitval = 1;
+			proc_exit(client_proc);
+			break;
+		}
+		memcpy(&ack, data, sizeof ack);
+		if (ack.instance_id != client_expect_instance ||
+		    (client_expect_gen > 1 &&
+		    ack.expected_generation < client_expect_gen - 1)) {
+			client_exitreason = CLIENT_EXIT_MESSAGE_PROVIDED;
+			free(client_exitmessage);
+			client_exitmessage = xstrdup(
+			    "server instance mismatch during reattach");
+			client_exitval = 1;
+			proc_exit(client_proc);
+			break;
+		}
+		client_awaiting_restart_ack = 0;
+		client_expect_set = 0;
+		client_send_identify_rest(client_pending_id.ttynam,
+		    client_pending_id.termname, client_pending_id.caps,
+		    client_pending_id.ncaps, client_pending_id.cwd,
+		    client_pending_id.feat);
+		if (client_send_initial_command(client_pending_id.msg,
+		    client_pending_id.argc, client_pending_id.argv) != 0) {
+			client_exitval = 1;
+			proc_exit(client_proc);
+		}
+		client_pending_id_clear();
+		break;
+	}
 	case MSG_READY:
 		if (datalen != 0)
 			fatalx("bad MSG_READY size");
+		if (client_awaiting_restart_ack) {
+			client_exitreason = CLIENT_EXIT_MESSAGE_PROVIDED;
+			free(client_exitmessage);
+			client_exitmessage = xstrdup(
+			    "unverified server instance during reattach");
+			client_exitval = 1;
+			proc_exit(client_proc);
+			break;
+		}
 
 		if (event_initialized(&client_reattach_timer))
 			evtimer_del(&client_reattach_timer);
@@ -1124,8 +1312,12 @@ client_dispatch_attached(struct imsg *imsg)
 		client_restart_instance = mr.instance_id;
 		client_restart_flags = mr.reattach_flags;
 		client_restart_timeout_ms = mr.timeout_ms;
+#if defined(HAVE_GETPEEREID) || defined(HAVE_SO_PEERCRED) || defined(HAVE_GETPEERUCRED)
 		client_restart_peer_same_uid = (client_peer != NULL &&
 		    proc_get_peer_uid(client_peer) == geteuid());
+#else
+		client_restart_peer_same_uid = 0;
+#endif
 		free(client_restart_sname);
 		client_restart_sname = xstrdup(sname);
 		free(client_restart_target);

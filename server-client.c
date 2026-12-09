@@ -3058,7 +3058,7 @@ server_client_dispatch_identify(struct client *c, struct imsg *imsg)
 		log_debug("client %p IDENTIFY_TERMINFO %s", c, data);
 		break;
 	case MSG_IDENTIFY_RESTART_EXPECT: {
-		struct msg_restart_expect	re;
+		struct msg_restart_expect	re, ack;
 		uint64_t			cur_inst;
 		uint32_t			cur_gen;
 
@@ -3082,6 +3082,12 @@ server_client_dispatch_identify(struct client *c, struct imsg *imsg)
 			c->exit_type = CLIENT_EXIT_RETURN;
 			c->retval = 1;
 			c->flags |= CLIENT_EXIT;
+		} else {
+			memset(&ack, 0, sizeof ack);
+			ack.instance_id = cur_inst;
+			ack.expected_generation = cur_gen;
+			proc_send(c->peer, MSG_RESTART_ACK, -1, &ack,
+			    sizeof ack);
 		}
 		log_debug("client %p IDENTIFY_RESTART_EXPECT inst=%llx/%llx "
 		    "gen=%u/%u", c, (unsigned long long)re.instance_id,

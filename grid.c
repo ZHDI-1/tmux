@@ -3124,6 +3124,7 @@ grid_builder_padding(struct grid_line_builder *b,
 			dst[k] = tpl;
 	} else {
 		struct grid_extd_entry	*ext, tpl;
+		utf8_char		 uc;
 		u_char			 ext_flags = (st->flags &
 					     ~GRID_FLAG_CLEARED) |
 					     GRID_FLAG_PADDING;
@@ -3131,7 +3132,8 @@ grid_builder_padding(struct grid_line_builder *b,
 
 		grid_builder_ensure_ext(b, idx + n);
 		ext = b->ext_buf;
-		tpl.data = 0;
+		utf8_from_data(&grid_padding_cell.data, &uc);
+		tpl.data = uc;
 		tpl.attr = st->attr;
 		tpl.flags = ext_flags;
 		tpl.fg = st->fg;

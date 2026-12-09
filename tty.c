@@ -566,6 +566,17 @@ tty_stop_tty(struct tty *tty)
 }
 
 void
+tty_quiesce_input(struct tty *tty)
+{
+	if (event_initialized(&tty->key_timer))
+		evtimer_del(&tty->key_timer);
+	if (event_initialized(&tty->timer))
+		evtimer_del(&tty->timer);
+	if (event_initialized(&tty->event_in))
+		event_del(&tty->event_in);
+}
+
+void
 tty_close(struct tty *tty)
 {
 	if (event_initialized(&tty->key_timer))

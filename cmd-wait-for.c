@@ -578,7 +578,7 @@ cmd_wait_for_restore_state(const char *name, int locked, int woken)
 {
 	struct wait_channel	*wc, find;
 
-	if (name == NULL || *name == '\0' || (!locked && !woken))
+	if (name == NULL || (!locked && !woken))
 		return;
 	find.name = name;
 	wc = RB_FIND(wait_channels, &wait_channels, &find);

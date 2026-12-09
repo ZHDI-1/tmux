@@ -144,6 +144,8 @@ int		 ckpt_get_blob(struct ckpt_reader *, u_char **, size_t *,
 		     size_t, char **);
 int		 ckpt_skip_blob(struct ckpt_reader *, size_t *, size_t,
 		     char **);
+int		 ckpt_reader_charge_alloc(struct ckpt_reader *, size_t,
+		     char **);
 
 /* Section registry API. */
 void		 restart_sections_init(void);

@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "tmux.h"
 #include "pane-runtime.h"
@@ -336,9 +337,34 @@ restart_staging_validate(struct restart_staging *st,
 	memset(&img_map, 0, sizeof img_map);
 #endif
 
-	if (!st->has_fdmn || !st->has_glob) {
-		xasprintf(cause, "checkpoint missing required FDMN or GLOB");
+	if (!st->has_fdmn || !st->has_glob || !st->has_wait || !st->has_keys ||
+	    !st->has_hook || !st->has_past || !st->has_sess || !st->has_wind ||
+	    !st->has_layt || !st->has_term || !st->has_pane || !st->has_grid ||
+	    !st->has_pdio || !st->has_inpt) {
+		xasprintf(cause, "checkpoint missing required V1 CRITICAL section");
 		goto out;
+	}
+
+	/* 0. WAIT channels: reject duplicate channel names (empty name is legal). */
+	if (st->wait_channel_count > 1) {
+		const char	**wnames;
+
+		wnames = xcalloc(st->wait_channel_count, sizeof *wnames);
+		for (i = 0; i < st->wait_channel_count; i++)
+			wnames[i] = st->wait_channels[i].name != NULL ?
+			    st->wait_channels[i].name : "";
+		qsort(wnames, st->wait_channel_count, sizeof *wnames,
+		    str_ptr_cmp);
+		for (i = 1; i < st->wait_channel_count; i++) {
+			if (strcmp(wnames[i - 1], wnames[i]) == 0) {
+				xasprintf(cause,
+				    "duplicate WAIT channel '%s' in ckpt",
+				    wnames[i]);
+				free(wnames);
+				goto out;
+			}
+		}
+		free(wnames);
 	}
 
 	/* 1. Sessions: unique IDs and unique names in O(N log N). */
@@ -430,6 +456,16 @@ restart_staging_validate(struct restart_staging *st,
 			    t->term_id);
 			goto out;
 		}
+		if (t->primary_sy != 0 &&
+		    (t->rupper > t->rlower || t->rlower >= t->primary_sy ||
+		    t->cy >= t->primary_sy)) {
+			xasprintf(cause,
+			    "term %u cursor/scroll region out of primary GRID "
+			    "bounds (%u..%u, cy=%u, sy=%u)",
+			    t->term_id, t->rupper, t->rlower, t->cy,
+			    t->primary_sy);
+			goto out;
+		}
 		if (t->has_alt_screen && (!t->has_alt_grid ||
 		    (!validate_only && t->alt_grid == NULL))) {
 			xasprintf(cause, "term %u missing alternate GRID",
@@ -511,6 +547,42 @@ restart_staging_validate(struct restart_staging *st,
 		}
 		u32_idx_free(&ord_map);
 
+		/* Validate z_index has no duplicates and belongs to this window. */
+		memset(&ord_map, 0, sizeof ord_map);
+		u32_idx_init(&ord_map, sw->z_index_count);
+		for (j = 0; j < sw->z_index_count; j++) {
+			u_int	pid = sw->z_index[j];
+
+			if (u32_idx_insert(&ord_map, pid, j) != 0) {
+				u32_idx_free(&ord_map);
+				xasprintf(cause,
+				    "window @%u has duplicate pane %%%u in "
+				    "z_index", sw->id, pid);
+				goto out;
+			}
+			if (!u32_idx_find(&pane_map, pid, &pidx) ||
+			    st->panes[pidx].window_id != sw->id) {
+				u32_idx_free(&ord_map);
+				xasprintf(cause,
+				    "window @%u z_index references invalid "
+				    "pane %%%u", sw->id, pid);
+				goto out;
+			}
+		}
+		u32_idx_free(&ord_map);
+
+		for (j = 0; j < sw->last_panes_count; j++) {
+			u_int	pid = sw->last_panes[j];
+
+			if (!u32_idx_find(&pane_map, pid, &pidx) ||
+			    st->panes[pidx].window_id != sw->id) {
+				xasprintf(cause,
+				    "window @%u last_panes references invalid "
+				    "pane %%%u", sw->id, pid);
+				goto out;
+			}
+		}
+
 		if (sw->has_active && (!u32_idx_find(&pane_map,
 		    sw->active_pane_id, &pidx) ||
 		    st->panes[pidx].window_id != sw->id)) {
@@ -590,7 +662,7 @@ restart_staging_validate(struct restart_staging *st,
 				goto out;
 			}
 			if (fstat(st->fds[i].fd, &sb) != 0 ||
-			    !S_ISCHR(sb.st_mode)) {
+			    !S_ISCHR(sb.st_mode) || !isatty(st->fds[i].fd)) {
 				xasprintf(cause,
 				    "inherited fd %d for term %u is not a TTY",
 				    st->fds[i].fd, st->fds[i].term_id);
@@ -615,6 +687,47 @@ restart_staging_validate(struct restart_staging *st,
 	/* 8. Validate key bindings parse cleanly in target binary. */
 	if (validate_key_bindings_parse(st, cause) != 0)
 		goto out;
+
+	/* 8b. Validate HOOK monitor owner and target session references. */
+	for (i = 0; i < st->hook_monitor_count; i++) {
+		const struct stg_hook_monitor	*hm = &st->hook_monitors[i];
+
+		switch (hm->scope) {
+		case RESTART_HOOK_SCOPE_SESSION:
+			if (!u32_idx_find(&sess_map, hm->owner_id, NULL)) {
+				xasprintf(cause,
+				    "HOOK monitor references unknown session "
+				    "$%u", hm->owner_id);
+				goto out;
+			}
+			break;
+		case RESTART_HOOK_SCOPE_WINDOW:
+			if (!u32_idx_find(&win_map, hm->owner_id, NULL)) {
+				xasprintf(cause,
+				    "HOOK monitor references unknown window "
+				    "@%u", hm->owner_id);
+				goto out;
+			}
+			break;
+		case RESTART_HOOK_SCOPE_PANE:
+			if (!u32_idx_find(&pane_map, hm->owner_id, NULL)) {
+				xasprintf(cause,
+				    "HOOK monitor references unknown pane %%%u",
+				    hm->owner_id);
+				goto out;
+			}
+			break;
+		default:
+			break;
+		}
+		if (hm->has_target_session &&
+		    !u32_idx_find(&sess_map, hm->target_session_id, NULL)) {
+			xasprintf(cause,
+			    "HOOK monitor references unknown target session $%u",
+			    hm->target_session_id);
+			goto out;
+		}
+	}
 
 	/* 9. Validate OS66 references. */
 	for (i = 0; i < st->osc66_count; i++) {
@@ -696,6 +809,10 @@ restart_staging_validate(struct restart_staging *st,
 	for (i = 0; i < st->kitty_map_count; i++) {
 		const struct stg_kitty_map	*km = &st->kitty_maps[i];
 
+		if (km->kitty_id == 0) {
+			xasprintf(cause, "KITY entry has invalid kitty_id 0");
+			goto out;
+		}
 		if (!u32_idx_find(&term_map, km->term_id, NULL)) {
 			xasprintf(cause, "KITY references unknown term %u",
 			    km->term_id);
@@ -706,7 +823,21 @@ restart_staging_validate(struct restart_staging *st,
 			    km->image_id);
 			goto out;
 		}
+		for (j = i + 1; j < st->kitty_map_count; j++) {
+			if (st->kitty_maps[j].term_id == km->term_id &&
+			    st->kitty_maps[j].kitty_id == km->kitty_id) {
+				xasprintf(cause,
+				    "duplicate KITY id %u on term %u",
+				    km->kitty_id, km->term_id);
+				goto out;
+			}
+		}
 		for (j = 0; j < km->placement_count; j++) {
+			if (km->placements[j].kitty_id == 0) {
+				xasprintf(cause,
+				    "KITY placement has invalid id 0");
+				goto out;
+			}
 			if (!u32_idx_find(&img_map, km->placements[j].image_id,
 			    NULL)) {
 				xasprintf(cause,
@@ -831,6 +962,10 @@ restore_hook_monitors(const struct restart_staging *st)
 		}
 		if (oo == NULL)
 			continue;
+		if (s == NULL && hm->has_target_session)
+			s = session_find_by_id(hm->target_session_id);
+		if (s != NULL && fs.s == NULL)
+			fs.s = s;
 		hooks_monitor_add(NULL, oo, hm->name,
 		    (enum monitor_type)hm->type, hm->id, hm->format, hm->flags,
 		    &fs, s);
@@ -854,6 +989,25 @@ restart_staging_publish(struct restart_staging *st,
 	    !RB_EMPTY(&all_window_panes)) {
 		xasprintf(cause, "restart restore requires an empty server");
 		return (-1);
+	}
+
+	/*
+	 * Pre-claim all inherited PTY FDs BEFORE mutating any global server
+	 * tables so publish never partially mutates globals on FD claim failure.
+	 */
+	for (i = 0; i < st->term_count; i++) {
+		struct stg_term	*t = &st->terms[i];
+
+		t->claimed_fd = -1;
+		t->restored_wp = NULL;
+		if (!t->is_live)
+			continue;
+		if (tr->claim_fd(act, t->term_id, t->pid, &t->claimed_fd) != 0) {
+			xasprintf(cause,
+			    "failed to claim fd for term %u (pid %lld)",
+			    t->term_id, (long long)t->pid);
+			return (-1);
+		}
 	}
 
 	/* 1. Globals: instance ID, options + derived caches, clean environ. */
@@ -939,13 +1093,13 @@ restart_staging_publish(struct restart_staging *st,
 		w->sb = options_get_number(w->options, "pane-scrollbars");
 		w->sb_pos = options_get_number(w->options,
 		    "pane-scrollbars-position");
+		window_set_fill_cells(w);
 
 		/* Create panes in exact preserved w->panes order. */
 		for (j = 0; j < sw->pane_order_count; j++) {
 			struct stg_pane	*sp;
 			struct stg_term	*t;
 			struct screen	*s;
-			int		 fd = -1;
 
 			sp = find_stg_pane(st, sw->pane_order[j]);
 			if (sp == NULL)
@@ -1083,16 +1237,11 @@ restart_staging_publish(struct restart_staging *st,
 			    t->input_blob, t->input_blob_len, cause) != 0)
 				return (-1);
 
-			/* Claim inherited PTY fd for live terminals. */
+			/* Attach pre-claimed inherited PTY fd for live terminals. */
+			t->restored_wp = wp;
 			if (t->is_live) {
-				if (tr->claim_fd(act, t->term_id, t->pid,
-				    &fd) != 0) {
-					xasprintf(cause,
-					    "failed to claim fd for %%%u",
-					    wp->id);
-					return (-1);
-				}
-				wp->fd = fd;
+				wp->fd = t->claimed_fd;
+				t->claimed_fd = -1;
 			}
 		}
 
@@ -1248,7 +1397,7 @@ restart_staging_publish(struct restart_staging *st,
 
 		if (!t->is_live)
 			continue;
-		wp = window_pane_find_by_id(t->term_id);
+		wp = t->restored_wp;
 		if (wp == NULL)
 			continue;
 		if (rt->attach_restored_pane(wp, &t->pending_io, cause) != 0)

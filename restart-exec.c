@@ -54,10 +54,12 @@ static char			*restart_startup_handoff;
 /* Pinned target binary FD opened during preflight, moved into armed state. */
 static int			 restart_probed_bin_fd = -1;
 static char			*restart_probed_path;
+static struct stat		 restart_probed_sb;
 
 static int			 restart_armed;
 static char			*restart_armed_path;
 static int			 restart_armed_bin_fd = -1;
+static struct stat		 restart_armed_sb;
 static int			 restart_armed_ckpt_fd = -1;
 static struct restart_fd_entry	*restart_armed_fds;
 static size_t			 restart_armed_fd_count;
@@ -124,13 +126,12 @@ restart_exec_consume_startup_env(int argc, char **argv)
 	/*
 	 * Extract and remove internal live-upgrade control variables before
 	 * tmux copies environ into global_environ, so no post-upgrade pane or
-	 * job can ever inherit them. Restrict activation to their explicit
-	 * internal invocation roles.
+	 * job can ever inherit them. Restrict activation strictly to their
+	 * explicit internal invocation roles (never plain 0-arg `tmux`).
 	 */
-	if (argc == 1 ||
-	    (argc == 4 && strcmp(argv[1], "-S") == 0 &&
+	if (argc == 4 && strcmp(argv[1], "-S") == 0 &&
 	    strcmp(argv[2], "/dev/null") == 0 &&
-	    strcmp(argv[3], "has-session") == 0))
+	    strcmp(argv[3], "has-session") == 0)
 		is_probe_argv = 1;
 
 	v = getenv(RESTART_ENV_CHECK);
@@ -225,19 +226,42 @@ restart_close_probed(void)
 	}
 	free(restart_probed_path);
 	restart_probed_path = NULL;
+	memset(&restart_probed_sb, 0, sizeof restart_probed_sb);
+}
+
+static int
+restart_stat_unchanged(const struct stat *a, const struct stat *b)
+{
+	if (a->st_dev != b->st_dev || a->st_ino != b->st_ino ||
+	    a->st_size != b->st_size)
+		return (0);
+#if defined(__linux__) || defined(__OpenBSD__) || defined(__FreeBSD__) || \
+    defined(__NetBSD__)
+	if (a->st_mtim.tv_sec != b->st_mtim.tv_sec ||
+	    a->st_mtim.tv_nsec != b->st_mtim.tv_nsec ||
+	    a->st_ctim.tv_sec != b->st_ctim.tv_sec ||
+	    a->st_ctim.tv_nsec != b->st_ctim.tv_nsec)
+		return (0);
+#else
+	if (a->st_mtime != b->st_mtime || a->st_ctime != b->st_ctime)
+		return (0);
+#endif
+	return (1);
 }
 
 static int
 restart_open_verified_binary(const char *target_path, int *out_fd,
-    char **out_resolved, char **cause)
+    char **out_resolved, struct stat *out_sb, char **cause)
 {
 	char		 resolved[PATH_MAX];
 	struct stat	 sb;
-	int		 fd;
+	int		 fd, dupfd;
 
 	*out_fd = -1;
 	if (out_resolved != NULL)
 		*out_resolved = NULL;
+	if (out_sb != NULL)
+		memset(out_sb, 0, sizeof *out_sb);
 
 	if (target_path == NULL || *target_path == '\0') {
 		xasprintf(cause, "no target binary path for restart");
@@ -248,7 +272,11 @@ restart_open_verified_binary(const char *target_path, int *out_fd,
 		    target_path, strerror(errno));
 		return (-1);
 	}
-	fd = open(resolved, O_RDONLY|O_CLOEXEC);
+	/*
+	 * Open non-blocking so a FIFO without a writer can NEVER stall the
+	 * server main thread before fstat() rejects non-regular files.
+	 */
+	fd = open(resolved, O_RDONLY|O_NONBLOCK|O_CLOEXEC);
 	if (fd == -1) {
 		xasprintf(cause, "cannot open restart target %s: %s",
 		    resolved, strerror(errno));
@@ -273,9 +301,23 @@ restart_open_verified_binary(const char *target_path, int *out_fd,
 		close(fd);
 		return (-1);
 	}
+	/* Keep pinned binary FD >= 4 so probe can dup2(bin_fd, 3) + closefrom(4). */
+	if (fd < 4) {
+		dupfd = fcntl(fd, F_DUPFD_CLOEXEC, 4);
+		if (dupfd == -1) {
+			xasprintf(cause, "cannot dup restart target fd: %s",
+			    strerror(errno));
+			close(fd);
+			return (-1);
+		}
+		close(fd);
+		fd = dupfd;
+	}
 	*out_fd = fd;
 	if (out_resolved != NULL)
 		*out_resolved = xstrdup(resolved);
+	if (out_sb != NULL)
+		*out_sb = sb;
 	return (0);
 }
 
@@ -385,7 +427,8 @@ restart_exec_check_target(const char *target_path, char **cause)
 {
 	int	fd = -1;
 
-	if (restart_open_verified_binary(target_path, &fd, NULL, cause) != 0)
+	if (restart_open_verified_binary(target_path, &fd, NULL, NULL,
+	    cause) != 0)
 		return (-1);
 	close(fd);
 	return (0);
@@ -394,8 +437,9 @@ restart_exec_check_target(const char *target_path, char **cause)
 static int
 restart_exec_checkpoint_create(int *out_fd, char **cause)
 {
-	char	*path;
-	int	 fd, dupfd, saved_errno = EINVAL;
+	char		*path;
+	struct stat	 sb;
+	int		 fd, dupfd, saved_errno = EINVAL;
 
 	*out_fd = -1;
 
@@ -406,8 +450,9 @@ restart_exec_checkpoint_create(int *out_fd, char **cause)
 		if (fd != -1) {
 			if (fchmod(fd, 0600) != 0 ||
 			    unlink(path) != 0 ||
+			    fstat(fd, &sb) != 0 || sb.st_nlink != 0 ||
 			    fcntl(fd, F_SETFD, FD_CLOEXEC) == -1) {
-				saved_errno = errno;
+				saved_errno = errno != 0 ? errno : EPERM;
 				unlink(path);
 				close(fd);
 				free(path);
@@ -518,6 +563,7 @@ restart_exec_probe_target(const char *target_path, int checkpoint_fd,
 	int				 outpipe[2] = { -1, -1 };
 	int				 errpipe[2] = { -1, -1 };
 	int				 bin_fd = -1;
+	struct stat			 bin_sb;
 	char				*resolved_path = NULL;
 	const char			*spawn_path;
 #ifdef __linux__
@@ -546,7 +592,7 @@ restart_exec_probe_target(const char *target_path, int checkpoint_fd,
 		return (-1);
 	}
 	if (restart_open_verified_binary(target_path, &bin_fd, &resolved_path,
-	    cause) != 0)
+	    &bin_sb, cause) != 0)
 		return (-1);
 
 	if (pipe(outpipe) != 0 || pipe(errpipe) != 0) {
@@ -606,29 +652,16 @@ restart_exec_probe_target(const char *target_path, int checkpoint_fd,
 		err = posix_spawn_file_actions_addclosefrom_np(&actions,
 		    STDERR_FILENO + 1);
 #endif
+	/*
+	 * Execute the exact pinned inode via /proc/self/fd/3 when available so
+	 * the probed image matches final fexecve(), while STILL closing all
+	 * other server FDs (>= 4) via addclosefrom_np(4).
+	 */
 	spawn_path = resolved_path;
 #ifdef __linux__
-	/*
-	 * Execute the exact pinned inode via /proc/self/fd/<bin_fd> when
-	 * available so the probed image is guaranteed identical to the final
-	 * fexecve() image. Note addclosefrom_np runs in the child before exec,
-	 * so if we use /proc/self/fd we must NOT close bin_fd before exec;
-	 * bin_fd already has O_CLOEXEC so the kernel closes it after exec.
-	 */
 	if (err == 0) {
 		xsnprintf(fdpath, sizeof fdpath, "/proc/self/fd/%d", bin_fd);
-		if (access(fdpath, X_OK) == 0)
-			spawn_path = fdpath;
-	}
-#endif
-	if (err == 0) {
-#if defined(__linux__) && defined(HAVE_POSIX_SPAWN_FILE_ACTIONS_ADDCLOSEFROM_NP)
-		if (spawn_path == fdpath) {
-			/*
-			 * Rebuild actions without addclosefrom_np closing
-			 * bin_fd; all server FDs have FD_CLOEXEC except
-			 * stdin/stdout/stderr which we dup2'd above.
-			 */
+		if (access(fdpath, X_OK) == 0) {
 			posix_spawn_file_actions_destroy(&actions);
 			err = posix_spawn_file_actions_init(&actions);
 			if (err == 0)
@@ -640,12 +673,22 @@ restart_exec_probe_target(const char *target_path, int checkpoint_fd,
 			if (err == 0)
 				err = posix_spawn_file_actions_adddup2(&actions,
 				    errpipe[1], STDERR_FILENO);
-		}
+			if (err == 0)
+				err = posix_spawn_file_actions_adddup2(&actions,
+				    bin_fd, 3);
+#ifdef HAVE_POSIX_SPAWN_FILE_ACTIONS_ADDCLOSEFROM_NP
+			if (err == 0)
+				err = posix_spawn_file_actions_addclosefrom_np(
+				    &actions, 4);
 #endif
-		if (err == 0)
-			err = posix_spawn(&pid, spawn_path, &actions, &attr,
-			    argv, envp);
+			xsnprintf(fdpath, sizeof fdpath, "/proc/self/fd/3");
+			spawn_path = fdpath;
+		}
 	}
+#endif
+	if (err == 0)
+		err = posix_spawn(&pid, spawn_path, &actions, &attr, argv,
+		    envp);
 
 	posix_spawn_file_actions_destroy(&actions);
 	posix_spawnattr_destroy(&attr);
@@ -754,11 +797,12 @@ restart_exec_probe_target(const char *target_path, int checkpoint_fd,
 				    "cannot rewind checkpoint after probe: %s",
 				    strerror(errno));
 			} else {
-				/* Pin verified image FD for arm()/fexecve(). */
+				/* Pin verified image FD & stat for arm()/fexecve(). */
 				restart_probed_bin_fd = bin_fd;
 				bin_fd = -1;
 				restart_probed_path = resolved_path;
 				resolved_path = NULL;
+				restart_probed_sb = bin_sb;
 				rc = 0;
 			}
 		} else {
@@ -793,6 +837,18 @@ out_pipe:
 	return (rc);
 }
 
+static int	 restart_armed_listen_fd = -1;
+static int	 restart_armed_listen_dup;
+
+static int
+restart_int_cmp(const void *a, const void *b)
+{
+	int	ia = *(const int *)a;
+	int	ib = *(const int *)b;
+
+	return ((ia > ib) - (ia < ib));
+}
+
 static void
 restart_exec_disarm(void)
 {
@@ -804,10 +860,15 @@ restart_exec_disarm(void)
 		close(restart_armed_bin_fd);
 		restart_armed_bin_fd = -1;
 	}
+	memset(&restart_armed_sb, 0, sizeof restart_armed_sb);
 	if (restart_armed_ckpt_fd != -1) {
 		close(restart_armed_ckpt_fd);
 		restart_armed_ckpt_fd = -1;
 	}
+	if (restart_armed_listen_dup && restart_armed_listen_fd != -1)
+		close(restart_armed_listen_fd);
+	restart_armed_listen_fd = -1;
+	restart_armed_listen_dup = 0;
 	free(restart_armed_fds);
 	restart_armed_fds = NULL;
 	restart_armed_fd_count = 0;
@@ -815,19 +876,25 @@ restart_exec_disarm(void)
 }
 
 static int
-restart_exec_arm(const char *target_path, int checkpoint_fd,
+restart_exec_arm(const char *target_path, int listen_fd, int checkpoint_fd,
     const struct restart_fd_entry *fds, size_t count, uint32_t generation,
     char **cause)
 {
-	int	dupfd, bin_fd = -1;
-	char	*rpath = NULL;
-	size_t	i, j;
+	int		 dupfd = -1, bin_fd = -1, use_lfd = listen_fd;
+	int		 ldup = 0, sock_listen = 0;
+	int		*fd_sorted = NULL;
+	char		*rpath = NULL;
+	struct stat	 bin_sb, sb;
+	socklen_t	 optlen = sizeof sock_listen;
+	size_t		 i;
 
-	/* Consume pinned binary FD from probe_target before disarming. */
+	/* Consume pinned binary FD & stat from probe_target before disarming. */
 	bin_fd = restart_probed_bin_fd;
 	restart_probed_bin_fd = -1;
 	rpath = restart_probed_path;
 	restart_probed_path = NULL;
+	bin_sb = restart_probed_sb;
+	memset(&restart_probed_sb, 0, sizeof restart_probed_sb);
 
 	restart_exec_disarm();
 
@@ -836,8 +903,27 @@ restart_exec_arm(const char *target_path, int checkpoint_fd,
 			close(bin_fd);
 		free(rpath);
 		if (restart_open_verified_binary(target_path, &bin_fd, &rpath,
-		    cause) != 0)
+		    &bin_sb, cause) != 0)
 			return (-1);
+	}
+
+	/* Verify and normalize listening socket >= 3 BEFORE commit! */
+	if (listen_fd < 0 || fcntl(listen_fd, F_GETFD) == -1 ||
+	    fstat(listen_fd, &sb) != 0 || !S_ISSOCK(sb.st_mode) ||
+	    getsockopt(listen_fd, SOL_SOCKET, SO_ACCEPTCONN, &sock_listen,
+	    &optlen) != 0 || !sock_listen) {
+		xasprintf(cause, "server listen fd %d is not a listening socket",
+		    listen_fd);
+		goto fail;
+	}
+	if (use_lfd < 3) {
+		use_lfd = fcntl(listen_fd, F_DUPFD_CLOEXEC, 3);
+		if (use_lfd == -1) {
+			xasprintf(cause, "cannot normalize listen fd >= 3: %s",
+			    strerror(errno));
+			goto fail;
+		}
+		ldup = 1;
 	}
 
 	/* Normalize checkpoint FD strictly >= 3 with CLOEXEC. */
@@ -845,37 +931,49 @@ restart_exec_arm(const char *target_path, int checkpoint_fd,
 	if (dupfd == -1) {
 		xasprintf(cause, "cannot dup checkpoint fd >= 3: %s",
 		    strerror(errno));
-		close(bin_fd);
-		free(rpath);
-		return (-1);
+		goto fail;
+	}
+	if (dupfd == use_lfd) {
+		xasprintf(cause, "checkpoint fd collides with listen fd %d",
+		    use_lfd);
+		goto fail;
 	}
 
-	/* Verify every PTY FD is >= 3, open, and distinct from checkpoint & peers. */
+	/*
+	 * Verify every PTY FD is >= 3, distinct from listen/checkpoint/peers
+	 * (in O(N log N)), open, and a real TTY character device BEFORE commit.
+	 */
+	if (count != 0)
+		fd_sorted = xcalloc(count, sizeof *fd_sorted);
 	for (i = 0; i < count; i++) {
 		if (fds[i].fd < 3 || fds[i].fd == dupfd ||
-		    fcntl(fds[i].fd, F_GETFD) == -1) {
-			xasprintf(cause, "invalid pane fd %d for term %%%u",
+		    fds[i].fd == use_lfd || fcntl(fds[i].fd, F_GETFD) == -1 ||
+		    fstat(fds[i].fd, &sb) != 0 || !S_ISCHR(sb.st_mode) ||
+		    !isatty(fds[i].fd)) {
+			xasprintf(cause, "invalid pane TTY fd %d for term %%%u",
 			    fds[i].fd, fds[i].term_id);
-			close(dupfd);
-			close(bin_fd);
-			free(rpath);
-			return (-1);
+			goto fail;
 		}
-		for (j = i + 1; j < count; j++) {
-			if (fds[i].fd == fds[j].fd) {
+		fd_sorted[i] = fds[i].fd;
+	}
+	if (count > 1) {
+		qsort(fd_sorted, count, sizeof *fd_sorted, restart_int_cmp);
+		for (i = 1; i < count; i++) {
+			if (fd_sorted[i] == fd_sorted[i - 1]) {
 				xasprintf(cause, "duplicate pane fd %d",
-				    fds[i].fd);
-				close(dupfd);
-				close(bin_fd);
-				free(rpath);
-				return (-1);
+				    fd_sorted[i]);
+				goto fail;
 			}
 		}
 	}
+	free(fd_sorted);
 
 	restart_armed_path = rpath;
 	restart_armed_bin_fd = bin_fd;
+	restart_armed_sb = bin_sb;
 	restart_armed_ckpt_fd = dupfd;
+	restart_armed_listen_fd = use_lfd;
+	restart_armed_listen_dup = ldup;
 	if (count != 0) {
 		restart_armed_fds = xcalloc(count, sizeof *fds);
 		memcpy(restart_armed_fds, fds, count * sizeof *fds);
@@ -884,6 +982,17 @@ restart_exec_arm(const char *target_path, int checkpoint_fd,
 	restart_armed_generation = generation;
 	restart_armed = 1;
 	return (0);
+
+fail:
+	free(fd_sorted);
+	if (dupfd != -1)
+		close(dupfd);
+	if (ldup && use_lfd != -1)
+		close(use_lfd);
+	if (bin_fd != -1)
+		close(bin_fd);
+	free(rpath);
+	return (-1);
 }
 
 static int
@@ -908,38 +1017,43 @@ restart_exec_handoff(int listen_fd, char **cause)
 	char		*handoff = NULL, *argv0 = NULL;
 	char		*argv[RESTART_EXEC_MAXARGV];
 	int		*saved_flags = NULL;
-	int		 listen_saved = 0, use_lfd = listen_fd, dup_lfd = -1;
+	int		 listen_saved = 0, use_lfd;
 	int		 i, argc = 0, loglvl, saved_errno = 0;
+	struct stat	 cur_sb;
 	size_t		 k, cleared = 0;
 
 	if (!restart_armed) {
 		xasprintf(cause, "no restart is armed");
 		return (-1);
 	}
+	use_lfd = restart_armed_listen_fd >= 3 ? restart_armed_listen_fd :
+	    listen_fd;
 	if (lseek(restart_armed_ckpt_fd, 0, SEEK_SET) == -1) {
 		xasprintf(cause, "cannot rewind checkpoint before exec: %s",
 		    strerror(errno));
+		restart_exec_disarm();
 		return (-1);
 	}
 
-	/* Ensure listen_fd >= 3 and distinct from checkpoint & PTY FDs. */
-	if (use_lfd < 3 || use_lfd == restart_armed_ckpt_fd) {
-		dup_lfd = fcntl(listen_fd, F_DUPFD_CLOEXEC, 3);
-		if (dup_lfd == -1) {
-			xasprintf(cause, "cannot normalize listen fd: %s",
-			    strerror(errno));
+	/*
+	 * Verify the pinned target binary was NOT modified in place between
+	 * preflight probe and final exec.
+	 */
+	if (restart_armed_bin_fd != -1) {
+		if (fstat(restart_armed_bin_fd, &cur_sb) != 0 ||
+		    !restart_stat_unchanged(&cur_sb, &restart_armed_sb)) {
+			xasprintf(cause,
+			    "restart target %s changed between probe and exec",
+			    restart_armed_path != NULL ? restart_armed_path : "");
+			restart_exec_disarm();
 			return (-1);
 		}
-		use_lfd = dup_lfd;
 	}
-	for (k = 0; k < restart_armed_fd_count; k++) {
-		if (restart_armed_fds[k].fd == use_lfd) {
-			xasprintf(cause, "listen fd %d collides with pane fd",
-			    use_lfd);
-			if (dup_lfd != -1)
-				close(dup_lfd);
-			return (-1);
-		}
+
+	if (use_lfd < 3 || use_lfd == restart_armed_ckpt_fd) {
+		xasprintf(cause, "invalid normalized listen fd %d", use_lfd);
+		restart_exec_disarm();
+		return (-1);
 	}
 
 	if (restart_armed_fd_count != 0)
@@ -1021,8 +1135,6 @@ fail_partial:
 	for (k = 0; k < cleared; k++)
 		fcntl(restart_armed_fds[k].fd, F_SETFD, saved_flags[k]);
 fail_cloexec:
-	if (dup_lfd != -1)
-		close(dup_lfd);
 	free(saved_flags);
 	xasprintf(cause, "exec %s failed: %s", argv0 != NULL ? argv0 :
 	    (restart_armed_path != NULL ? restart_armed_path : ""),
@@ -1049,9 +1161,10 @@ restart_exec_claim_fd(struct restart_activation *act, uint32_t term_id,
 			if (fd < 3 || fd == act->listen_fd ||
 			    fd == act->state_fd ||
 			    fcntl(fd, F_GETFD) == -1 ||
-			    fstat(fd, &sb) != 0 || !S_ISCHR(sb.st_mode))
+			    fstat(fd, &sb) != 0 || !S_ISCHR(sb.st_mode) ||
+			    !isatty(fd) ||
+			    fcntl(fd, F_SETFD, FD_CLOEXEC) == -1)
 				return (-1);
-			fcntl(fd, F_SETFD, FD_CLOEXEC);
 			act->fds[i].claimed = 1;
 			*out_fd = fd;
 			return (0);

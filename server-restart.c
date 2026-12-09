@@ -52,6 +52,7 @@ struct server_restart_state {
 	struct event			 drain_timer;
 	struct event			 grace_timer;
 	int				 in_grace;
+	int				 abort_exit;
 };
 
 static struct server_restart_state	 restart_state;
@@ -110,6 +111,24 @@ void
 server_restart_mark_sigchld_pending(void)
 {
 	restart_state.sigchld_pending = 1;
+}
+
+void
+server_restart_request_abort_exit(void)
+{
+	struct client	*c, *c1;
+
+	restart_state.abort_exit = 1;
+	if (restart_state.phase == RESTART_PHASE_COMMITTED) {
+		TAILQ_FOREACH_SAFE(c, &clients, entry, c1)
+			server_client_lost(c);
+	}
+}
+
+int
+server_restart_abort_exit_requested(void)
+{
+	return (restart_state.abort_exit);
 }
 
 int
@@ -230,7 +249,7 @@ restart_preflight_policy(const char *target, int flags, char **cause)
 				}
 			}
 		}
-		if (job_has_user_running()) {
+		if (job_has_user_running() || cmd_run_shell_has_pending()) {
 			xasprintf(cause,
 			    "background job(s) running (use -f to force)");
 			return (-1);
@@ -307,6 +326,7 @@ server_restart_start(struct client *initiator, const char *target_arg,
 	/* Pause accepting new clients and defer SIGCHLD before quiescing. */
 	restart_state.phase = RESTART_PHASE_QUIESCING;
 	restart_state.sigchld_pending = 0;
+	restart_state.abort_exit = 0;
 	server_add_accept(-1);
 	TAILQ_FOREACH(c, &clients, entry)
 		proc_set_peer_read(c->peer, 0);
@@ -343,8 +363,9 @@ server_restart_start(struct client *initiator, const char *target_arg,
 	    (unsigned long long)(t1 - t0), (unsigned long long)(t2 - t1),
 	    (unsigned long long)(t3 - t2));
 
-	/* Arm transport with validated checkpoint & descriptor vector. */
-	if (tr->arm(target, ckpt_fd, fds, fd_count, next_gen, cause) != 0)
+	/* Arm transport with validated checkpoint, listen socket, & PTY FDs. */
+	if (tr->arm(target, server_get_fd(), ckpt_fd, fds, fd_count, next_gen,
+	    cause) != 0)
 		goto rollback;
 
 	close(ckpt_fd);
@@ -371,11 +392,14 @@ server_restart_start(struct client *initiator, const char *target_arg,
 			}
 		}
 	}
-	/* Terminate any forced user jobs and transient status-bar jobs. */
+	/* Terminate any delayed run-shell timers, forced jobs, and transient jobs. */
+	cmd_run_shell_cancel_pending();
 	job_kill_all();
 
 	/* Release every client cleanly (reattach for capable clients). */
 	TAILQ_FOREACH_SAFE(c, &clients, entry, c1) {
+		/* Stop all TTY reads/timers immediately so no late input mutates state. */
+		tty_quiesce_input(&c->tty);
 		if (c->flags & CLIENT_SUSPENDED) {
 			server_client_lost(c);
 			continue;
@@ -459,9 +483,18 @@ server_restart_exec_finish(int listen_fd, char **cause)
 void
 server_restart_resume_after_exec_fail(void)
 {
-	const struct pane_runtime_ops	*rt = pane_runtime_get_ops();
+	const struct restart_transport_ops	*tr = restart_exec_get_ops();
+	const struct pane_runtime_ops		*rt = pane_runtime_get_ops();
+	struct timeval				 tv;
 
+	if (event_initialized(&restart_state.drain_timer))
+		evtimer_del(&restart_state.drain_timer);
+	if (event_initialized(&restart_state.wake_ev))
+		event_del(&restart_state.wake_ev);
+
+	tr->disarm();
 	restart_state.phase = RESTART_PHASE_NORMAL;
+	restart_state.abort_exit = 0;
 	free(restart_state.target_path);
 	restart_state.target_path = NULL;
 	rt->resume_all(restart_state.rt_ctx);
@@ -471,6 +504,18 @@ server_restart_resume_after_exec_fail(void)
 		restart_state.sigchld_pending = 0;
 		server_child_sweep();
 	}
+
+	/*
+	 * Clients were drained at commit (decrementing session->attached);
+	 * arm the full 5s grace window identically to post-restore so multiple
+	 * destroy-unattached sessions survive staggered client reconnects!
+	 */
+	restart_state.in_grace = 1;
+	timerclear(&tv);
+	tv.tv_sec = RESTART_GRACE_SECONDS;
+	evtimer_set(&restart_state.grace_timer, restart_grace_cb, NULL);
+	evtimer_add(&restart_state.grace_timer, &tv);
+
 	server_add_accept(0);
 }
 

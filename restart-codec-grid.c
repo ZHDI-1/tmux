@@ -1198,6 +1198,8 @@ decode_one_grid(struct ckpt_reader *r, struct restart_staging *st,
 			return (-1);
 		}
 		t->has_primary_grid = 1;
+		t->primary_sx = sx;
+		t->primary_sy = sy;
 	} else {
 		if (t->has_alt_grid) {
 			xasprintf(cause, "duplicate alternate GRID for term %u",
@@ -1205,6 +1207,8 @@ decode_one_grid(struct ckpt_reader *r, struct restart_staging *st,
 			return (-1);
 		}
 		t->has_alt_grid = 1;
+		t->alt_sx = sx;
+		t->alt_sy = sy;
 	}
 
 	if (!validate_only) {
@@ -1268,6 +1272,10 @@ decode_grid_section(struct ckpt_reader *r, __unused uint16_t ver,
 {
 	uint64_t	count, i;
 
+	if (st->has_grid) {
+		xasprintf(cause, "duplicate GRID chunk");
+		return (-1);
+	}
 	if (ckpt_get_varint(r, &count, cause) != 0)
 		return (-1);
 	if (count > 131072) {
@@ -1279,6 +1287,7 @@ decode_grid_section(struct ckpt_reader *r, __unused uint16_t ver,
 		if (decode_one_grid(r, st, validate_only, cause) != 0)
 			return (-1);
 	}
+	st->has_grid = 1;
 	return (0);
 }
 

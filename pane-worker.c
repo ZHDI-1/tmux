@@ -615,6 +615,8 @@ static void
 pane_worker_swap_screen(struct pane_worker *worker, struct screen *dst,
     struct screen *src, int async_retire)
 {
+	u_int	hlimit = dst->grid->hlimit;
+
 	if (dst->write_list != NULL &&
 	    (screen_size_x(src) != screen_size_x(dst) ||
 	    screen_size_y(src) != screen_size_y(dst)))
@@ -623,6 +625,11 @@ pane_worker_swap_screen(struct pane_worker *worker, struct screen *dst,
 		grid_destroy(dst->grid);
 	dst->grid = src->grid;
 	src->grid = NULL;
+	if (dst->grid->hlimit != hlimit) {
+		dst->grid->hlimit = hlimit;
+		if (dst->grid->hsize > hlimit)
+			grid_collect_history(dst->grid, 1);
+	}
 	dst->cx = src->cx;
 	dst->cy = src->cy;
 	dst->rupper = src->rupper;

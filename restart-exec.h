@@ -45,8 +45,8 @@ struct restart_transport_ops {
 	int (*check_target)(const char *, char **);
 	int (*checkpoint_create)(int *, char **);
 	int (*probe_target)(const char *, int, char **);
-	int (*arm)(const char *, int, const struct restart_fd_entry *, size_t,
-	    uint32_t, char **);
+	int (*arm)(const char *, int, int, const struct restart_fd_entry *,
+	    size_t, uint32_t, char **);
 	void (*disarm)(void);
 	int (*exec_handoff)(int, char **);
 	int (*claim_fd)(struct restart_activation *, uint32_t, pid_t, int *);
