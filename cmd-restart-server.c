@@ -41,7 +41,8 @@ cmd_restart_server_exec(struct cmd *self, struct cmdq_item *item)
 	if (args_count(args) == 1)
 		target = args_string(args, 0);
 
-	if (server_restart_start(target, flags, &cause) != 0) {
+	if (server_restart_start(cmdq_get_client(item), target, flags,
+	    &cause) != 0) {
 		cmdq_error(item, "%s",
 		    cause != NULL ? cause : "restart-server failed");
 		free(cause);

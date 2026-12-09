@@ -50,6 +50,7 @@
 
 #define CKPT_MAX_STRING		(16U * 1024U * 1024U)
 #define CKPT_MAX_BLOB		(256U * 1024U * 1024U)
+#define CKPT_MAX_TOTAL_ALLOC	(1024ULL * 1024ULL * 1024ULL)
 
 struct ckpt_writer;
 struct ckpt_reader;
@@ -141,6 +142,8 @@ int		 ckpt_get_optstr(struct ckpt_reader *, char **, size_t,
 		     char **);
 int		 ckpt_get_blob(struct ckpt_reader *, u_char **, size_t *,
 		     size_t, char **);
+int		 ckpt_skip_blob(struct ckpt_reader *, size_t *, size_t,
+		     char **);
 
 /* Section registry API. */
 void		 restart_sections_init(void);

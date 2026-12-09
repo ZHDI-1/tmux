@@ -15,7 +15,9 @@
 #include <sys/types.h>
 
 #include <errno.h>
+#include <limits.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -31,6 +33,7 @@
 
 enum server_restart_phase {
 	RESTART_PHASE_NORMAL = 0,
+	RESTART_PHASE_QUIESCING,
 	RESTART_PHASE_QUIESCED,
 	RESTART_PHASE_COMMITTED
 };
@@ -38,10 +41,12 @@ enum server_restart_phase {
 struct server_restart_state {
 	enum server_restart_phase	 phase;
 	uint32_t			 generation;
+	uint64_t			 instance_id;
 	char				*target_path;
 	struct pane_runtime_quiesce_ctx	*rt_ctx;
 	sigset_t			 saved_sigmask;
 	int				 sigchld_blocked;
+	int				 sigchld_pending;
 
 	struct event			 wake_ev;
 	struct event			 drain_timer;
@@ -86,12 +91,25 @@ restart_grace_cb(__unused int fd, __unused short events, __unused void *arg)
 {
 	restart_state.in_grace = 0;
 	log_debug("%s: post-restore grace period ended", __func__);
+	server_check_unattached();
 }
 
 int
 server_restart_is_committed(void)
 {
 	return (restart_state.phase == RESTART_PHASE_COMMITTED);
+}
+
+int
+server_restart_in_transaction(void)
+{
+	return (restart_state.phase != RESTART_PHASE_NORMAL);
+}
+
+void
+server_restart_mark_sigchld_pending(void)
+{
+	restart_state.sigchld_pending = 1;
 }
 
 int
@@ -103,12 +121,39 @@ server_restart_in_grace_period(void)
 void
 server_restart_note_client_attached(void)
 {
-	if (!restart_state.in_grace)
-		return;
-	restart_state.in_grace = 0;
-	if (event_initialized(&restart_state.grace_timer))
-		evtimer_del(&restart_state.grace_timer);
-	log_debug("%s: client attached, clearing post-restore grace", __func__);
+	/*
+	 * Keep the bounded post-restore grace period active for its full
+	 * duration so all sessions (including multiple destroy-unattached
+	 * sessions) are protected until every client has reattached.
+	 */
+	log_debug("%s: client attached during post-restore grace", __func__);
+}
+
+uint64_t
+server_restart_instance_id(void)
+{
+	if (restart_state.instance_id == 0) {
+		uint64_t	v = 0;
+		FILE		*f;
+
+		f = fopen("/dev/urandom", "rb");
+		if (f != NULL) {
+			if (fread(&v, sizeof v, 1, f) != 1)
+				v = 0;
+			fclose(f);
+		}
+		if (v == 0)
+			v = ((uint64_t)getpid() << 32) ^ get_timer() ^ 1ULL;
+		restart_state.instance_id = v;
+	}
+	return (restart_state.instance_id);
+}
+
+void
+server_restart_set_instance_id(uint64_t id)
+{
+	if (id != 0)
+		restart_state.instance_id = id;
 }
 
 uint32_t
@@ -160,7 +205,7 @@ restart_preflight_policy(const char *target, int flags, char **cause)
 	if (tr->check_target(target, cause) != 0)
 		return (-1);
 
-	/* Decision 2-A: refuse active pipe-pane or jobs unless -f is given. */
+	/* Decision 2-A: refuse active pipe-pane, jobs, waiters, or modal edit unless -f. */
 	if (!(flags & RESTART_START_FORCE)) {
 		RB_FOREACH(w, windows, &windows) {
 			TAILQ_FOREACH(wp, &w->panes, entry) {
@@ -170,11 +215,30 @@ restart_preflight_policy(const char *target, int flags, char **cause)
 					    "(use -f to force)", wp->id);
 					return (-1);
 				}
+				if (wp->wait_item != NULL) {
+					xasprintf(cause,
+					    "pane %%%u has active waiting "
+					    "command/popup (use -f to force)",
+					    wp->id);
+					return (-1);
+				}
+				if (wp->editor != NULL) {
+					xasprintf(cause,
+					    "pane %%%u has active editor "
+					    "(use -f to force)", wp->id);
+					return (-1);
+				}
 			}
 		}
 		if (job_has_user_running()) {
 			xasprintf(cause,
 			    "background job(s) running (use -f to force)");
+			return (-1);
+		}
+		if (cmd_wait_for_has_waiters()) {
+			xasprintf(cause,
+			    "active wait-for waiter(s) blocked "
+			    "(use -f to force)");
 			return (-1);
 		}
 	}
@@ -214,7 +278,8 @@ restart_collect_fds(size_t *out_count)
 }
 
 int
-server_restart_start(const char *target_arg, int flags, char **cause)
+server_restart_start(struct client *initiator, const char *target_arg,
+    int flags, char **cause)
 {
 	const struct restart_transport_ops	*tr = restart_exec_get_ops();
 	const struct pane_runtime_ops		*rt = pane_runtime_get_ops();
@@ -239,7 +304,9 @@ server_restart_start(const char *target_arg, int flags, char **cause)
 	if (restart_preflight_policy(target, flags, cause) != 0)
 		return (-1);
 
-	/* Pause accepting new clients and block SIGCHLD before quiescing. */
+	/* Pause accepting new clients and defer SIGCHLD before quiescing. */
+	restart_state.phase = RESTART_PHASE_QUIESCING;
+	restart_state.sigchld_pending = 0;
 	server_add_accept(-1);
 	TAILQ_FOREACH(c, &clients, entry)
 		proc_set_peer_read(c->peer, 0);
@@ -287,7 +354,14 @@ server_restart_start(const char *target_arg, int flags, char **cause)
 
 	/* Point of commit: prepare client drain & transient cleanup. */
 	free(restart_state.target_path);
-	restart_state.target_path = xstrdup(target);
+	{
+		char	resolved_t[PATH_MAX];
+
+		if (realpath(target, resolved_t) != NULL)
+			restart_state.target_path = xstrdup(resolved_t);
+		else
+			restart_state.target_path = xstrdup(target);
+	}
 	restart_state.phase = RESTART_PHASE_COMMITTED;
 
 	if (flags & RESTART_START_FORCE) {
@@ -319,11 +393,20 @@ server_restart_start(const char *target_arg, int flags, char **cause)
 				c->exit_msgtype = MSG_DETACH;
 			}
 		} else {
-			/* Non-attached CLI client (e.g. `tmux restart-server`). */
+			/*
+			 * Only the client that invoked restart-server gets
+			 * exit 0; unrelated waiting CLI clients must never
+			 * receive a spurious success for unfinished commands.
+			 */
 			c->exit_type = CLIENT_EXIT_RETURN;
-			c->retval = 0;
 			free(c->exit_message);
-			c->exit_message = NULL;
+			if (c == initiator) {
+				c->retval = 0;
+				c->exit_message = NULL;
+			} else {
+				c->retval = 1;
+				c->exit_message = xstrdup("server restarting");
+			}
 		}
 		proc_set_peer_read(c->peer, 1);
 	}
@@ -348,6 +431,10 @@ rollback:
 rollback_pre_ckpt:
 	restart_state.phase = RESTART_PHASE_NORMAL;
 	restart_unblock_sigchld();
+	if (restart_state.sigchld_pending) {
+		restart_state.sigchld_pending = 0;
+		server_child_sweep();
+	}
 	TAILQ_FOREACH(c, &clients, entry)
 		proc_set_peer_read(c->peer, 1);
 	server_add_accept(0);
@@ -380,6 +467,10 @@ server_restart_resume_after_exec_fail(void)
 	rt->resume_all(restart_state.rt_ctx);
 	restart_state.rt_ctx = NULL;
 	restart_unblock_sigchld();
+	if (restart_state.sigchld_pending) {
+		restart_state.sigchld_pending = 0;
+		server_child_sweep();
+	}
 	server_add_accept(0);
 }
 
@@ -399,6 +490,12 @@ server_restart_restore(struct restart_activation *act, char **cause)
 	t0 = get_timer();
 	st = restart_staging_create();
 	if (restart_format_decode_all(act->state_fd, st, 0, &gen, cause) != 0) {
+		restart_staging_free(st);
+		return (-1);
+	}
+	if (gen != act->generation) {
+		xasprintf(cause, "checkpoint generation %u != handoff %u",
+		    gen, act->generation);
 		restart_staging_free(st);
 		return (-1);
 	}

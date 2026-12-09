@@ -456,6 +456,7 @@ main(int argc, char **argv)
 	tzset();
 
 	restart_exec_set_binary_path(argv[0]);
+	restart_exec_consume_startup_env(argc, argv);
 	if (restart_exec_checking())
 		exit(restart_exec_check_mode());
 
@@ -473,6 +474,7 @@ main(int argc, char **argv)
 		switch (opt) {
 		case '2':
 			tty_parse_features("256", ":,", &feat, NULL);
+			client_add_feat_override("256");
 			break;
 		case 'c':
 			shell_command = optarg;
@@ -521,6 +523,7 @@ main(int argc, char **argv)
 			break;
 		case 'T':
 			tty_parse_features(optarg, ":,", &feat, NULL);
+			client_add_feat_override(optarg);
 			break;
 		case 'u':
 			flags |= CLIENT_UTF8;

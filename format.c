@@ -33,6 +33,7 @@
 #include <unistd.h>
 
 #include "tmux.h"
+#include "restart-staging.h"
 
 #ifdef HAVE_MALLINFO2
 #include <malloc.h>
@@ -2983,6 +2984,13 @@ format_cb_scroll_region_upper(struct format_tree *ft)
 	return (NULL);
 }
 
+/* Callback for server_restart_generation. */
+static void *
+format_cb_server_restart_generation(__unused struct format_tree *ft)
+{
+	return (format_printf("%u", server_restart_generation()));
+}
+
 /* Callback for server_sessions. */
 static void *
 format_cb_server_sessions(__unused struct format_tree *ft)
@@ -4158,6 +4166,9 @@ static const struct format_table_entry format_table[] = {
 	},
 	{ "scroll_region_upper", FORMAT_TABLE_STRING,
 	  format_cb_scroll_region_upper
+	},
+	{ "server_restart_generation", FORMAT_TABLE_STRING,
+	  format_cb_server_restart_generation
 	},
 	{ "server_sessions", FORMAT_TABLE_STRING,
 	  format_cb_server_sessions

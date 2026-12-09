@@ -226,6 +226,8 @@ server_start(struct tmuxproc *client, uint64_t flags, struct event_base *base,
 	TAILQ_INIT(&clients);
 	RB_INIT(&sessions);
 	key_bindings_init();
+	while (cmdq_next(NULL) != 0)
+		/* Synchronously materialize default key tables before restore. */;
 	control_build_events();
 	hooks_build_events();
 	TAILQ_INIT(&message_log);
@@ -349,13 +351,23 @@ server_trim(__unused int fd, __unused short events, __unused void *arg)
 	}
 	server_trimming = 1;
 	pthread_mutex_unlock(&server_trim_mutex);
-	if (pthread_attr_init(&attr) == 0) {
-		if (pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) == 0 &&
-		    pthread_create(&thread, &attr, server_trim_thread, NULL) == 0) {
+	{
+		sigset_t	sset, oldsset;
+
+		sigfillset(&sset);
+		pthread_sigmask(SIG_BLOCK, &sset, &oldsset);
+		if (pthread_attr_init(&attr) == 0) {
+			if (pthread_attr_setdetachstate(&attr,
+			    PTHREAD_CREATE_DETACHED) == 0 &&
+			    pthread_create(&thread, &attr, server_trim_thread,
+			    NULL) == 0) {
+				pthread_attr_destroy(&attr);
+				pthread_sigmask(SIG_SETMASK, &oldsset, NULL);
+				return;
+			}
 			pthread_attr_destroy(&attr);
-			return;
 		}
-		pthread_attr_destroy(&attr);
+		pthread_sigmask(SIG_SETMASK, &oldsset, NULL);
 	}
 	pthread_mutex_lock(&server_trim_mutex);
 	server_trimming = 0;
@@ -464,12 +476,25 @@ server_loop(void)
 
 	do {
 		items = cmdq_next(NULL);
+		if (server_restart_is_committed()) {
+			server_client_exit_loop();
+			return (TAILQ_EMPTY(&clients));
+		}
 		TAILQ_FOREACH(c, &clients, entry) {
 			if (c->flags & CLIENT_IDENTIFIED)
 				items += cmdq_next(c);
+			if (server_restart_is_committed()) {
+				server_client_exit_loop();
+				return (TAILQ_EMPTY(&clients));
+			}
 		}
-		TAILQ_FOREACH(c, &dead_clients, entry)
+		TAILQ_FOREACH(c, &dead_clients, entry) {
 			items += cmdq_next(c);
+			if (server_restart_is_committed()) {
+				server_client_exit_loop();
+				return (TAILQ_EMPTY(&clients));
+			}
+		}
 	} while (items != 0);
 
 	server_client_loop();
@@ -646,9 +671,15 @@ server_signal(int sig)
 		server_send_exit();
 		break;
 	case SIGCHLD:
+		if (server_restart_in_transaction()) {
+			server_restart_mark_sigchld_pending();
+			break;
+		}
 		server_child_signal();
 		break;
 	case SIGUSR1:
+		if (server_restart_in_transaction())
+			break;
 #ifdef HAVE_SYSTEMD
 		if (systemd_activated())
 			break;

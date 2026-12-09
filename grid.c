@@ -485,6 +485,8 @@ grid_cells_equal(const struct grid_cell *gc1, const struct grid_cell *gc2)
 void
 grid_set_tab(struct grid_cell *gc, u_int width)
 {
+	if (width > sizeof gc->data.data)
+		width = sizeof gc->data.data;
 	memset(gc->data.data, 0, sizeof gc->data.data);
 	gc->flags |= GRID_FLAG_TAB;
 	gc->flags &= ~GRID_FLAG_PADDING;
@@ -2893,7 +2895,8 @@ grid_read_row_cells(const struct grid *gd, u_int y, struct grid_row_cell *out,
 				u_char ch = (u_char)(uc & 0xffU);
 
 				rc->uc = uc;
-				rc->flags = gee->flags;
+				rc->flags = gee->flags |
+				    (gce->flags & GRID_FLAG_CLEARED);
 				rc->attr = gee->attr;
 				rc->fg = gee->fg;
 				rc->bg = gee->bg;
@@ -3022,7 +3025,10 @@ grid_builder_ascii_run(struct grid_line_builder *b,
 
 	{
 		struct grid_extd_entry	*ext, tpl;
-		u_char			 cflags = st->flags & ~GRID_FLAG_CLEARED;
+		u_char			 ext_flags = st->flags &
+					     ~GRID_FLAG_CLEARED;
+		u_char			 entry_flags = st->flags |
+					     GRID_FLAG_EXTENDED;
 		u_int			 idx = b->ext_used;
 		const utf8_char		 ascii_mask =
 		    UTF8_SET_SIZE(1)|UTF8_SET_WIDTH(1);
@@ -3030,7 +3036,7 @@ grid_builder_ascii_run(struct grid_line_builder *b,
 		grid_builder_ensure_ext(b, idx + n);
 		ext = b->ext_buf;
 		tpl.attr = st->attr;
-		tpl.flags = cflags;
+		tpl.flags = ext_flags;
 		tpl.fg = st->fg;
 		tpl.bg = st->bg;
 		tpl.us = st->us;
@@ -3039,7 +3045,7 @@ grid_builder_ascii_run(struct grid_line_builder *b,
 			b->gl.flags |= GRID_LINE_HYPERLINK;
 		for (k = 0; k < n; k++) {
 			dst[k].offset = idx + k;
-			dst[k].flags = cflags | GRID_FLAG_EXTENDED;
+			dst[k].flags = entry_flags;
 			tpl.data = ascii_mask | bytes[k];
 			ext[idx + k] = tpl;
 		}
@@ -3071,14 +3077,17 @@ grid_builder_rle_blank(struct grid_line_builder *b,
 
 	{
 		struct grid_extd_entry	*ext, tpl;
-		u_char			 cflags = st->flags & ~GRID_FLAG_CLEARED;
+		u_char			 ext_flags = st->flags &
+					     ~GRID_FLAG_CLEARED;
+		u_char			 entry_flags = st->flags |
+					     GRID_FLAG_EXTENDED;
 		u_int			 idx = b->ext_used;
 
 		grid_builder_ensure_ext(b, idx + n);
 		ext = b->ext_buf;
 		tpl.data = UTF8_SET_SIZE(1)|UTF8_SET_WIDTH(1)|' ';
 		tpl.attr = st->attr;
-		tpl.flags = cflags;
+		tpl.flags = ext_flags;
 		tpl.fg = st->fg;
 		tpl.bg = st->bg;
 		tpl.us = st->us;
@@ -3087,7 +3096,7 @@ grid_builder_rle_blank(struct grid_line_builder *b,
 			b->gl.flags |= GRID_LINE_HYPERLINK;
 		for (k = 0; k < n; k++) {
 			dst[k].offset = idx + k;
-			dst[k].flags = cflags | GRID_FLAG_EXTENDED;
+			dst[k].flags = entry_flags;
 			ext[idx + k] = tpl;
 		}
 		b->ext_used = idx + n;
@@ -3096,19 +3105,48 @@ grid_builder_rle_blank(struct grid_line_builder *b,
 }
 
 void
-grid_builder_padding(struct grid_line_builder *b, u_int n)
+grid_builder_padding(struct grid_line_builder *b,
+    const struct grid_builder_style *st, u_int n)
 {
 	struct grid_cell_entry	*dst = &b->gl.celldata[b->col];
-	struct grid_cell_entry	 tpl;
 	u_int			 k;
 
-	tpl.flags = GRID_FLAG_PADDING;
-	tpl.data.attr = 0;
-	tpl.data.fg = 8;
-	tpl.data.bg = 8;
-	tpl.data.data = '!';
-	for (k = 0; k < n; k++)
-		dst[k] = tpl;
+	if (!st->extended) {
+		struct grid_cell_entry	tpl;
+
+		tpl.flags = (st->compact_flags & ~GRID_FLAG_CLEARED) |
+		    GRID_FLAG_PADDING;
+		tpl.data.attr = st->compact_attr;
+		tpl.data.fg = st->compact_fg;
+		tpl.data.bg = st->compact_bg;
+		tpl.data.data = '!';
+		for (k = 0; k < n; k++)
+			dst[k] = tpl;
+	} else {
+		struct grid_extd_entry	*ext, tpl;
+		u_char			 ext_flags = (st->flags &
+					     ~GRID_FLAG_CLEARED) |
+					     GRID_FLAG_PADDING;
+		u_int			 idx = b->ext_used;
+
+		grid_builder_ensure_ext(b, idx + n);
+		ext = b->ext_buf;
+		tpl.data = 0;
+		tpl.attr = st->attr;
+		tpl.flags = ext_flags;
+		tpl.fg = st->fg;
+		tpl.bg = st->bg;
+		tpl.us = st->us;
+		tpl.link = st->link;
+		if (st->link != 0)
+			b->gl.flags |= GRID_LINE_HYPERLINK;
+		for (k = 0; k < n; k++) {
+			dst[k].offset = idx + k;
+			dst[k].flags = ext_flags | GRID_FLAG_EXTENDED;
+			ext[idx + k] = tpl;
+		}
+		b->ext_used = idx + n;
+	}
 	b->gl.flags |= GRID_LINE_NON_UNIT_WIDTH;
 	b->col += n;
 }
@@ -3122,16 +3160,17 @@ grid_builder_utf8(struct grid_line_builder *b,
 
 	if (st->extended || ulen > 1 || width > 1) {
 		struct grid_extd_entry	*gee;
-		u_char			 cflags = st->flags & ~GRID_FLAG_CLEARED;
+		u_char			 ext_flags = st->flags &
+					     ~GRID_FLAG_CLEARED;
 		u_int			 idx = b->ext_used++;
 
 		grid_builder_ensure_ext(b, idx + 1);
 		gce->offset = idx;
-		gce->flags = cflags | GRID_FLAG_EXTENDED;
+		gce->flags = st->flags | GRID_FLAG_EXTENDED;
 		gee = &b->ext_buf[idx];
 		gee->data = uc;
 		gee->attr = st->attr;
-		gee->flags = cflags;
+		gee->flags = ext_flags;
 		gee->fg = st->fg;
 		gee->bg = st->bg;
 		gee->us = st->us;

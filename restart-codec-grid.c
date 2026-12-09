@@ -404,11 +404,15 @@ encode_one_row(struct ckpt_writer *w, struct row_enc_buf *rb,
 	while (x < cellsize) {
 		const struct grid_row_cell	*rc = &cells[x];
 
-		/* Padding run (right half of wide character). */
+		cell_get_style(rb, rc, hl, link_map, &sk);
+		style_lru_emit(rb, lru, &sk);
+
+		/* Padding run (right half of wide character), preserving style. */
 		if (rc->flags & GRID_FLAG_PADDING) {
 			run = 1;
 			while (x + run < cellsize &&
-			    (cells[x + run].flags & GRID_FLAG_PADDING))
+			    (cells[x + run].flags & GRID_FLAG_PADDING) &&
+			    cell_same_style(rc, &cells[x + run], sk.flags))
 				run++;
 			rb_u8(rb, GRID_OP_PADDING);
 			rb_varint(rb, run);
@@ -416,13 +420,16 @@ encode_one_row(struct ckpt_writer *w, struct row_enc_buf *rb,
 			continue;
 		}
 
-		cell_get_style(rb, rc, hl, link_map, &sk);
-		style_lru_emit(rb, lru, &sk);
-
 		/* Tab cell. */
 		if (rc->flags & GRID_FLAG_TAB) {
+			u_int	tw = (u_int)rc->uc;
+
+			if (tw == 0)
+				tw = 1;
+			if (tw > UTF8_SIZE)
+				tw = UTF8_SIZE;
 			rb_u8(rb, GRID_OP_TAB_CELL);
-			rb_u8(rb, (uint8_t)rc->uc);
+			rb_u8(rb, (uint8_t)tw);
 			x++;
 			continue;
 		}
@@ -899,6 +906,11 @@ decode_one_row(struct grid_in *gin, struct grid_dec_state *ds,
 				    slot);
 				goto fail;
 			}
+			if (sflags & ~(GRID_FLAG_NOPALETTE|GRID_FLAG_CLEARED)) {
+				xasprintf(cause, "bad grid style flags 0x%x",
+				    sflags);
+				goto fail;
+			}
 			st = &ds->styles[slot];
 			st->attr = sattr;
 			st->flags = sflags;
@@ -959,7 +971,7 @@ decode_one_row(struct grid_in *gin, struct grid_dec_state *ds,
 			    gin_u8(gin, &ulen, cause) != 0)
 				goto fail;
 			if (id == 0 || id > 1048576 || ulen < 4 ||
-			    ulen > UTF8_SIZE || width > 2) {
+			    ulen > 31 || width > 2) {
 				xasprintf(cause,
 				    "bad DEF_UTF8 id=%llu len=%u width=%u",
 				    (unsigned long long)id, ulen, width);
@@ -979,6 +991,10 @@ decode_one_row(struct grid_in *gin, struct grid_dec_state *ds,
 			break;
 		}
 		case GRID_OP_PADDING:
+			if (ds->cur_style < 0) {
+				xasprintf(cause, "PADDING before style");
+				goto fail;
+			}
 			if (gin_varint(gin, &cnt, cause) != 0)
 				goto fail;
 			if (cnt == 0 || cnt > (uint64_t)(cellsize - col)) {
@@ -986,7 +1002,8 @@ decode_one_row(struct grid_in *gin, struct grid_dec_state *ds,
 				goto fail;
 			}
 			if (!validate_only)
-				grid_builder_padding(&ds->builder, (u_int)cnt);
+				grid_builder_padding(&ds->builder,
+				    &ds->styles[ds->cur_style], (u_int)cnt);
 			col += (u_int)cnt;
 			break;
 		case GRID_OP_TAB_CELL:
@@ -996,6 +1013,11 @@ decode_one_row(struct grid_in *gin, struct grid_dec_state *ds,
 			}
 			if (gin_u8(gin, &width, cause) != 0)
 				goto fail;
+			if (width == 0 || width > UTF8_SIZE) {
+				xasprintf(cause, "invalid TAB_CELL width %u",
+				    width);
+				goto fail;
+			}
 			if (!validate_only)
 				grid_builder_tab(&ds->builder,
 				    &ds->styles[ds->cur_style], width);
@@ -1168,6 +1190,21 @@ decode_one_grid(struct ckpt_reader *r, struct restart_staging *st,
 	if (t == NULL) {
 		xasprintf(cause, "GRID references unknown term %u", tid);
 		return (-1);
+	}
+	if (slot == RESTART_GRID_SLOT_PRIMARY) {
+		if (t->has_primary_grid) {
+			xasprintf(cause, "duplicate primary GRID for term %u",
+			    tid);
+			return (-1);
+		}
+		t->has_primary_grid = 1;
+	} else {
+		if (t->has_alt_grid) {
+			xasprintf(cause, "duplicate alternate GRID for term %u",
+			    tid);
+			return (-1);
+		}
+		t->has_alt_grid = 1;
 	}
 
 	if (!validate_only) {

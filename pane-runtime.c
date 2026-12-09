@@ -6,6 +6,7 @@
  */
 
 #include <sys/types.h>
+#include <sys/ioctl.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -14,6 +15,7 @@
 
 #include "tmux.h"
 #include "pane-runtime.h"
+#include "restart-staging.h"
 #include <event2/buffer.h>
 #include <event2/bufferevent.h>
 
@@ -50,6 +52,8 @@ pane_pending_io_append(u_char **buf, size_t *len, const void *src, size_t n)
 	*buf = nbuf;
 	*len += n;
 }
+
+static void	 pane_runtime_v1_resume_all(struct pane_runtime_quiesce_ctx *);
 
 static u_int
 pane_runtime_v1_active_bg_threads(void)
@@ -110,8 +114,7 @@ pane_runtime_v1_quiesce_all(struct pane_runtime_quiesce_ctx **out, char **cause)
 	if (bg != 0) {
 		xasprintf(cause, "runtime quiesce left %u background thread(s)",
 		    bg);
-		free(ctx->panes);
-		free(ctx);
+		pane_runtime_v1_resume_all(ctx);
 		return (-1);
 	}
 
@@ -119,13 +122,72 @@ pane_runtime_v1_quiesce_all(struct pane_runtime_quiesce_ctx **out, char **cause)
 	return (0);
 }
 
+/*
+ * Non-destructively copy all bytes from an evbuffer via evbuffer_peek().
+ * Unlike evbuffer_copyout(), evbuffer_peek() succeeds even when libevent has
+ * frozen the front of a socket bufferevent's output buffer.
+ */
+static int
+evbuffer_copy_all(struct evbuffer *evb, u_char **dst, size_t *dst_len,
+    char **cause)
+{
+	size_t			 total, copied = 0;
+	int			 nvecs, got, i;
+	struct evbuffer_iovec	 stack_vecs[8];
+	struct evbuffer_iovec	*vecs = stack_vecs;
+	u_char			*buf;
+
+	total = EVBUFFER_LENGTH(evb);
+	if (total == 0)
+		return (0);
+
+	nvecs = evbuffer_peek(evb, -1, NULL, NULL, 0);
+	if (nvecs <= 0) {
+		xasprintf(cause, "evbuffer_peek failed on %zu pending bytes",
+		    total);
+		return (-1);
+	}
+	if ((size_t)nvecs > nitems(stack_vecs))
+		vecs = xcalloc((size_t)nvecs, sizeof *vecs);
+
+	got = evbuffer_peek(evb, -1, NULL, vecs, nvecs);
+	if (got <= 0) {
+		if (vecs != stack_vecs)
+			free(vecs);
+		xasprintf(cause, "evbuffer_peek read failed on %zu bytes",
+		    total);
+		return (-1);
+	}
+
+	buf = xrealloc(*dst, *dst_len + total);
+	for (i = 0; i < got && copied < total; i++) {
+		size_t	take = vecs[i].iov_len;
+
+		if (take > total - copied)
+			take = total - copied;
+		if (take != 0) {
+			memcpy(buf + *dst_len + copied, vecs[i].iov_base, take);
+			copied += take;
+		}
+	}
+	if (vecs != stack_vecs)
+		free(vecs);
+	*dst = buf;
+	if (copied != total) {
+		xasprintf(cause, "short evbuffer peek (%zu of %zu bytes)",
+		    copied, total);
+		return (-1);
+	}
+	*dst_len += copied;
+	return (0);
+}
+
 static int
 pane_runtime_v1_export_pending_io(struct window_pane *wp,
-    struct pane_pending_io *out, __unused char **cause)
+    struct pane_pending_io *out, char **cause)
 {
 	void	*data;
 	size_t	 n;
-	u_char	*tmp;
 
 	memset(out, 0, sizeof *out);
 
@@ -138,37 +200,30 @@ pane_runtime_v1_export_pending_io(struct window_pane *wp,
 	}
 
 	/* 2. Bufferevent input bytes (when TMUX_IO_MODE=off). */
-	if (wp->event != NULL) {
-		n = EVBUFFER_LENGTH(wp->event->input);
-		if (n != 0) {
-			tmp = xmalloc(n);
-			if (evbuffer_copyout(wp->event->input, tmp, n) ==
-			    (ev_ssize_t)n)
-				pane_pending_io_append(&out->in_data,
-				    &out->in_len, tmp, n);
-			free(tmp);
-		}
+	if (wp->event != NULL &&
+	    evbuffer_copy_all(wp->event->input, &out->in_data, &out->in_len,
+	    cause) != 0) {
+		pane_pending_io_free(out);
+		return (-1);
 	}
 
 	/* 3. Unparsed bytes and pending EOF inside pane_io slots/ring. */
 	if (wp->io != NULL)
 		pane_io_export_pending(wp, out);
 
-	/* 4. Pending outbound writes queued toward the PTY master. */
-	if (wp->event != NULL) {
-		n = EVBUFFER_LENGTH(wp->event->output);
-		if (n != 0) {
-			out->out_data = xmalloc(n);
-			if (evbuffer_copyout(wp->event->output, out->out_data,
-			    n) == (ev_ssize_t)n)
-				out->out_len = n;
-			else {
-				free(out->out_data);
-				out->out_data = NULL;
-				out->out_len = 0;
-			}
-		}
+	/*
+	 * 4. Pending outbound writes queued toward the PTY master, followed by
+	 * any already-generated terminal query replies queued in input_ctx.
+	 */
+	if (wp->event != NULL &&
+	    evbuffer_copy_all(wp->event->output, &out->out_data, &out->out_len,
+	    cause) != 0) {
+		pane_pending_io_free(out);
+		return (-1);
 	}
+	if (wp->ictx != NULL)
+		input_export_queued_replies(wp->ictx, &out->out_data,
+		    &out->out_len);
 
 	return (0);
 }
@@ -217,8 +272,10 @@ pane_runtime_v1_quiesce_ctx_free(struct pane_runtime_quiesce_ctx *ctx)
 
 static int
 pane_runtime_v1_attach_restored_pane(struct window_pane *wp,
-    const struct pane_pending_io *pending, __unused char **cause)
+    const struct pane_pending_io *pending, char **cause)
 {
+	struct winsize	cur_ws, want_ws;
+
 	if (wp->fd == -1)
 		return (0);
 
@@ -229,26 +286,55 @@ pane_runtime_v1_attach_restored_pane(struct window_pane *wp,
 	window_pane_attach_restored_io(wp);
 
 	/*
-	 * Replay any bytes that were already read from the PTY before exec
-	 * strictly ahead of any new PTY reads so byte order is exact-once.
+	 * Strict ordering:
+	 * 1. Re-queue older outbound PTY write bytes FIRST so any query reply
+	 *    emitted while replaying pending input queues AFTER prior user I/O.
+	 */
+	if (pending != NULL && pending->out_len != 0) {
+		if (bufferevent_write(wp->event, pending->out_data,
+		    pending->out_len) != 0) {
+			xasprintf(cause,
+			    "failed to restore %zu outbound bytes for %%%u",
+			    pending->out_len, wp->id);
+			return (-1);
+		}
+	}
+
+	/*
+	 * 2. Replay any bytes already read from the PTY before exec strictly
+	 * ahead of any new PTY reads so byte order is exact-once.
 	 */
 	if (pending != NULL && pending->in_len != 0)
 		window_pane_io_data(wp, pending->in_data, pending->in_len,
 		    NULL, 0);
 
-	/* Re-queue any outbound PTY write bytes. */
-	if (pending != NULL && pending->out_len != 0)
-		bufferevent_write(wp->event, pending->out_data,
-		    pending->out_len);
+	/*
+	 * 3. Reconcile kernel PTY winsize if a debounced/queued TIOCSWINSZ had
+	 * not yet been delivered before quiesce.
+	 */
+	memset(&cur_ws, 0, sizeof cur_ws);
+	memset(&want_ws, 0, sizeof want_ws);
+	want_ws.ws_col = wp->sx;
+	want_ws.ws_row = wp->sy;
+	if (wp->window != NULL) {
+		want_ws.ws_xpixel = wp->window->xpixel * want_ws.ws_col;
+		want_ws.ws_ypixel = wp->window->ypixel * want_ws.ws_row;
+	}
+	if (ioctl(wp->fd, TIOCGWINSZ, &cur_ws) == 0 &&
+	    (cur_ws.ws_col != want_ws.ws_col ||
+	    cur_ws.ws_row != want_ws.ws_row ||
+	    cur_ws.ws_xpixel != want_ws.ws_xpixel ||
+	    cur_ws.ws_ypixel != want_ws.ws_ypixel))
+		ioctl(wp->fd, TIOCSWINSZ, &want_ws);
 
 	if (pending != NULL && pending->eof_pending) {
-		if (pending->out_len != 0)
+		if (EVBUFFER_LENGTH(wp->event->output) != 0)
 			bufferevent_enable(wp->event, EV_WRITE);
 		wp->flags |= PANE_EXITED;
 		return (0);
 	}
 
-	/* Now attach the new binary's reader/worker orchestrator. */
+	/* 4. Attach the new binary's reader/worker orchestrator. */
 	if (pane_io_start(wp))
 		bufferevent_enable(wp->event, EV_WRITE);
 	else

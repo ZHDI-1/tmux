@@ -1042,6 +1042,8 @@ input_reset(struct input_ctx *ictx, int clear)
 struct evbuffer *
 input_pending(struct input_ctx *ictx)
 {
+	if (ictx == NULL)
+		return (NULL);
 	return (ictx->since_ground);
 }
 
@@ -2049,6 +2051,8 @@ input_ground(struct input_ctx *ictx)
 		ictx->input_space = INPUT_BUF_START;
 		ictx->input_buf = xrealloc(ictx->input_buf, INPUT_BUF_START);
 	}
+	ictx->input_len = 0;
+	ictx->input_buf[0] = '\0';
 }
 
 /* Output this character to the screen. */
@@ -4841,12 +4845,32 @@ inpt_put_icell(struct inpt_buf *b, const struct input_cell *ic,
 	inpt_put_u32(b, (uint32_t)ic->g1set);
 }
 
+void
+input_export_queued_replies(struct input_ctx *ictx, u_char **buf, size_t *len)
+{
+	struct input_request	*ir;
+	size_t			 rlen;
+
+	if (ictx == NULL)
+		return;
+	TAILQ_FOREACH(ir, &ictx->requests, entry) {
+		if (ir->type != INPUT_REQUEST_QUEUE || ir->data == NULL)
+			continue;
+		rlen = strlen(ir->data);
+		if (rlen == 0)
+			continue;
+		*buf = xrealloc(*buf, *len + rlen);
+		memcpy(*buf + *len, ir->data, rlen);
+		*len += rlen;
+	}
+}
+
 int
 input_checkpoint_encode(struct input_ctx *ictx, u_char **out, size_t *outlen)
 {
 	struct inpt_buf		 b;
 	struct hyperlinks	*hl = NULL;
-	size_t			 sg_len;
+	size_t			 sg_len, ilen, plen, inlen;
 
 	*out = NULL;
 	*outlen = 0;
@@ -4854,6 +4878,20 @@ input_checkpoint_encode(struct input_ctx *ictx, u_char **out, size_t *outlen)
 		return (0);
 	if (ictx->wp != NULL)
 		hl = ictx->wp->base.hyperlinks;
+
+	ilen = ictx->interm_len;
+	if (ilen >= sizeof ictx->interm_buf)
+		return (-1);
+	plen = ictx->param_len;
+	if (plen >= sizeof ictx->param_buf)
+		return (-1);
+	if (ictx->state == &input_state_ground)
+		inlen = 0;
+	else {
+		inlen = ictx->input_len;
+		if (inlen >= ictx->input_space)
+			return (-1);
+	}
 
 	memset(&b, 0, sizeof b);
 	inpt_put_u8(&b, 1); /* blob schema version */
@@ -4867,14 +4905,14 @@ input_checkpoint_encode(struct input_ctx *ictx, u_char **out, size_t *outlen)
 	inpt_put_u32(&b, ictx->old_cy);
 	inpt_put_u32(&b, (uint32_t)ictx->old_mode);
 
-	inpt_put_u8(&b, (uint8_t)ictx->interm_len);
-	inpt_buf_put(&b, ictx->interm_buf, ictx->interm_len);
+	inpt_put_u8(&b, (uint8_t)ilen);
+	inpt_buf_put(&b, ictx->interm_buf, ilen);
 
-	inpt_put_u8(&b, (uint8_t)ictx->param_len);
-	inpt_buf_put(&b, ictx->param_buf, ictx->param_len);
+	inpt_put_u8(&b, (uint8_t)plen);
+	inpt_buf_put(&b, ictx->param_buf, plen);
 
-	inpt_put_u32(&b, (uint32_t)ictx->input_len);
-	inpt_buf_put(&b, ictx->input_buf, ictx->input_len);
+	inpt_put_u32(&b, (uint32_t)inlen);
+	inpt_buf_put(&b, ictx->input_buf, inlen);
 	inpt_put_u8(&b, (uint8_t)ictx->input_end);
 
 	inpt_put_utf8(&b, &ictx->utf8data);
@@ -5061,25 +5099,27 @@ input_checkpoint_decode(struct input_ctx *ictx, const u_char *buf, size_t len,
 		xasprintf(cause, "truncated INPT header/cell");
 		return (-1);
 	}
-	if (inpt_get_u8(&r, &ilen) != 0 || ilen > sizeof ibuf ||
+	if (inpt_get_u8(&r, &ilen) != 0 || ilen >= sizeof ibuf ||
 	    inpt_get_bytes(&r, ibuf, ilen) != 0) {
 		xasprintf(cause, "invalid INPT interm_buf");
 		return (-1);
 	}
-	if (inpt_get_u8(&r, &plen) != 0 || plen > sizeof pbuf ||
+	if (inpt_get_u8(&r, &plen) != 0 || plen >= sizeof pbuf ||
 	    inpt_get_bytes(&r, pbuf, plen) != 0) {
 		xasprintf(cause, "invalid INPT param_buf");
 		return (-1);
 	}
 	if (inpt_get_u32(&r, &inlen) != 0 || inlen > r.left ||
-	    inlen > CKPT_MAX_BLOB) {
+	    inlen >= CKPT_MAX_BLOB) {
 		xasprintf(cause, "invalid INPT input_buf len");
 		return (-1);
 	}
 	if (ictx != NULL) {
-		if (inlen > ictx->input_space) {
-			ictx->input_space = inlen < INPUT_BUF_START ?
-			    INPUT_BUF_START : inlen;
+		size_t	need = (size_t)inlen + 1;
+
+		if (need > ictx->input_space) {
+			ictx->input_space = need < INPUT_BUF_START ?
+			    INPUT_BUF_START : need;
 			ictx->input_buf = xrealloc(ictx->input_buf,
 			    ictx->input_space);
 		}
@@ -5087,6 +5127,7 @@ input_checkpoint_decode(struct input_ctx *ictx, const u_char *buf, size_t len,
 			xasprintf(cause, "truncated INPT input_buf");
 			return (-1);
 		}
+		ictx->input_buf[inlen] = '\0';
 		ictx->input_len = inlen;
 	} else {
 		r.p += inlen;
@@ -5127,8 +5168,10 @@ input_checkpoint_decode(struct input_ctx *ictx, const u_char *buf, size_t len,
 		ictx->old_cy = ocy;
 		ictx->old_mode = (int)omode;
 		memcpy(ictx->interm_buf, ibuf, ilen);
+		ictx->interm_buf[ilen] = '\0';
 		ictx->interm_len = ilen;
 		memcpy(ictx->param_buf, pbuf, plen);
+		ictx->param_buf[plen] = '\0';
 		ictx->param_len = plen;
 		ictx->input_end = (enum input_end_type)iend;
 		ictx->utf8data = u8d;
@@ -5136,6 +5179,18 @@ input_checkpoint_decode(struct input_ctx *ictx, const u_char *buf, size_t len,
 		ictx->last = last;
 		ictx->since_ground_pending = sgp ? 1 : 0;
 		ictx->worker_prompt_seen = wps ? 1 : 0;
+		if (ictx->state != &input_state_ground)
+			input_start_ground_timer(ictx);
 	}
 	return (0);
 }
+
+#ifdef ENABLE_IMAGES
+void **
+input_kitty_state_ptr(struct input_ctx *ictx)
+{
+	if (ictx == NULL)
+		return (NULL);
+	return (&ictx->kitty_state);
+}
+#endif

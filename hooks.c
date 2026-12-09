@@ -23,6 +23,7 @@
 #include <string.h>
 
 #include "tmux.h"
+#include "restart-staging.h"
 
 /* Hook monitor state owned by an option entry. */
 struct hooks_monitor {
@@ -34,6 +35,7 @@ struct hooks_monitor {
 
 	enum monitor_type	 type;
 	int			 id;
+	int			 flags;
 	char			*format;
 };
 
@@ -446,6 +448,7 @@ hooks_monitor_add(__unused struct cmdq_item *item, struct options *oo,
 	cmd_find_copy_state(&hm->fs, fs);
 	hm->type = type;
 	hm->id = id;
+	hm->flags = flags;
 	hm->format = xstrdup(format);
 	hm->set = monitor_create_session(s, hooks_monitor_cb, hm);
 	hm->sink = events_add_sink(name, hooks_monitor_hook_cb, hm);
@@ -519,4 +522,36 @@ hooks_monitor_get_fire_time(struct options_entry *o)
 	if (hm == NULL)
 		return (0);
 	return (monitor_get_fire_time(hm->set, options_name(o)));
+}
+
+/* Iterate custom (@...) hook event names registered on hooks_events. */
+void
+hooks_foreach_custom_event(void (*cb)(const char *, void *), void *arg)
+{
+	struct hooks_event	*he;
+
+	TAILQ_FOREACH(he, &hooks_events, entry) {
+		if (he->name != NULL && he->name[0] == '@')
+			cb(he->name, arg);
+	}
+}
+
+/* Get all parts of a hook monitor including its notification flags. */
+int
+hooks_monitor_get_full(struct options_entry *o, enum monitor_type *type,
+    int *id, const char **format, int *flags)
+{
+	struct hooks_monitor	*hm = options_get_monitor_data(o);
+
+	if (hm == NULL)
+		return (0);
+	if (type != NULL)
+		*type = hm->type;
+	if (id != NULL)
+		*id = hm->id;
+	if (format != NULL)
+		*format = hm->format;
+	if (flags != NULL)
+		*flags = hm->flags;
+	return (1);
 }

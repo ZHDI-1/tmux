@@ -3228,6 +3228,18 @@ window_set_next_ids(u_int win_id, u_int pane_id)
 	next_window_pane_id = pane_id;
 }
 
+u_int
+window_get_next_active_point(void)
+{
+	return (next_active_point);
+}
+
+void
+window_set_next_active_point(u_int point)
+{
+	next_active_point = point;
+}
+
 struct window *
 window_create_restored(u_int id, u_int sx, u_int sy, u_int xpixel, u_int ypixel)
 {

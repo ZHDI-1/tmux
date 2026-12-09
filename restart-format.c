@@ -57,6 +57,7 @@ struct ckpt_reader {
 
 	uint64_t	 chunk_count;
 	uint32_t	 chain_crc;
+	uint64_t	 total_alloc;
 };
 
 static const struct restart_section_ops *restart_sections[CKPT_MAX_SECTIONS];
@@ -681,6 +682,7 @@ ckpt_reader_verify_end(struct ckpt_reader *r, char **cause)
 {
 	uint64_t	count;
 	uint32_t	chain, reserved;
+	int		rc;
 
 	if (ckpt_get_u64(r, &count, cause) != 0 ||
 	    ckpt_get_u32(r, &chain, cause) != 0 ||
@@ -689,6 +691,17 @@ ckpt_reader_verify_end(struct ckpt_reader *r, char **cause)
 		return (-1);
 	if (count != r->chunk_count || chain != r->chain_crc) {
 		xasprintf(cause, "checkpoint END0 trailer mismatch");
+		return (-1);
+	}
+	if (r->buf_off < r->buf_len) {
+		xasprintf(cause, "trailing bytes after END0 trailer");
+		return (-1);
+	}
+	rc = ckpt_reader_fill(r, cause);
+	if (rc < 0)
+		return (-1);
+	if (rc > 0) {
+		xasprintf(cause, "trailing bytes after END0 trailer");
 		return (-1);
 	}
 	r->seen_end = 1;
@@ -860,6 +873,16 @@ ckpt_get_str(struct ckpt_reader *r, char **out, size_t maxlen, char **cause)
 		    (unsigned long long)len, maxlen, r->cur_hdr.fourcc);
 		return (-1);
 	}
+	if (len > r->cur_left) {
+		xasprintf(cause, "string length %llu exceeds chunk '%.4s'",
+		    (unsigned long long)len, r->cur_hdr.fourcc);
+		return (-1);
+	}
+	if (len + 1 > CKPT_MAX_TOTAL_ALLOC - r->total_alloc) {
+		xasprintf(cause, "checkpoint staging memory budget exceeded");
+		return (-1);
+	}
+	r->total_alloc += len + 1;
 	s = xmalloc((size_t)len + 1);
 	if (len != 0 && ckpt_get_bytes(r, s, (size_t)len, cause) != 0) {
 		free(s);
@@ -906,8 +929,18 @@ ckpt_get_blob(struct ckpt_reader *r, u_char **out, size_t *outlen,
 		    (unsigned long long)len, maxlen, r->cur_hdr.fourcc);
 		return (-1);
 	}
+	if (len > r->cur_left) {
+		xasprintf(cause, "blob length %llu exceeds chunk '%.4s'",
+		    (unsigned long long)len, r->cur_hdr.fourcc);
+		return (-1);
+	}
 	if (len == 0)
 		return (0);
+	if (len > CKPT_MAX_TOTAL_ALLOC - r->total_alloc) {
+		xasprintf(cause, "checkpoint staging memory budget exceeded");
+		return (-1);
+	}
+	r->total_alloc += len;
 	buf = xmalloc((size_t)len);
 	if (ckpt_get_bytes(r, buf, (size_t)len, cause) != 0) {
 		free(buf);
@@ -915,6 +948,41 @@ ckpt_get_blob(struct ckpt_reader *r, u_char **out, size_t *outlen,
 	}
 	*out = buf;
 	*outlen = (size_t)len;
+	return (0);
+}
+
+int
+ckpt_skip_blob(struct ckpt_reader *r, size_t *outlen, size_t maxlen,
+    char **cause)
+{
+	uint64_t	len, left;
+	size_t		take;
+
+	if (outlen != NULL)
+		*outlen = 0;
+	if (maxlen == 0 || maxlen > CKPT_MAX_BLOB)
+		maxlen = CKPT_MAX_BLOB;
+	if (ckpt_get_varint(r, &len, cause) != 0)
+		return (-1);
+	if (len > maxlen) {
+		xasprintf(cause, "blob too large (%llu > %zu) in '%.4s'",
+		    (unsigned long long)len, maxlen, r->cur_hdr.fourcc);
+		return (-1);
+	}
+	if (len > r->cur_left) {
+		xasprintf(cause, "blob length %llu exceeds chunk '%.4s'",
+		    (unsigned long long)len, r->cur_hdr.fourcc);
+		return (-1);
+	}
+	left = len;
+	while (left != 0) {
+		take = left > CKPT_IO_BUFSIZE ? CKPT_IO_BUFSIZE : (size_t)left;
+		if (ckpt_get_bytes(r, NULL, take, cause) != 0)
+			return (-1);
+		left -= take;
+	}
+	if (outlen != NULL)
+		*outlen = (size_t)len;
 	return (0);
 }
 
@@ -1037,7 +1105,8 @@ restart_format_decode_all(int fd, struct restart_staging *st, int validate_only,
 		}
 		if (chdr.version < sec->min_version ||
 		    chdr.version > sec->schema_version) {
-			if (chdr.flags & CKPT_CHUNK_CRITICAL) {
+			if ((chdr.flags & CKPT_CHUNK_CRITICAL) ||
+			    (sec->flags & CKPT_CHUNK_CRITICAL)) {
 				xasprintf(cause,
 				    "unsupported version %u for chunk '%.4s' "
 				    "(supported %u..%u)", chdr.version,

@@ -58,6 +58,7 @@ const struct restart_transport_ops *restart_exec_get_ops(void);
 void		 restart_exec_set_binary_path(const char *);
 const char	*restart_exec_default_binary_path(void);
 void		 restart_exec_set_server_flags(uint64_t);
+void		 restart_exec_consume_startup_env(int, char **);
 int		 restart_exec_checking(void);
 int		 restart_exec_activated(void);
 int		 restart_exec_check_mode(void);

@@ -33,7 +33,7 @@ encode_inpt(struct ckpt_writer *w, __unused const struct restart_encode_ctx *ctx
 
 	RB_FOREACH(win, windows, &windows) {
 		TAILQ_FOREACH(wp, &win->panes, entry) {
-			if (wp->fd != -1 && wp->ictx != NULL)
+			if (wp->ictx != NULL)
 				count++;
 		}
 	}
@@ -42,7 +42,7 @@ encode_inpt(struct ckpt_writer *w, __unused const struct restart_encode_ctx *ctx
 
 	RB_FOREACH(win, windows, &windows) {
 		TAILQ_FOREACH(wp, &win->panes, entry) {
-			if (wp->fd == -1 || wp->ictx == NULL)
+			if (wp->ictx == NULL)
 				continue;
 			if (input_checkpoint_encode(wp->ictx, &blob,
 			    &blen) != 0) {
@@ -89,12 +89,11 @@ decode_inpt(struct ckpt_reader *r, __unused uint16_t ver,
 			    tid);
 			return (-1);
 		}
+		if (input_checkpoint_decode(NULL, blob, blen, cause) != 0) {
+			free(blob);
+			return (-1);
+		}
 		if (validate_only) {
-			if (input_checkpoint_decode(NULL, blob, blen,
-			    cause) != 0) {
-				free(blob);
-				return (-1);
-			}
 			free(blob);
 		} else {
 			free(t->input_blob);
@@ -133,12 +132,12 @@ encode_os66(struct ckpt_writer *w, __unused const struct restart_encode_ctx *ctx
 		TAILQ_FOREACH(wp, &win->panes, entry) {
 			if (text_sizing_checkpoint_encode_grid(w, wp->id,
 			    RESTART_GRID_SLOT_PRIMARY, wp->base.grid,
-			    cause) != 0)
+			    wp->base.hyperlinks, cause) != 0)
 				return (-1);
 			if (wp->base.saved_grid != NULL &&
 			    text_sizing_checkpoint_encode_grid(w, wp->id,
 			    RESTART_GRID_SLOT_ALT, wp->base.saved_grid,
-			    cause) != 0)
+			    wp->base.hyperlinks, cause) != 0)
 				return (-1);
 		}
 	}
@@ -185,8 +184,14 @@ decode_os66(struct ckpt_reader *r, __unused uint16_t ver,
 		    ckpt_get_u8(r, &b->meta.d, cause) != 0 ||
 		    ckpt_get_u8(r, &b->meta.v, cause) != 0 ||
 		    ckpt_get_u8(r, &b->meta.h, cause) != 0 ||
-		    restart_get_grid_cell(r, &b->style, cause) != 0 ||
-		    ckpt_get_blob(r, &tbuf, &tlen, 65536, cause) != 0)
+		    restart_get_grid_cell(r, &b->style,
+		    validate_only ? NULL : &b->style_link_id,
+		    validate_only ? NULL : &b->style_link_uri, cause) != 0)
+			return (-1);
+		if (validate_only) {
+			if (ckpt_skip_blob(r, &tlen, 65536, cause) != 0)
+				return (-1);
+		} else if (ckpt_get_blob(r, &tbuf, &tlen, 65536, cause) != 0)
 			return (-1);
 
 		if (b->meta.s == 0 || b->meta.s > 7 ||
@@ -196,9 +201,7 @@ decode_os66(struct ckpt_reader *r, __unused uint16_t ver,
 			xasprintf(cause, "invalid OS66 block metadata");
 			return (-1);
 		}
-		if (validate_only) {
-			free(tbuf);
-		} else {
+		if (!validate_only) {
 			b->text = (char *)tbuf;
 			b->text_len = tlen;
 		}
@@ -215,6 +218,7 @@ restart_apply_osc66(struct restart_staging *st)
 		const struct stg_osc66_block	*b = &st->osc66_blocks[i];
 		struct window_pane		*wp;
 		struct grid			*gd;
+		struct grid_cell		 style;
 
 		wp = window_pane_find_by_id(b->term_id);
 		if (wp == NULL)
@@ -223,8 +227,16 @@ restart_apply_osc66(struct restart_staging *st)
 		    wp->base.grid : wp->base.saved_grid;
 		if (gd == NULL)
 			continue;
+		style = b->style;
+		if (b->style_link_uri != NULL) {
+			if (wp->base.hyperlinks == NULL)
+				wp->base.hyperlinks = hyperlinks_init();
+			style.link = hyperlinks_put(wp->base.hyperlinks,
+			    b->style_link_uri,
+			    b->style_link_id != NULL ? b->style_link_id : "");
+		}
 		text_sizing_checkpoint_restore_block(gd, b->rel_y, b->x, b->bx,
-		    &b->meta, &b->style, b->text != NULL ? b->text : "",
+		    &b->meta, &style, b->text != NULL ? b->text : "",
 		    b->text_len);
 	}
 }
@@ -257,17 +269,13 @@ decode_imgd(struct ckpt_reader *r, __unused uint16_t ver,
 	if (count == 0)
 		return (0);
 
-	if (!validate_only) {
-		st->images = xcalloc((size_t)count, sizeof *st->images);
-		st->image_count = (size_t)count;
-	}
+	/* Always populate metadata so probe & restore validate identically. */
+	st->images = xcalloc((size_t)count, sizeof *st->images);
+	st->image_count = (size_t)count;
 	for (i = 0; i < count; i++) {
-		struct stg_image_data	 tmp, *d;
+		struct stg_image_data	*d = &st->images[i];
 		u_char			*pix = NULL;
 		size_t			 psz = 0;
-
-		memset(&tmp, 0, sizeof tmp);
-		d = validate_only ? &tmp : &st->images[i];
 
 		if (ckpt_get_u32(r, &d->id, cause) != 0 ||
 		    ckpt_get_i32(r, &itype, cause) != 0 ||
@@ -291,11 +299,13 @@ decode_imgd(struct ckpt_reader *r, __unused uint16_t ver,
 		d->stride = (size_t)stride;
 
 		if (d->parent_id == 0) {
-			if (ckpt_get_blob(r, &pix, &psz, 0, cause) != 0)
-				return (-1);
-			if (validate_only)
-				free(pix);
-			else {
+			if (validate_only) {
+				if (ckpt_skip_blob(r, &psz, 0, cause) != 0)
+					return (-1);
+				d->size = psz;
+			} else {
+				if (ckpt_get_blob(r, &pix, &psz, 0, cause) != 0)
+					return (-1);
 				d->pixels = pix;
 				d->size = psz;
 			}
@@ -361,16 +371,12 @@ decode_imgp(struct ckpt_reader *r, __unused uint16_t ver,
 	if (count == 0)
 		return (0);
 
-	if (!validate_only) {
-		st->img_placements = xcalloc((size_t)count,
-		    sizeof *st->img_placements);
-		st->img_placement_count = (size_t)count;
-	}
+	/* Always populate IMGP records so probe validates refs identically. */
+	st->img_placements = xcalloc((size_t)count,
+	    sizeof *st->img_placements);
+	st->img_placement_count = (size_t)count;
 	for (i = 0; i < count; i++) {
-		struct stg_image_placement	 tmp, *p;
-
-		memset(&tmp, 0, sizeof tmp);
-		p = validate_only ? &tmp : &st->img_placements[i];
+		struct stg_image_placement	*p = &st->img_placements[i];
 
 		if (ckpt_get_u32(r, &p->term_id, cause) != 0 ||
 		    ckpt_get_u8(r, &p->grid_slot, cause) != 0 ||
@@ -404,6 +410,97 @@ decode_imgp(struct ckpt_reader *r, __unused uint16_t ver,
 	return (0);
 }
 
+static int
+encode_kity(struct ckpt_writer *w, __unused const struct restart_encode_ctx *ctx,
+    char **cause)
+{
+	struct window		*win;
+	struct window_pane	*wp;
+	uint64_t		 count = 0;
+
+	RB_FOREACH(win, windows, &windows) {
+		TAILQ_FOREACH(wp, &win->panes, entry) {
+			void **kp = input_kitty_state_ptr(wp->ictx);
+
+			if (kp != NULL && *kp != NULL)
+				count += kitty_checkpoint_count(*kp);
+		}
+	}
+	if (ckpt_put_varint(w, count, cause) != 0)
+		return (-1);
+	if (count == 0)
+		return (0);
+
+	RB_FOREACH(win, windows, &windows) {
+		TAILQ_FOREACH(wp, &win->panes, entry) {
+			void **kp = input_kitty_state_ptr(wp->ictx);
+
+			if (kp != NULL && *kp != NULL &&
+			    kitty_checkpoint_encode(w, wp->id, *kp, cause) != 0)
+				return (-1);
+		}
+	}
+	return (0);
+}
+
+static int
+decode_kity(struct ckpt_reader *r, __unused uint16_t ver,
+    struct restart_staging *st, __unused int validate_only, char **cause)
+{
+	uint64_t	count, pcount, i, j;
+
+	if (ckpt_get_varint(r, &count, cause) != 0)
+		return (-1);
+	if (count > MAX_EXT_ITEMS) {
+		xasprintf(cause, "too many KITY entries");
+		return (-1);
+	}
+	if (count == 0)
+		return (0);
+
+	st->kitty_maps = xcalloc((size_t)count, sizeof *st->kitty_maps);
+	st->kitty_map_count = (size_t)count;
+	for (i = 0; i < count; i++) {
+		struct stg_kitty_map	*km = &st->kitty_maps[i];
+
+		if (ckpt_get_u32(r, &km->term_id, cause) != 0 ||
+		    ckpt_get_u32(r, &km->kitty_id, cause) != 0 ||
+		    ckpt_get_u32(r, &km->image_id, cause) != 0 ||
+		    ckpt_get_varint(r, &pcount, cause) != 0)
+			return (-1);
+		if (pcount > 65536) {
+			xasprintf(cause, "too many KITY placements");
+			return (-1);
+		}
+		if (pcount != 0) {
+			km->placements = xcalloc((size_t)pcount,
+			    sizeof *km->placements);
+			km->placement_count = (size_t)pcount;
+			for (j = 0; j < pcount; j++) {
+				if (ckpt_get_u32(r,
+				    &km->placements[j].kitty_id, cause) != 0 ||
+				    ckpt_get_u32(r,
+				    &km->placements[j].image_id, cause) != 0)
+					return (-1);
+			}
+		}
+	}
+	return (0);
+}
+
+static struct image *
+find_restored_image(const struct restart_staging *st, struct image *const *map,
+    u_int old_id)
+{
+	size_t	i;
+
+	for (i = 0; i < st->image_count; i++) {
+		if (st->images[i].id == old_id)
+			return (map[i]);
+	}
+	return (NULL);
+}
+
 void
 restart_apply_images(struct restart_staging *st)
 {
@@ -422,16 +519,11 @@ restart_apply_images(struct restart_staging *st)
 	}
 	/* Pass 2: child images referencing restored parents. */
 	for (i = 0; i < st->image_count; i++) {
-		struct image	*parent = NULL;
+		struct image	*parent;
 
 		if (st->images[i].parent_id == 0)
 			continue;
-		for (j = 0; j < st->image_count; j++) {
-			if (st->images[j].id == st->images[i].parent_id) {
-				parent = map[j];
-				break;
-			}
-		}
+		parent = find_restored_image(st, map, st->images[i].parent_id);
 		if (parent != NULL)
 			map[i] = image_checkpoint_restore_one(&st->images[i],
 			    parent);
@@ -442,7 +534,7 @@ restart_apply_images(struct restart_staging *st)
 		const struct stg_image_placement *p = &st->img_placements[i];
 		struct window_pane		 *wp;
 		struct grid			 *gd;
-		struct image			 *im = NULL;
+		struct image			 *im;
 
 		wp = window_pane_find_by_id(p->term_id);
 		if (wp == NULL)
@@ -451,19 +543,45 @@ restart_apply_images(struct restart_staging *st)
 		    wp->base.grid : wp->base.saved_grid;
 		if (gd == NULL)
 			continue;
-		for (j = 0; j < st->image_count; j++) {
-			if (st->images[j].id == p->image_id) {
-				im = map[j];
-				break;
-			}
-		}
+		im = find_restored_image(st, map, p->image_id);
 		if (im != NULL)
 			image_grid_checkpoint_restore_placement(gd, im, p->x,
 			    p->recover_from, p->scroll, p->spans,
 			    p->span_count);
 	}
 
-	/* Drop initial creation reference so placements solely own the images. */
+	/* Restore Kitty image ID & placement ownership BEFORE dropping refs. */
+	for (i = 0; i < st->kitty_map_count; i++) {
+		const struct stg_kitty_map	*km = &st->kitty_maps[i];
+		struct window_pane		*wp;
+		struct image			*root_im;
+		void				**kp;
+		u_int				*pkids = NULL;
+		struct image			**pims = NULL;
+
+		wp = window_pane_find_by_id(km->term_id);
+		if (wp == NULL || wp->ictx == NULL)
+			continue;
+		kp = input_kitty_state_ptr(wp->ictx);
+		root_im = find_restored_image(st, map, km->image_id);
+		if (kp == NULL || root_im == NULL)
+			continue;
+		if (km->placement_count != 0) {
+			pkids = xcalloc(km->placement_count, sizeof *pkids);
+			pims = xcalloc(km->placement_count, sizeof *pims);
+			for (j = 0; j < km->placement_count; j++) {
+				pkids[j] = km->placements[j].kitty_id;
+				pims[j] = find_restored_image(st, map,
+				    km->placements[j].image_id);
+			}
+		}
+		kitty_checkpoint_restore(kp, km->kitty_id, root_im, pkids,
+		    pims, km->placement_count);
+		free(pkids);
+		free(pims);
+	}
+
+	/* Drop initial creation reference so placements & Kitty own images. */
 	for (i = 0; i < st->image_count; i++) {
 		if (map[i] != NULL)
 			image_free(map[i]);
@@ -480,6 +598,11 @@ static const struct restart_section_ops sec_imgp = {
 	.fourcc = "IMGP", .schema_version = 1, .min_version = 1,
 	.flags = CKPT_CHUNK_ANCILLARY, .encode_order = 150,
 	.encode = encode_imgp, .decode = decode_imgp
+};
+static const struct restart_section_ops sec_kity = {
+	.fourcc = "KITY", .schema_version = 1, .min_version = 1,
+	.flags = CKPT_CHUNK_ANCILLARY, .encode_order = 160,
+	.encode = encode_kity, .decode = decode_kity
 };
 #else
 void
@@ -517,5 +640,6 @@ restart_codec_images_register(void)
 #ifdef ENABLE_IMAGES
 	restart_register_section(&sec_imgd);
 	restart_register_section(&sec_imgp);
+	restart_register_section(&sec_kity);
 #endif
 }

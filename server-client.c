@@ -429,15 +429,20 @@ server_client_lost(struct client *c)
 	TAILQ_INSERT_TAIL(&dead_clients, c, entry);
 	log_debug("lost client %p", c);
 
-	cmd_wait_for_client_lost(c);
-	cmdq_next(c);
+	if (!server_restart_is_committed()) {
+		cmd_wait_for_client_lost(c);
+		cmdq_next(c);
 
-	if (c->flags & CLIENT_ATTACHED) {
-		server_client_attached_lost(c);
-		events_fire_client("client-detached", c);
+		if (c->flags & CLIENT_ATTACHED) {
+			server_client_attached_lost(c);
+			events_fire_client("client-detached", c);
+		}
+		if (c->name != NULL &&
+		    (c->flags & (CLIENT_CONTROL|CLIENT_TERMINAL)))
+			events_fire_client("client-closed", c);
+	} else if (c->session != NULL && c->session->attached > 0) {
+		c->session->attached--;
 	}
-	if (c->name != NULL && (c->flags & (CLIENT_CONTROL|CLIENT_TERMINAL)))
-		events_fire_client("client-closed", c);
 
 	c->session = NULL;
 	c->last_session = NULL;
@@ -2515,6 +2520,7 @@ server_client_check_exit(struct client *c, int force)
 		mr.reattach_flags = c->flags &
 		    (CLIENT_READONLY|CLIENT_IGNORESIZE|CLIENT_UTF8);
 		mr.timeout_ms = 10000;
+		mr.instance_id = server_restart_instance_id();
 		size = sizeof mr + slen + plen;
 		data = xmalloc(size);
 		memcpy(data, &mr, sizeof mr);
@@ -2781,6 +2787,14 @@ server_client_dispatch(struct imsg *imsg, void *arg)
 
 	datalen = imsg->hdr.len - IMSG_HEADER_SIZE;
 
+	if (server_restart_is_committed()) {
+		if (imsg->hdr.type == MSG_EXITING && datalen == 0) {
+			tty_close(&c->tty);
+			proc_send(c->peer, MSG_EXITED, -1, NULL, 0);
+		}
+		return;
+	}
+
 	switch (imsg->hdr.type) {
 	case MSG_IDENTIFY_CLIENTPID:
 	case MSG_IDENTIFY_CWD:
@@ -2792,6 +2806,7 @@ server_client_dispatch(struct imsg *imsg, void *arg)
 	case MSG_IDENTIFY_STDOUT:
 	case MSG_IDENTIFY_TERM:
 	case MSG_IDENTIFY_TERMINFO:
+	case MSG_IDENTIFY_RESTART_EXPECT:
 	case MSG_IDENTIFY_TTYNAME:
 	case MSG_IDENTIFY_DONE:
 		if (server_client_dispatch_identify(c, imsg) != 0)
@@ -3042,6 +3057,38 @@ server_client_dispatch_identify(struct client *c, struct imsg *imsg)
 		c->term_caps[c->term_ncaps++] = xstrdup(data);
 		log_debug("client %p IDENTIFY_TERMINFO %s", c, data);
 		break;
+	case MSG_IDENTIFY_RESTART_EXPECT: {
+		struct msg_restart_expect	re;
+		uint64_t			cur_inst;
+		uint32_t			cur_gen;
+
+		if (datalen != sizeof re)
+			return (-1);
+		memcpy(&re, data, sizeof re);
+		cur_inst = server_restart_instance_id();
+		cur_gen = server_restart_generation();
+		if (re.instance_id != cur_inst) {
+			free(c->exit_message);
+			c->exit_message = xstrdup(
+			    "server instance mismatch during reattach");
+			c->exit_type = CLIENT_EXIT_RETURN;
+			c->retval = 1;
+			c->flags |= CLIENT_EXIT;
+		} else if (re.expected_generation > 1 &&
+		    cur_gen < re.expected_generation - 1) {
+			free(c->exit_message);
+			c->exit_message = xstrdup(
+			    "server generation mismatch during reattach");
+			c->exit_type = CLIENT_EXIT_RETURN;
+			c->retval = 1;
+			c->flags |= CLIENT_EXIT;
+		}
+		log_debug("client %p IDENTIFY_RESTART_EXPECT inst=%llx/%llx "
+		    "gen=%u/%u", c, (unsigned long long)re.instance_id,
+		    (unsigned long long)cur_inst, re.expected_generation,
+		    cur_gen);
+		break;
+	}
 	case MSG_IDENTIFY_TTYNAME:
 		if (datalen == 0 || data[datalen - 1] != '\0')
 			return (-1);

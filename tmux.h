@@ -3454,6 +3454,7 @@ void	cmd_wait_for_flush(void);
 
 /* client.c */
 int	client_main(struct event_base *, int, char **, uint64_t, int);
+void	client_add_feat_override(const char *);
 
 /* key-bindings.c */
 struct key_table *key_bindings_get_table(const char *, int);

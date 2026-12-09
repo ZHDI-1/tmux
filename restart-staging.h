@@ -90,6 +90,29 @@ struct stg_paste_buf {
 	time_t		 created;
 };
 
+struct stg_wait_channel {
+	char	*name;
+	int	 locked;
+	int	 woken;
+};
+
+#define RESTART_HOOK_SCOPE_GLOBAL	0
+#define RESTART_HOOK_SCOPE_GLOBAL_S	1
+#define RESTART_HOOK_SCOPE_GLOBAL_W	2
+#define RESTART_HOOK_SCOPE_SESSION	3
+#define RESTART_HOOK_SCOPE_WINDOW	4
+#define RESTART_HOOK_SCOPE_PANE		5
+
+struct stg_hook_monitor {
+	uint8_t	 scope;
+	u_int	 owner_id;
+	char	*name;
+	int	 type;
+	int	 id;
+	char	*format;
+	int	 flags;
+};
+
 struct stg_winlink {
 	int		 idx;
 	u_int		 window_id;
@@ -110,6 +133,7 @@ struct stg_session {
 	struct stg_options	 options;
 	struct stg_environ	 env;
 	char			*group_name;
+	u_int			 group_order;
 	int			 curw_idx;
 	int			*lastw_idxs;
 	size_t			 lastw_count;
@@ -199,12 +223,16 @@ struct stg_term {
 	int			 mode, default_mode;
 	u_int			 saved_cx, saved_cy;
 	struct grid_cell	 saved_cell;
+	char			*saved_cell_link_id;
+	char			*saved_cell_link_uri;
 	int			 saved_flags;
 	u_char			*tabs;
 	size_t			 tabs_bytes;
 	int			 pb_state;
 	int			 pb_progress;
 	uint8_t			 has_alt_screen;
+	uint8_t			 has_primary_grid;
+	uint8_t			 has_alt_grid;
 
 	/* Decoded live grid objects & hyperlinks (NULL during validate_only). */
 	struct grid		*primary_grid;
@@ -248,6 +276,8 @@ struct stg_osc66_block {
 	u_int			 bx;
 	struct sized_text_meta	 meta;
 	struct grid_cell	 style;
+	char			*style_link_id;
+	char			*style_link_uri;
 	char			*text;
 	size_t			 text_len;
 };
@@ -289,6 +319,19 @@ struct stg_image_placement {
 	size_t			 span_count;
 };
 
+struct stg_kitty_placement {
+	u_int			 kitty_id;
+	u_int			 image_id;
+};
+
+struct stg_kitty_map {
+	u_int				 term_id;
+	u_int				 kitty_id;
+	u_int				 image_id;
+	struct stg_kitty_placement	*placements;
+	size_t				 placement_count;
+};
+
 struct restart_staging {
 	/* FDMN */
 	int				 has_fdmn;
@@ -300,6 +343,8 @@ struct restart_staging {
 	u_int				 next_session_id;
 	u_int				 next_window_id;
 	u_int				 next_window_pane_id;
+	u_int				 next_active_point;
+	uint64_t			 instance_id;
 	struct timeval			 start_time;
 	int				 has_marked;
 	u_int				 marked_session_id;
@@ -316,6 +361,18 @@ struct restart_staging {
 	int				 has_keys;
 	struct stg_key_table		*key_tables;
 	size_t				 key_table_count;
+
+	/* WAIT */
+	int				 has_wait;
+	struct stg_wait_channel		*wait_channels;
+	size_t				 wait_channel_count;
+
+	/* HOOK */
+	int				 has_hook;
+	char				**custom_hooks;
+	size_t				 custom_hook_count;
+	struct stg_hook_monitor		*hook_monitors;
+	size_t				 hook_monitor_count;
 
 	/* PAST */
 	u_int				 paste_next_index;
@@ -340,6 +397,8 @@ struct restart_staging {
 	size_t				 image_count;
 	struct stg_image_placement	*img_placements;
 	size_t				 img_placement_count;
+	struct stg_kitty_map		*kitty_maps;
+	size_t				 kitty_map_count;
 };
 
 /* Staging lifecycle & lookup helpers. */
@@ -356,9 +415,9 @@ int			 restart_staging_publish(struct restart_staging *,
 
 /* Grid cell wire helpers shared across core/grid/osc66 codecs. */
 int	 restart_put_grid_cell(struct ckpt_writer *, const struct grid_cell *,
-	     char **);
+	     struct hyperlinks *, char **);
 int	 restart_get_grid_cell(struct ckpt_reader *, struct grid_cell *,
-	     char **);
+	     char **, char **, char **);
 
 /* Section registration hooks implemented by codec modules. */
 void	 restart_codec_core_register(void);
@@ -371,18 +430,24 @@ void	 restart_apply_images(struct restart_staging *);
 
 /* Coordinator API (server-restart.c). */
 int	 server_restart_restore(struct restart_activation *, char **);
-int	 server_restart_start(const char *, int, char **);
+int	 server_restart_start(struct client *, const char *, int, char **);
 int	 server_restart_is_committed(void);
+int	 server_restart_in_transaction(void);
+void	 server_restart_mark_sigchld_pending(void);
 int	 server_restart_exec_finish(int, char **);
 void	 server_restart_resume_after_exec_fail(void);
 int	 server_restart_in_grace_period(void);
 void	 server_restart_note_client_attached(void);
 uint32_t server_restart_generation(void);
+uint64_t server_restart_instance_id(void);
+void	 server_restart_set_instance_id(uint64_t);
 const char *server_restart_target_path(void);
 
 /* Small module boundary helpers (Firewall 2). */
 void	 window_set_next_ids(u_int, u_int);
 void	 window_get_next_ids(u_int *, u_int *);
+u_int	 window_get_next_active_point(void);
+void	 window_set_next_active_point(u_int);
 struct window *window_create_restored(u_int, u_int, u_int, u_int, u_int);
 struct window_pane *window_pane_create_restored(struct window *, u_int, u_int,
 	     u_int, u_int);
@@ -397,9 +462,17 @@ void	 server_acl_clear(void);
 void	 server_acl_foreach(void (*)(uint64_t, int, void *), void *);
 void	 server_acl_restore_entry(uint64_t, int);
 void	 key_bindings_clear_all(void);
+void	 key_bindings_clear_active(void);
+void	 hooks_foreach_custom_event(void (*)(const char *, void *), void *);
+int	 hooks_monitor_get_full(struct options_entry *, enum monitor_type *,
+	     int *, const char **, int *);
 void	 proc_set_peer_read(struct tmuxpeer *, int);
 void	 server_child_sweep(void);
 void	 session_group_restore_add(struct session_group *, struct session *);
+int	 cmd_wait_for_has_waiters(void);
+void	 cmd_wait_for_foreach_state(void (*)(const char *, int, int, void *),
+	     void *);
+void	 cmd_wait_for_restore_state(const char *, int, int);
 /* Firewall 2 compact row-view and run-builder types for GRID codec. */
 struct grid_row_cell {
 	utf8_char	 uc;
@@ -445,7 +518,8 @@ void	 grid_builder_ascii_run(struct grid_line_builder *,
 	     const struct grid_builder_style *, const u_char *, u_int);
 void	 grid_builder_rle_blank(struct grid_line_builder *,
 	     const struct grid_builder_style *, u_int);
-void	 grid_builder_padding(struct grid_line_builder *, u_int);
+void	 grid_builder_padding(struct grid_line_builder *,
+	     const struct grid_builder_style *, u_int);
 void	 grid_builder_utf8(struct grid_line_builder *,
 	     const struct grid_builder_style *, utf8_char, u_char, u_char);
 void	 grid_builder_tab(struct grid_line_builder *,
@@ -458,13 +532,16 @@ int	 hyperlinks_get_entry(struct hyperlinks *, u_int, const char **,
 int	 input_checkpoint_encode(struct input_ctx *, u_char **, size_t *);
 int	 input_checkpoint_decode(struct input_ctx *, const u_char *, size_t,
 	     char **);
+void	 input_export_queued_replies(struct input_ctx *, u_char **, size_t *);
 size_t	 text_sizing_checkpoint_count(const struct grid *);
 int	 text_sizing_checkpoint_encode_grid(struct ckpt_writer *, u_int,
-	     uint8_t, const struct grid *, char **);
+	     uint8_t, const struct grid *, struct hyperlinks *, char **);
 void	 text_sizing_checkpoint_restore_block(struct grid *, u_int, u_int,
 	     u_int, const struct sized_text_meta *, const struct grid_cell *,
 	     const char *, size_t);
 #ifdef ENABLE_IMAGES
+int	 image_checkpoint_validate_geom(const struct stg_image_data *, size_t,
+	     char **);
 int	 image_checkpoint_encode_all(struct ckpt_writer *, char **);
 struct image *image_checkpoint_restore_one(const struct stg_image_data *,
 	     struct image *);
@@ -473,6 +550,11 @@ int	 image_grid_checkpoint_encode_grid(struct ckpt_writer *, u_int,
 	     uint8_t, const struct grid *, char **);
 void	 image_grid_checkpoint_restore_placement(struct grid *, struct image *,
 	     u_int, u_int, int, const struct stg_image_span *, size_t);
+void	**input_kitty_state_ptr(struct input_ctx *);
+size_t	 kitty_checkpoint_count(void *);
+int	 kitty_checkpoint_encode(struct ckpt_writer *, u_int, void *, char **);
+void	 kitty_checkpoint_restore(void **, u_int, struct image *,
+	     const u_int *, struct image *const *, size_t);
 #endif
 
 #endif /* TMUX_RESTART_STAGING_H */

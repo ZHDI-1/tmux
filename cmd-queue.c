@@ -26,6 +26,7 @@
 #include <unistd.h>
 
 #include "tmux.h"
+#include "restart-staging.h"
 
 /* Command queue item type. */
 enum cmdq_type {
@@ -821,6 +822,8 @@ cmdq_next(struct client *c)
 	u_int			 items = 0;
 	static u_int		 number;
 
+	if (server_restart_is_committed())
+		return (0);
 	if (TAILQ_EMPTY(&queue->list)) {
 		log_debug("%s %s: empty", __func__, name);
 		return (0);
@@ -873,6 +876,10 @@ cmdq_next(struct client *c)
 				break;
 			}
 			item->flags |= CMDQ_FIRED;
+			if (server_restart_is_committed()) {
+				queue->item = NULL;
+				return (0);
+			}
 
 			if (retval == CMD_RETURN_WAIT) {
 				item->flags |= CMDQ_WAITING;

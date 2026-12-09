@@ -27,6 +27,7 @@
 #include <unistd.h>
 
 #include "tmux.h"
+#include "restart-staging.h"
 
 static void	server_destroy_session_group(struct session *);
 static void	server_fire_pane_exit(const char *, struct window_pane *);
@@ -536,8 +537,11 @@ server_check_unattached(void)
 
 	/*
 	 * If any sessions are no longer attached and have destroy-unattached
-	 * set, collect them.
+	 * set, collect them. Never destroy sessions during a live-upgrade
+	 * transaction or post-restore reconnect grace period.
 	 */
+	if (server_restart_in_transaction() || server_restart_in_grace_period())
+		return;
 	RB_FOREACH(s, sessions, &sessions) {
 		if (s->attached != 0)
 			continue;

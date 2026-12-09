@@ -6,6 +6,7 @@
  */
 
 #include <sys/types.h>
+#include <sys/stat.h>
 
 #include <fcntl.h>
 #include <stdlib.h>
@@ -19,6 +20,88 @@
 /* Optional ancillary apply hooks implemented in Phase 2 (weak/no-op if empty). */
 void	 restart_apply_osc66(struct restart_staging *);
 void	 restart_apply_images(struct restart_staging *);
+
+/* Small O(1) open-addressed u_int -> size_t index map for O(N) validation. */
+struct u32_idx_slot {
+	u_int	 key;
+	size_t	 val;
+	u_char	 used;
+};
+
+struct u32_idx_map {
+	struct u32_idx_slot	*slots;
+	size_t			 cap;
+	size_t			 count;
+};
+
+static void
+u32_idx_init(struct u32_idx_map *m, size_t expected)
+{
+	size_t	cap = 16;
+
+	while (cap < expected * 2 + 8)
+		cap *= 2;
+	m->slots = xcalloc(cap, sizeof *m->slots);
+	m->cap = cap;
+	m->count = 0;
+}
+
+static void
+u32_idx_free(struct u32_idx_map *m)
+{
+	free(m->slots);
+	m->slots = NULL;
+	m->cap = m->count = 0;
+}
+
+/* Returns 0 on insert, -1 on duplicate key. */
+static int
+u32_idx_insert(struct u32_idx_map *m, u_int key, size_t val)
+{
+	size_t	idx;
+
+	if (m->cap == 0)
+		u32_idx_init(m, 8);
+	idx = (key * 2654435761U) & (m->cap - 1);
+	while (m->slots[idx].used) {
+		if (m->slots[idx].key == key)
+			return (-1);
+		idx = (idx + 1) & (m->cap - 1);
+	}
+	m->slots[idx].used = 1;
+	m->slots[idx].key = key;
+	m->slots[idx].val = val;
+	m->count++;
+	return (0);
+}
+
+static int
+u32_idx_find(const struct u32_idx_map *m, u_int key, size_t *out)
+{
+	size_t	idx;
+
+	if (m->cap == 0)
+		return (0);
+	idx = (key * 2654435761U) & (m->cap - 1);
+	while (m->slots[idx].used) {
+		if (m->slots[idx].key == key) {
+			if (out != NULL)
+				*out = m->slots[idx].val;
+			return (1);
+		}
+		idx = (idx + 1) & (m->cap - 1);
+	}
+	return (0);
+}
+
+static int
+str_ptr_cmp(const void *a, const void *b)
+{
+	const char *const *sa = a;
+	const char *const *sb = b;
+
+	return (strcmp(*sa, *sb));
+}
 
 /* Apply serialized name-addressed options onto a target struct options. */
 static void
@@ -89,11 +172,107 @@ apply_stg_environ(struct environ *env, const struct stg_environ *src)
 	for (i = 0; i < src->count; i++) {
 		const struct stg_env_entry	*en = &src->entries[i];
 
+		if (strcmp(en->name, RESTART_ENV_HANDOFF) == 0 ||
+		    strcmp(en->name, RESTART_ENV_CHECK) == 0)
+			continue;
 		if (en->value == NULL)
 			environ_clear(env, en->name);
 		else
 			environ_set(env, en->name, en->flags, "%s", en->value);
 	}
+}
+
+static int
+validate_layout_node(const struct stg_layout_node *node, u_int win_id,
+    const struct restart_staging *st, const struct u32_idx_map *pane_map,
+    char **cause)
+{
+	size_t	i, pidx;
+
+	if (node == NULL)
+		return (0);
+	if (node->type == LAYOUT_WINDOWPANE) {
+		if (node->has_pane) {
+			if (!u32_idx_find(pane_map, node->pane_id, &pidx) ||
+			    st->panes[pidx].window_id != win_id) {
+				xasprintf(cause,
+				    "layout leaf references invalid pane %%%u "
+				    "for window @%u", node->pane_id, win_id);
+				return (-1);
+			}
+		}
+		return (0);
+	}
+	for (i = 0; i < node->child_count; i++) {
+		if (validate_layout_node(&node->children[i], win_id, st,
+		    pane_map, cause) != 0)
+			return (-1);
+	}
+	return (0);
+}
+
+static int
+validate_key_bindings_parse(const struct restart_staging *st, char **cause)
+{
+	const struct options_table_entry	*oe;
+	struct options				*saved_opts, *tmp_opts;
+	struct environ				*saved_env, *tmp_env = NULL;
+	size_t					 i, j;
+	int					 rc = 0;
+
+	if (!st->has_keys || st->key_table_count == 0)
+		return (0);
+
+	/*
+	 * Parse every persisted key binding against a private staging copy of
+	 * global_options (so user-defined command-alias entries resolve
+	 * identically in probe and restore without mutating live globals).
+	 */
+	tmp_opts = options_create(NULL);
+	saved_opts = global_options;
+	global_options = tmp_opts;
+
+	saved_env = global_environ;
+	if (global_environ == NULL) {
+		tmp_env = environ_create();
+		apply_stg_environ(tmp_env, &st->global_environ);
+		global_environ = tmp_env;
+	}
+
+	for (oe = options_table; oe->name != NULL; oe++) {
+		if (oe->scope & OPTIONS_TABLE_SERVER)
+			options_default(tmp_opts, oe);
+	}
+	apply_stg_options(tmp_opts, &st->global_options);
+
+	for (i = 0; i < st->key_table_count && rc == 0; i++) {
+		const struct stg_key_table	*kt = &st->key_tables[i];
+
+		for (j = 0; j < kt->count; j++) {
+			const struct stg_key_binding	*kb = &kt->bindings[j];
+			struct cmd_parse_result		*pr;
+
+			pr = cmd_parse_from_string(kb->cmd_str, NULL);
+			if (pr->status != CMD_PARSE_SUCCESS) {
+				xasprintf(cause,
+				    "invalid key binding in table '%s': %s",
+				    kt->name,
+				    pr->error != NULL ? pr->error : "parse error");
+				free(pr->error);
+				rc = -1;
+				break;
+			}
+			cmd_list_free(pr->cmdlist);
+		}
+	}
+
+	global_options = saved_opts;
+	options_free(tmp_opts);
+	if (tmp_env != NULL) {
+		global_environ = saved_env;
+		environ_free(tmp_env);
+	}
+	return (rc);
 }
 
 static struct layout_cell *
@@ -135,165 +314,409 @@ int
 restart_staging_validate(struct restart_staging *st,
     struct restart_activation *act, int validate_only, char **cause)
 {
-	size_t	 i, j, live_terms = 0;
-	uint8_t	*win_linked = NULL;
-	uint8_t	*fd_matched = NULL;
+	struct u32_idx_map	 sess_map, win_map, term_map, pane_map;
+	struct u32_idx_map	 fd_term_map, fd_num_map;
+#ifdef ENABLE_IMAGES
+	struct u32_idx_map	 img_map;
+#endif
+	size_t			 i, j, idx, live_terms = 0;
+	uint8_t			*win_linked = NULL;
+	u_int			*term_refs = NULL;
+	size_t			*win_pane_counts = NULL;
+	const char		**snames = NULL;
+	int			 rc = -1;
+
+	memset(&sess_map, 0, sizeof sess_map);
+	memset(&win_map, 0, sizeof win_map);
+	memset(&term_map, 0, sizeof term_map);
+	memset(&pane_map, 0, sizeof pane_map);
+	memset(&fd_term_map, 0, sizeof fd_term_map);
+	memset(&fd_num_map, 0, sizeof fd_num_map);
+#ifdef ENABLE_IMAGES
+	memset(&img_map, 0, sizeof img_map);
+#endif
 
 	if (!st->has_fdmn || !st->has_glob) {
 		xasprintf(cause, "checkpoint missing required FDMN or GLOB");
-		return (-1);
+		goto out;
 	}
 
-	/* Check duplicate session IDs and names. */
+	/* 1. Sessions: unique IDs and unique names in O(N log N). */
+	u32_idx_init(&sess_map, st->session_count);
+	if (st->session_count != 0)
+		snames = xcalloc(st->session_count, sizeof *snames);
 	for (i = 0; i < st->session_count; i++) {
-		for (j = i + 1; j < st->session_count; j++) {
-			if (st->sessions[i].id == st->sessions[j].id ||
-			    strcmp(st->sessions[i].name,
-			    st->sessions[j].name) == 0) {
-				xasprintf(cause, "duplicate session in ckpt");
-				return (-1);
+		if (u32_idx_insert(&sess_map, st->sessions[i].id, i) != 0) {
+			xasprintf(cause, "duplicate session $%u in ckpt",
+			    st->sessions[i].id);
+			goto out;
+		}
+		snames[i] = st->sessions[i].name;
+	}
+	if (st->session_count > 1) {
+		qsort(snames, st->session_count, sizeof *snames, str_ptr_cmp);
+		for (i = 1; i < st->session_count; i++) {
+			if (strcmp(snames[i - 1], snames[i]) == 0) {
+				xasprintf(cause,
+				    "duplicate session name '%s' in ckpt",
+				    snames[i]);
+				goto out;
 			}
 		}
 	}
 
-	/* Check duplicate window IDs. */
+	/* 2. Windows: unique IDs. */
+	u32_idx_init(&win_map, st->window_count);
 	for (i = 0; i < st->window_count; i++) {
-		for (j = i + 1; j < st->window_count; j++) {
-			if (st->windows[i].id == st->windows[j].id) {
-				xasprintf(cause, "duplicate window @%u",
-				    st->windows[i].id);
-				return (-1);
-			}
+		if (u32_idx_insert(&win_map, st->windows[i].id, i) != 0) {
+			xasprintf(cause, "duplicate window @%u",
+			    st->windows[i].id);
+			goto out;
 		}
 	}
 
-	/* Check every winlink references an existing window; no orphan wins. */
+	/* 3. Winlinks: valid windows, unique indices per session, no orphans. */
 	if (st->window_count != 0)
 		win_linked = xcalloc(st->window_count, 1);
 	for (i = 0; i < st->session_count; i++) {
-		struct stg_session		*ss = &st->sessions[i];
+		struct stg_session	*ss = &st->sessions[i];
+		struct u32_idx_map	 wl_idx_map;
 
+		memset(&wl_idx_map, 0, sizeof wl_idx_map);
+		u32_idx_init(&wl_idx_map, ss->winlink_count);
 		for (j = 0; j < ss->winlink_count; j++) {
-			size_t	k;
-			int	found = 0;
-
-			for (k = 0; k < st->window_count; k++) {
-				if (st->windows[k].id ==
-				    ss->winlinks[j].window_id) {
-					win_linked[k] = 1;
-					found = 1;
-					break;
-				}
+			if (u32_idx_insert(&wl_idx_map,
+			    (u_int)ss->winlinks[j].idx, j) != 0) {
+				u32_idx_free(&wl_idx_map);
+				xasprintf(cause,
+				    "session %s has duplicate winlink %d",
+				    ss->name, ss->winlinks[j].idx);
+				goto out;
 			}
-			if (!found) {
-				free(win_linked);
+			if (!u32_idx_find(&win_map, ss->winlinks[j].window_id,
+			    &idx)) {
+				u32_idx_free(&wl_idx_map);
 				xasprintf(cause,
 				    "session %s references unknown window @%u",
 				    ss->name, ss->winlinks[j].window_id);
-				return (-1);
+				goto out;
 			}
+			win_linked[idx] = 1;
 		}
+		u32_idx_free(&wl_idx_map);
 	}
 	for (i = 0; i < st->window_count; i++) {
 		if (!win_linked[i]) {
-			free(win_linked);
 			xasprintf(cause, "orphan window @%u in checkpoint",
 			    st->windows[i].id);
-			return (-1);
+			goto out;
 		}
 	}
-	free(win_linked);
 
-	/* Check duplicate term IDs & count live LOCAL_PTY terms. */
+	/* 4. Terms: unique IDs & required GRIDs (identical in probe & restore). */
+	u32_idx_init(&term_map, st->term_count);
+	if (st->term_count != 0)
+		term_refs = xcalloc(st->term_count, sizeof *term_refs);
 	for (i = 0; i < st->term_count; i++) {
-		for (j = i + 1; j < st->term_count; j++) {
-			if (st->terms[i].term_id == st->terms[j].term_id) {
-				xasprintf(cause, "duplicate term %u",
-				    st->terms[i].term_id);
-				return (-1);
-			}
+		const struct stg_term	*t = &st->terms[i];
+
+		if (u32_idx_insert(&term_map, t->term_id, i) != 0) {
+			xasprintf(cause, "duplicate term %u", t->term_id);
+			goto out;
 		}
-		if (!validate_only && st->terms[i].primary_grid == NULL) {
+		if (!t->has_primary_grid ||
+		    (!validate_only && t->primary_grid == NULL)) {
 			xasprintf(cause, "term %u missing primary GRID",
-			    st->terms[i].term_id);
-			return (-1);
+			    t->term_id);
+			goto out;
 		}
-		if (!validate_only && st->terms[i].has_alt_screen &&
-		    st->terms[i].alt_grid == NULL) {
+		if (t->has_alt_screen && (!t->has_alt_grid ||
+		    (!validate_only && t->alt_grid == NULL))) {
 			xasprintf(cause, "term %u missing alternate GRID",
-			    st->terms[i].term_id);
-			return (-1);
+			    t->term_id);
+			goto out;
 		}
-		if (st->terms[i].backend_kind == RESTART_BACKEND_LOCAL_PTY &&
-		    st->terms[i].is_live)
+		if (t->backend_kind == RESTART_BACKEND_LOCAL_PTY && t->is_live)
 			live_terms++;
 	}
 
-	/* Check every pane references valid window + term, unique pane IDs. */
+	/* 5. Panes: unique IDs, valid window + term, strict 1:1 TERM<->PANE. */
+	u32_idx_init(&pane_map, st->pane_count);
+	if (st->window_count != 0)
+		win_pane_counts = xcalloc(st->window_count,
+		    sizeof *win_pane_counts);
 	for (i = 0; i < st->pane_count; i++) {
-		for (j = i + 1; j < st->pane_count; j++) {
-			if (st->panes[i].pane_id == st->panes[j].pane_id) {
-				xasprintf(cause, "duplicate pane %%%u",
-				    st->panes[i].pane_id);
-				return (-1);
-			}
+		const struct stg_pane	*sp = &st->panes[i];
+		size_t			 widx, tidx;
+
+		if (u32_idx_insert(&pane_map, sp->pane_id, i) != 0) {
+			xasprintf(cause, "duplicate pane %%%u", sp->pane_id);
+			goto out;
 		}
-		if (restart_staging_find_window(st,
-		    st->panes[i].window_id) == NULL) {
+		if (!u32_idx_find(&win_map, sp->window_id, &widx)) {
 			xasprintf(cause, "pane %%%u references unknown @%u",
-			    st->panes[i].pane_id, st->panes[i].window_id);
-			return (-1);
+			    sp->pane_id, sp->window_id);
+			goto out;
 		}
-		if (restart_staging_find_term(st,
-		    st->panes[i].term_id) == NULL) {
+		if (!u32_idx_find(&term_map, sp->term_id, &tidx)) {
 			xasprintf(cause, "pane %%%u references unknown term %u",
-			    st->panes[i].pane_id, st->panes[i].term_id);
-			return (-1);
+			    sp->pane_id, sp->term_id);
+			goto out;
+		}
+		win_pane_counts[widx]++;
+		term_refs[tidx]++;
+	}
+	for (i = 0; i < st->term_count; i++) {
+		if (term_refs[i] != 1) {
+			xasprintf(cause,
+			    "V1 requires 1:1 TERM-to-PANE mapping "
+			    "(term %u has %u pane refs)",
+			    st->terms[i].term_id, term_refs[i]);
+			goto out;
 		}
 	}
 
-	/* Verify exact 1:1 (term_id, pid) match between live TERMs and FDMN. */
+	/* 6. Window pane_order, pointers, and layout tree consistency. */
+	for (i = 0; i < st->window_count; i++) {
+		const struct stg_window	*sw = &st->windows[i];
+		struct u32_idx_map	 ord_map;
+		size_t			 pidx;
+
+		if (sw->pane_order_count != win_pane_counts[i]) {
+			xasprintf(cause,
+			    "window @%u pane_order count %zu != pane count %zu",
+			    sw->id, sw->pane_order_count, win_pane_counts[i]);
+			goto out;
+		}
+		memset(&ord_map, 0, sizeof ord_map);
+		u32_idx_init(&ord_map, sw->pane_order_count);
+		for (j = 0; j < sw->pane_order_count; j++) {
+			u_int	pid = sw->pane_order[j];
+
+			if (u32_idx_insert(&ord_map, pid, j) != 0) {
+				u32_idx_free(&ord_map);
+				xasprintf(cause,
+				    "window @%u has duplicate pane %%%u in "
+				    "pane_order", sw->id, pid);
+				goto out;
+			}
+			if (!u32_idx_find(&pane_map, pid, &pidx) ||
+			    st->panes[pidx].window_id != sw->id) {
+				u32_idx_free(&ord_map);
+				xasprintf(cause,
+				    "window @%u pane_order references invalid "
+				    "pane %%%u", sw->id, pid);
+				goto out;
+			}
+		}
+		u32_idx_free(&ord_map);
+
+		if (sw->has_active && (!u32_idx_find(&pane_map,
+		    sw->active_pane_id, &pidx) ||
+		    st->panes[pidx].window_id != sw->id)) {
+			xasprintf(cause, "window @%u invalid active pane %%%u",
+			    sw->id, sw->active_pane_id);
+			goto out;
+		}
+		if (sw->has_modal && (!u32_idx_find(&pane_map,
+		    sw->modal_pane_id, &pidx) ||
+		    st->panes[pidx].window_id != sw->id)) {
+			xasprintf(cause, "window @%u invalid modal pane %%%u",
+			    sw->id, sw->modal_pane_id);
+			goto out;
+		}
+		if (sw->has_modal_last && (!u32_idx_find(&pane_map,
+		    sw->modal_last_id, &pidx) ||
+		    st->panes[pidx].window_id != sw->id)) {
+			xasprintf(cause,
+			    "window @%u invalid modal_last pane %%%u",
+			    sw->id, sw->modal_last_id);
+			goto out;
+		}
+		if (sw->has_was_zoomed && (!u32_idx_find(&pane_map,
+		    sw->was_zoomed_id, &pidx) ||
+		    st->panes[pidx].window_id != sw->id)) {
+			xasprintf(cause,
+			    "window @%u invalid was_zoomed pane %%%u",
+			    sw->id, sw->was_zoomed_id);
+			goto out;
+		}
+		if (validate_layout_node(sw->layout_root, sw->id, st,
+		    &pane_map, cause) != 0 ||
+		    validate_layout_node(sw->saved_layout_root, sw->id, st,
+		    &pane_map, cause) != 0)
+			goto out;
+	}
+
+	/* 7. Exact 1:1 (term_id, pid) + unique valid FD check for FDMN. */
 	if (live_terms != st->fd_count) {
 		xasprintf(cause,
 		    "FDMN count (%zu) != live terminal count (%zu)",
 		    st->fd_count, live_terms);
-		return (-1);
+		goto out;
 	}
-	if (st->fd_count != 0)
-		fd_matched = xcalloc(st->fd_count, 1);
+	u32_idx_init(&fd_term_map, st->fd_count);
+	u32_idx_init(&fd_num_map, st->fd_count);
+	for (i = 0; i < st->fd_count; i++) {
+		if (st->fds[i].fd < 3) {
+			xasprintf(cause, "FDMN entry %zu has low fd %d",
+			    i, st->fds[i].fd);
+			goto out;
+		}
+		if (u32_idx_insert(&fd_term_map, st->fds[i].term_id, i) != 0) {
+			xasprintf(cause, "duplicate FDMN term %u",
+			    st->fds[i].term_id);
+			goto out;
+		}
+		if (u32_idx_insert(&fd_num_map, (u_int)st->fds[i].fd, i) != 0) {
+			xasprintf(cause, "duplicate FDMN fd %d",
+			    st->fds[i].fd);
+			goto out;
+		}
+		if (!validate_only && act != NULL) {
+			struct stat	sb;
+
+			if (st->fds[i].fd == act->listen_fd ||
+			    st->fds[i].fd == act->state_fd) {
+				xasprintf(cause,
+				    "FDMN fd %d collides with control fd",
+				    st->fds[i].fd);
+				goto out;
+			}
+			if (fcntl(st->fds[i].fd, F_GETFD) == -1) {
+				xasprintf(cause,
+				    "inherited fd %d for term %u is not open",
+				    st->fds[i].fd, st->fds[i].term_id);
+				goto out;
+			}
+			if (fstat(st->fds[i].fd, &sb) != 0 ||
+			    !S_ISCHR(sb.st_mode)) {
+				xasprintf(cause,
+				    "inherited fd %d for term %u is not a TTY",
+				    st->fds[i].fd, st->fds[i].term_id);
+				goto out;
+			}
+		}
+	}
 	for (i = 0; i < st->term_count; i++) {
 		const struct stg_term	*t = &st->terms[i];
-		int			 matched = 0;
 
 		if (t->backend_kind != RESTART_BACKEND_LOCAL_PTY || !t->is_live)
 			continue;
-		for (j = 0; j < st->fd_count; j++) {
-			if (!fd_matched[j] &&
-			    st->fds[j].term_id == t->term_id &&
-			    st->fds[j].pid == t->pid) {
-				if (!validate_only &&
-				    fcntl(st->fds[j].fd, F_GETFD) == -1) {
-					free(fd_matched);
-					xasprintf(cause,
-					    "inherited fd %d for term %u "
-					    "is not open", st->fds[j].fd,
-					    t->term_id);
-					return (-1);
-				}
-				fd_matched[j] = 1;
-				matched = 1;
-				break;
-			}
-		}
-		if (!matched) {
-			free(fd_matched);
+		if (!u32_idx_find(&fd_term_map, t->term_id, &idx) ||
+		    st->fds[idx].pid != t->pid) {
 			xasprintf(cause,
-			    "live term %u (pid %lld) missing from FDMN",
+			    "live term %u (pid %lld) missing/mismatched in FDMN",
 			    t->term_id, (long long)t->pid);
-			return (-1);
+			goto out;
 		}
 	}
-	free(fd_matched);
+
+	/* 8. Validate key bindings parse cleanly in target binary. */
+	if (validate_key_bindings_parse(st, cause) != 0)
+		goto out;
+
+	/* 9. Validate OS66 references. */
+	for (i = 0; i < st->osc66_count; i++) {
+		const struct stg_osc66_block	*b = &st->osc66_blocks[i];
+
+		if (!u32_idx_find(&term_map, b->term_id, &idx)) {
+			xasprintf(cause, "OS66 references unknown term %u",
+			    b->term_id);
+			goto out;
+		}
+		if (b->grid_slot == RESTART_GRID_SLOT_ALT &&
+		    !st->terms[idx].has_alt_grid) {
+			xasprintf(cause,
+			    "OS66 references missing alt grid on term %u",
+			    b->term_id);
+			goto out;
+		}
+	}
+
+#ifdef ENABLE_IMAGES
+	/* 10. Validate IMGD geometry/parent bounds + IMGP & KITY references. */
+	u32_idx_init(&img_map, st->image_count);
+	for (i = 0; i < st->image_count; i++) {
+		if (u32_idx_insert(&img_map, st->images[i].id, i) != 0) {
+			xasprintf(cause, "duplicate IMGD image id %u",
+			    st->images[i].id);
+			goto out;
+		}
+	}
+	for (i = 0; i < st->image_count; i++) {
+		const struct stg_image_data	*d = &st->images[i];
+		size_t				 psize = 0;
+
+		if (d->parent_id != 0) {
+			if (!u32_idx_find(&img_map, d->parent_id, &idx)) {
+				xasprintf(cause,
+				    "IMGD %u references unknown parent %u",
+				    d->id, d->parent_id);
+				goto out;
+			}
+			if (st->images[idx].parent_id != 0) {
+				xasprintf(cause,
+				    "IMGD %u parent %u is not a root image",
+				    d->id, d->parent_id);
+				goto out;
+			}
+			psize = st->images[idx].size;
+		}
+		if (image_checkpoint_validate_geom(d, psize, cause) != 0)
+			goto out;
+	}
+	for (i = 0; i < st->img_placement_count; i++) {
+		const struct stg_image_placement *p = &st->img_placements[i];
+
+		if (!u32_idx_find(&term_map, p->term_id, &idx)) {
+			xasprintf(cause, "IMGP references unknown term %u",
+			    p->term_id);
+			goto out;
+		}
+		if (p->grid_slot != RESTART_GRID_SLOT_PRIMARY &&
+		    p->grid_slot != RESTART_GRID_SLOT_ALT) {
+			xasprintf(cause, "IMGP has invalid grid slot %u",
+			    p->grid_slot);
+			goto out;
+		}
+		if (p->grid_slot == RESTART_GRID_SLOT_ALT &&
+		    !st->terms[idx].has_alt_grid) {
+			xasprintf(cause,
+			    "IMGP references missing alt grid on term %u",
+			    p->term_id);
+			goto out;
+		}
+		if (!u32_idx_find(&img_map, p->image_id, NULL)) {
+			xasprintf(cause, "IMGP references unknown image %u",
+			    p->image_id);
+			goto out;
+		}
+	}
+	for (i = 0; i < st->kitty_map_count; i++) {
+		const struct stg_kitty_map	*km = &st->kitty_maps[i];
+
+		if (!u32_idx_find(&term_map, km->term_id, NULL)) {
+			xasprintf(cause, "KITY references unknown term %u",
+			    km->term_id);
+			goto out;
+		}
+		if (!u32_idx_find(&img_map, km->image_id, NULL)) {
+			xasprintf(cause, "KITY references unknown image %u",
+			    km->image_id);
+			goto out;
+		}
+		for (j = 0; j < km->placement_count; j++) {
+			if (!u32_idx_find(&img_map, km->placements[j].image_id,
+			    NULL)) {
+				xasprintf(cause,
+				    "KITY placement references unknown image %u",
+				    km->placements[j].image_id);
+				goto out;
+			}
+		}
+	}
+#endif
 
 	/* Attach validated FD manifest to activation for claim_fd(). */
 	if (!validate_only && act != NULL && st->fd_count != 0) {
@@ -303,7 +726,23 @@ restart_staging_validate(struct restart_staging *st,
 		memcpy(copy, st->fds, st->fd_count * sizeof *copy);
 		restart_activation_set_fds(act, copy, st->fd_count);
 	}
-	return (0);
+	rc = 0;
+
+out:
+	free(snames);
+	free(win_linked);
+	free(term_refs);
+	free(win_pane_counts);
+	u32_idx_free(&sess_map);
+	u32_idx_free(&win_map);
+	u32_idx_free(&term_map);
+	u32_idx_free(&pane_map);
+	u32_idx_free(&fd_term_map);
+	u32_idx_free(&fd_num_map);
+#ifdef ENABLE_IMAGES
+	u32_idx_free(&img_map);
+#endif
+	return (rc);
 }
 
 static struct stg_pane *
@@ -318,16 +757,98 @@ find_stg_pane(struct restart_staging *st, u_int pane_id)
 	return (NULL);
 }
 
+struct stg_sess_order {
+	const struct stg_session	*ss;
+	struct session			*s;
+};
+
+static int
+stg_sess_order_cmp(const void *a, const void *b)
+{
+	const struct stg_sess_order	*sa = a;
+	const struct stg_sess_order	*sb = b;
+	int				 c;
+
+	c = strcmp(sa->ss->group_name, sb->ss->group_name);
+	if (c != 0)
+		return (c);
+	if (sa->ss->group_order < sb->ss->group_order)
+		return (-1);
+	if (sa->ss->group_order > sb->ss->group_order)
+		return (1);
+	return (sa->ss->id < sb->ss->id ? -1 : sa->ss->id > sb->ss->id);
+}
+
+static void
+restore_hook_monitors(const struct restart_staging *st)
+{
+	size_t	i;
+
+	for (i = 0; i < st->custom_hook_count; i++) {
+		if (st->custom_hooks[i] != NULL && st->custom_hooks[i][0] == '@')
+			hooks_add_event(st->custom_hooks[i]);
+	}
+	for (i = 0; i < st->hook_monitor_count; i++) {
+		const struct stg_hook_monitor	*hm = &st->hook_monitors[i];
+		struct options			*oo = NULL;
+		struct session			*s = NULL;
+		struct window			*w = NULL;
+		struct window_pane		*wp = NULL;
+		struct cmd_find_state		 fs;
+
+		cmd_find_clear_state(&fs, 0);
+		switch (hm->scope) {
+		case RESTART_HOOK_SCOPE_GLOBAL:
+			oo = global_options;
+			break;
+		case RESTART_HOOK_SCOPE_GLOBAL_S:
+			oo = global_s_options;
+			break;
+		case RESTART_HOOK_SCOPE_GLOBAL_W:
+			oo = global_w_options;
+			break;
+		case RESTART_HOOK_SCOPE_SESSION:
+			s = session_find_by_id(hm->owner_id);
+			if (s != NULL) {
+				oo = s->options;
+				cmd_find_from_session(&fs, s, 0);
+			}
+			break;
+		case RESTART_HOOK_SCOPE_WINDOW:
+			w = window_find_by_id(hm->owner_id);
+			if (w != NULL) {
+				oo = w->options;
+				cmd_find_from_window(&fs, w, 0);
+			}
+			break;
+		case RESTART_HOOK_SCOPE_PANE:
+			wp = window_pane_find_by_id(hm->owner_id);
+			if (wp != NULL) {
+				oo = wp->options;
+				cmd_find_from_pane(&fs, wp, 0);
+			}
+			break;
+		}
+		if (oo == NULL)
+			continue;
+		hooks_monitor_add(NULL, oo, hm->name,
+		    (enum monitor_type)hm->type, hm->id, hm->format, hm->flags,
+		    &fs, s);
+	}
+}
+
 int
 restart_staging_publish(struct restart_staging *st,
     struct restart_activation *act, char **cause)
 {
 	const struct restart_transport_ops	*tr = restart_exec_get_ops();
 	const struct pane_runtime_ops		*rt = pane_runtime_get_ops();
-	size_t					 i, j;
+	size_t					 i, j, grouped_count = 0;
 	int					 k;
+	u_int					 max_ap = 0, next_ap;
 	struct window				*w, *w1;
 	struct window_pane			*wp, *wp1;
+	struct stg_sess_order			*grouped = NULL;
 
 	if (!RB_EMPTY(&sessions) || !RB_EMPTY(&windows) ||
 	    !RB_EMPTY(&all_window_panes)) {
@@ -335,11 +856,18 @@ restart_staging_publish(struct restart_staging *st,
 		return (-1);
 	}
 
-	/* 1. Globals: options, environ, ACLs, start_time, paste, keys. */
+	/* 1. Globals: instance ID, options + derived caches, clean environ. */
+	server_restart_set_instance_id(st->instance_id);
 	start_time = st->start_time;
 	apply_stg_options(global_options, &st->global_options);
 	apply_stg_options(global_s_options, &st->global_s_options);
 	apply_stg_options(global_w_options, &st->global_w_options);
+	utf8_update_width_cache();
+	input_set_buffer_size(options_get_number(global_options,
+	    "input-buffer-size"));
+
+	environ_free(global_environ);
+	global_environ = environ_create();
 	apply_stg_environ(global_environ, &st->global_environ);
 
 	if (st->acl_count != 0) {
@@ -347,6 +875,11 @@ restart_staging_publish(struct restart_staging *st,
 		for (i = 0; i < st->acl_count; i++)
 			server_acl_restore_entry(st->acl_entries[i].id,
 			    st->acl_entries[i].flags);
+	}
+
+	for (i = 0; i < st->wait_channel_count; i++) {
+		cmd_wait_for_restore_state(st->wait_channels[i].name,
+		    st->wait_channels[i].locked, st->wait_channels[i].woken);
 	}
 
 	paste_restore_state(st->paste_next_index, st->paste_next_order);
@@ -360,7 +893,7 @@ restart_staging_publish(struct restart_staging *st,
 	}
 
 	if (st->has_keys) {
-		key_bindings_clear_all();
+		key_bindings_clear_active();
 		for (i = 0; i < st->key_table_count; i++) {
 			const struct stg_key_table *kt = &st->key_tables[i];
 
@@ -426,6 +959,8 @@ restart_staging_publish(struct restart_staging *st,
 			TAILQ_INSERT_TAIL(&w->panes, wp, entry);
 
 			wp->active_point = sp->active_point;
+			if (sp->active_point > max_ap)
+				max_ap = sp->active_point;
 			wp->xoff = sp->xoff;
 			wp->yoff = sp->yoff;
 			wp->flags = sp->flags | PANE_REDRAW | PANE_STYLECHANGED;
@@ -516,6 +1051,14 @@ restart_staging_publish(struct restart_staging *st,
 			s->saved_cx = t->saved_cx;
 			s->saved_cy = t->saved_cy;
 			s->saved_cell = t->saved_cell;
+			if (t->saved_cell_link_uri != NULL) {
+				if (s->hyperlinks == NULL)
+					s->hyperlinks = hyperlinks_init();
+				s->saved_cell.link = hyperlinks_put(
+				    s->hyperlinks, t->saved_cell_link_uri,
+				    t->saved_cell_link_id != NULL ?
+				    t->saved_cell_link_id : "");
+			}
 			s->saved_flags = t->saved_flags;
 			s->progress_bar.state =
 			    (enum progress_bar_state)t->pb_state;
@@ -529,6 +1072,17 @@ restart_staging_publish(struct restart_staging *st,
 			} else
 				screen_reset_tabs(s);
 
+			/*
+			 * Initialize parser for ALL panes (live, dead, empty)
+			 * so capture-pane -P and post-restore input never hit
+			 * a NULL ictx.
+			 */
+			wp->ictx = input_init(wp, &wp->palette);
+			if (t->input_blob != NULL &&
+			    input_checkpoint_decode(wp->ictx,
+			    t->input_blob, t->input_blob_len, cause) != 0)
+				return (-1);
+
 			/* Claim inherited PTY fd for live terminals. */
 			if (t->is_live) {
 				if (tr->claim_fd(act, t->term_id, t->pid,
@@ -539,12 +1093,6 @@ restart_staging_publish(struct restart_staging *st,
 					return (-1);
 				}
 				wp->fd = fd;
-				wp->ictx = input_init(wp, &wp->palette);
-				if (t->input_blob != NULL &&
-				    input_checkpoint_decode(wp->ictx,
-				    t->input_blob, t->input_blob_len,
-				    cause) != 0)
-					return (-1);
 			}
 		}
 
@@ -554,7 +1102,6 @@ restart_staging_publish(struct restart_staging *st,
 			if (wp != NULL && wp->window == w)
 				TAILQ_INSERT_TAIL(&w->z_index, wp, zentry);
 		}
-		/* Safety: ensure any pane missing from z_index is linked. */
 		TAILQ_FOREACH(wp, &w->panes, entry) {
 			struct window_pane	*z;
 			int			 seen = 0;
@@ -595,15 +1142,16 @@ restart_staging_publish(struct restart_staging *st,
 		redraw_invalidate_scene(w);
 	}
 
-	/* 3. Apply ancillary OSC 66 and images onto restored grids. */
+	/* 3. Apply ancillary OSC 66 and images (+ Kitty maps) onto grids. */
 	restart_apply_osc66(st);
 	restart_apply_images(st);
 
-	/* 4. Sessions, winlinks, session groups, curw, lastw. */
+	/* 4. Sessions, winlinks, session groups (ordered), curw, lastw. */
+	if (st->session_count != 0)
+		grouped = xcalloc(st->session_count, sizeof *grouped);
 	for (i = 0; i < st->session_count; i++) {
 		struct stg_session		*ss = &st->sessions[i];
 		struct session			*s;
-		struct session_group		*sg;
 		struct options			*oo;
 		struct environ			*env;
 		struct winlink			*wl;
@@ -650,16 +1198,33 @@ restart_staging_publish(struct restart_staging *st,
 		}
 
 		if (ss->group_name != NULL) {
-			sg = session_group_find(ss->group_name);
-			if (sg == NULL)
-				sg = session_group_new(ss->group_name);
-			session_group_restore_add(sg, s);
+			grouped[grouped_count].ss = ss;
+			grouped[grouped_count].s = s;
+			grouped_count++;
 		}
 	}
+	if (grouped_count != 0) {
+		qsort(grouped, grouped_count, sizeof *grouped,
+		    stg_sess_order_cmp);
+		for (i = 0; i < grouped_count; i++) {
+			struct session_group	*sg;
 
-	/* 5. Restore ID allocators, marked pane, and hooks. */
+			sg = session_group_find(grouped[i].ss->group_name);
+			if (sg == NULL)
+				sg = session_group_new(
+				    grouped[i].ss->group_name);
+			session_group_restore_add(sg, grouped[i].s);
+		}
+	}
+	free(grouped);
+
+	/* 5. Restore ID allocators, active_point counter, marked pane, hooks. */
 	next_session_id = st->next_session_id;
 	window_set_next_ids(st->next_window_id, st->next_window_pane_id);
+	next_ap = st->next_active_point;
+	if (next_ap <= max_ap)
+		next_ap = max_ap + 1;
+	window_set_next_active_point(next_ap);
 
 	if (st->has_marked) {
 		struct session		*ms;
@@ -675,6 +1240,7 @@ restart_staging_publish(struct restart_staging *st,
 	}
 
 	hooks_build_events();
+	restore_hook_monitors(st);
 
 	/* 6. Attach new binary's Thread Orchestrator and replay PDIO. */
 	for (i = 0; i < st->term_count; i++) {

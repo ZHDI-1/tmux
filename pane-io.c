@@ -49,7 +49,8 @@ struct pane_io {
  struct pane_worker *worker;
  uint64_t revision, work_revision;
  uint64_t worker_bytes, worker_resizes, worker_runs, worker_rejected;
- int resize_requested, copy_resize_requested, worker_unavailable;
+ int resize_requested, copy_resize_requested, saved_copy_resize_requested,
+     worker_unavailable;
  enum { PANE_WORK_PARSE, PANE_WORK_RESIZE, PANE_WORK_COPY } work_type;
  uint64_t worker_copy_resizes;
 };
@@ -765,6 +766,8 @@ pane_io_quiesce_pane(struct window_pane *wp)
      }
     }
    } else {
+    if (p->work_type == PANE_WORK_COPY)
+     p->saved_copy_resize_requested = 1;
     pane_worker_cancel_resize(p->worker);
     work = pane_worker_wait_complete(p->worker);
     if (work != NULL) {
@@ -790,6 +793,8 @@ pane_io_quiesce_pane(struct window_pane *wp)
   }
   p->resize_requested = 0;
  }
+ if (p->copy_resize_requested)
+  p->saved_copy_resize_requested = 1;
  p->copy_resize_requested = 0;
 }
 
@@ -860,7 +865,12 @@ pane_io_resume_pane(struct window_pane *wp)
   fatalx("pane io event re-add failed");
  if (!IO_LOAD(&p->done))
   pane_io_start_thread(p);
- if (IO_LOAD(&p->head) != IO_LOAD(&p->tail) || IO_LOAD(&p->done))
+ if (p->saved_copy_resize_requested) {
+  p->copy_resize_requested = 1;
+  p->saved_copy_resize_requested = 0;
+ }
+ if (IO_LOAD(&p->head) != IO_LOAD(&p->tail) || IO_LOAD(&p->done) ||
+     p->copy_resize_requested)
   pane_io_notify(p);
 }
 

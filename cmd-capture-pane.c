@@ -88,7 +88,8 @@ cmd_capture_pane_append(char *buf, size_t *len, size_t *capacity,
 		buf = xrealloc(buf, space);
 		*capacity = space;
 	}
-	memcpy(buf + *len, line, linelen);
+	if (linelen != 0)
+		memcpy(buf + *len, line, linelen);
 	*len += linelen;
 	return (buf);
 }
@@ -207,6 +208,8 @@ cmd_capture_pane_pending(struct args *args, struct window_pane *wp,
 	size_t		 linelen;
 	u_int		 i;
 
+	if (wp->ictx == NULL)
+		return (xstrdup(""));
 	pending = input_pending(wp->ictx);
 	if (pending == NULL)
 		return (xstrdup(""));

@@ -585,7 +585,8 @@ text_sizing_checkpoint_count(const struct grid *gd)
 
 int
 text_sizing_checkpoint_encode_grid(struct ckpt_writer *w, u_int term_id,
-    uint8_t grid_slot, const struct grid *gd, char **cause)
+    uint8_t grid_slot, const struct grid *gd, struct hyperlinks *hl,
+    char **cause)
 {
 	struct sized_text_block	*block;
 	uint32_t		 rel_y;
@@ -607,7 +608,7 @@ text_sizing_checkpoint_encode_grid(struct ckpt_writer *w, u_int term_id,
 		    ckpt_put_u8(w, block->meta.d, cause) != 0 ||
 		    ckpt_put_u8(w, block->meta.v, cause) != 0 ||
 		    ckpt_put_u8(w, block->meta.h, cause) != 0 ||
-		    restart_put_grid_cell(w, &block->style, cause) != 0 ||
+		    restart_put_grid_cell(w, &block->style, hl, cause) != 0 ||
 		    ckpt_put_blob(w, block->text, block->text_len, cause) != 0)
 			return (-1);
 	}

@@ -25,9 +25,11 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -35,6 +37,7 @@
 #include "restart-exec.h"
 
 #define CLIENT_ENV_REATTACH_MS	"TMUX_RESTART_REATTACH_MS"
+#define CLIENT_ENV_REATTACH_ID	"TMUX_RESTART_EXPECT"
 
 static struct tmuxproc	*client_proc;
 static struct tmuxpeer	*client_peer;
@@ -60,12 +63,50 @@ static const char	*client_execshell;
 static const char	*client_execcmd;
 static int		 client_attached;
 static uint32_t		 client_restart_sid;
+static uint32_t		 client_restart_gen;
+static uint64_t		 client_restart_instance;
 static uint64_t		 client_restart_flags;
 static uint32_t		 client_restart_timeout_ms;
+static int		 client_restart_peer_same_uid;
 static char		*client_restart_sname;
 static char		*client_restart_target;
 static uint32_t		 client_reattach_wait_ms;
+static uint64_t		 client_reattach_deadline;
+static int		 client_expect_set;
+static uint64_t		 client_expect_instance;
+static uint32_t		 client_expect_gen;
+static struct event	 client_reattach_timer;
+static char		*client_feat_override;
 static struct client_files client_files = RB_INITIALIZER(&client_files);
+
+void
+client_add_feat_override(const char *s)
+{
+	char	*next;
+
+	if (s == NULL || *s == '\0')
+		return;
+	if (client_feat_override == NULL)
+		client_feat_override = xstrdup(s);
+	else {
+		xasprintf(&next, "%s,%s", client_feat_override, s);
+		free(client_feat_override);
+		client_feat_override = next;
+	}
+}
+
+static void
+client_reattach_timeout_cb(__unused int fd, __unused short events,
+    __unused void *arg)
+{
+	if (client_attached)
+		return;
+	client_exitreason = CLIENT_EXIT_MESSAGE_PROVIDED;
+	free(client_exitmessage);
+	client_exitmessage = xstrdup("server restart reattach timed out");
+	client_exitval = 1;
+	proc_exit(client_proc);
+}
 
 static __dead void	 client_exec(const char *,const char *);
 static void		 client_try_exec_reattach(void);
@@ -130,15 +171,42 @@ client_connect(struct event_base *base, const char *path, uint64_t flags)
 		return (-1);
 	}
 	log_debug("socket is %s", path);
-	if ((flags & CLIENT_NOSTARTSERVER) && client_reattach_wait_ms != 0)
-		deadline = get_timer() + client_reattach_wait_ms;
+	if ((flags & CLIENT_NOSTARTSERVER) && client_reattach_wait_ms != 0) {
+		deadline = client_reattach_deadline != 0 ?
+		    client_reattach_deadline :
+		    get_timer() + client_reattach_wait_ms;
+		client_reattach_deadline = deadline;
+	}
 
 retry:
 	if ((fd = socket(AF_UNIX, SOCK_STREAM, 0)) == -1)
 		return (-1);
 
 	log_debug("trying connect");
+	if (deadline != 0)
+		setblocking(fd, 0);
 	if (connect(fd, (struct sockaddr *)&sa, sizeof sa) == -1) {
+		if (deadline != 0 && errno == EINPROGRESS) {
+			struct pollfd	pfd;
+			int		soerr = 0, prc, rem;
+			socklen_t	solen = sizeof soerr;
+			uint64_t	now = get_timer();
+
+			if (now >= deadline) {
+				errno = ETIMEDOUT;
+				goto failed;
+			}
+			rem = (int)(deadline - now);
+			pfd.fd = fd;
+			pfd.events = POLLOUT;
+			pfd.revents = 0;
+			prc = poll(&pfd, 1, rem);
+			if (prc > 0 && getsockopt(fd, SOL_SOCKET, SO_ERROR,
+			    &soerr, &solen) == 0 && soerr == 0)
+				goto connected;
+			errno = prc == 0 ? ETIMEDOUT :
+			    (soerr != 0 ? soerr : errno);
+		}
 		log_debug("connect failed: %s", strerror(errno));
 		if (deadline != 0 &&
 		    (errno == ECONNREFUSED || errno == ENOENT ||
@@ -192,6 +260,7 @@ retry:
 		fd = server_start(client_proc, flags, base, lockfd, lockfile);
 	}
 
+connected:
 	if (locked && lockfd >= 0) {
 		free(lockfile);
 		close(lockfd);
@@ -280,6 +349,18 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 		if (errstr == NULL)
 			client_reattach_wait_ms = (uint32_t)ms;
 		unsetenv(CLIENT_ENV_REATTACH_MS);
+	}
+	if ((reattach_env = getenv(CLIENT_ENV_REATTACH_ID)) != NULL) {
+		unsigned long long	inst = 0;
+		unsigned int		gen = 0;
+
+		if (sscanf(reattach_env, "%llx:%u", &inst, &gen) == 2 &&
+		    inst != 0) {
+			client_expect_set = 1;
+			client_expect_instance = (uint64_t)inst;
+			client_expect_gen = (uint32_t)gen;
+		}
+		unsetenv(CLIENT_ENV_REATTACH_ID);
 	}
 
 	/* Set up the initial command. */
@@ -440,7 +521,21 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 
 	/* Start main loop (loops only on in-process fallback reattach). */
 	for (;;) {
+		if (client_reattach_deadline != 0 && !client_attached) {
+			uint64_t	now = get_timer();
+			uint64_t	rem = now < client_reattach_deadline ?
+					    client_reattach_deadline - now : 1;
+			struct timeval	rtv;
+
+			rtv.tv_sec = (time_t)(rem / 1000);
+			rtv.tv_usec = (suseconds_t)((rem % 1000) * 1000);
+			evtimer_set(&client_reattach_timer,
+			    client_reattach_timeout_cb, NULL);
+			evtimer_add(&client_reattach_timer, &rtv);
+		}
 		proc_loop(client_proc, NULL);
+		if (event_initialized(&client_reattach_timer))
+			evtimer_del(&client_reattach_timer);
 
 		if (client_exittype != MSG_RESTARTING)
 			break;
@@ -462,6 +557,12 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 		client_exittype = 0;
 		client_reattach_wait_ms = client_restart_timeout_ms != 0 ?
 		    client_restart_timeout_ms : 10000;
+		client_reattach_deadline = 0;
+		if (client_restart_instance != 0) {
+			client_expect_set = 1;
+			client_expect_instance = client_restart_instance;
+			client_expect_gen = client_restart_gen;
+		}
 
 		fd = client_connect(base, socket_path, CLIENT_NOSTARTSERVER);
 		if (fd == -1) {
@@ -593,13 +694,69 @@ client_send_identify(const char *ttynam, const char *termname, char **caps,
 	proc_send(client_peer, MSG_IDENTIFY_CLIENTPID, -1, &pid, sizeof pid);
 
 	for (ss = environ; *ss != NULL; ss++) {
+		if (strncmp(*ss, "TMUX_RESTART_HANDOFF=", 21) == 0 ||
+		    strncmp(*ss, "TMUX_RESTART_CHECK=", 19) == 0 ||
+		    strncmp(*ss, CLIENT_ENV_REATTACH_MS "=",
+		    strlen(CLIENT_ENV_REATTACH_MS) + 1) == 0 ||
+		    strncmp(*ss, CLIENT_ENV_REATTACH_ID "=",
+		    strlen(CLIENT_ENV_REATTACH_ID) + 1) == 0)
+			continue;
 		sslen = strlen(*ss) + 1;
 		if (sslen > MAX_IMSGSIZE - IMSG_HEADER_SIZE)
 			continue;
 		proc_send(client_peer, MSG_IDENTIFY_ENVIRON, -1, *ss, sslen);
 	}
 
+	if (client_expect_set) {
+		struct msg_restart_expect	re;
+
+		memset(&re, 0, sizeof re);
+		re.instance_id = client_expect_instance;
+		re.expected_generation = client_expect_gen;
+		proc_send(client_peer, MSG_IDENTIFY_RESTART_EXPECT, -1, &re,
+		    sizeof re);
+		client_expect_set = 0;
+	}
+
 	proc_send(client_peer, MSG_IDENTIFY_DONE, -1, NULL, 0);
+}
+
+/*
+ * Trust check before execv'ing a binary path: require an absolute, regular,
+ * executable, non-world-writable, non-setuid/setgid binary owned by either
+ * the client's effective UID or root (UID 0).
+ */
+static int
+client_target_trusted(const char *path)
+{
+	struct stat	sb;
+	uid_t		euid = geteuid();
+
+	if (path == NULL || path[0] != '/')
+		return (0);
+	if (stat(path, &sb) != 0 || !S_ISREG(sb.st_mode))
+		return (0);
+	if ((sb.st_mode & (S_IWOTH|S_ISUID|S_ISGID)) != 0)
+		return (0);
+	if (sb.st_uid != euid && sb.st_uid != 0)
+		return (0);
+	return (access(path, X_OK) == 0);
+}
+
+/*
+ * Only trust a server-supplied binary path when the socket is owned by our
+ * own UID (same trust domain). On cross-UID shared sockets, keep local binary.
+ */
+static int
+client_socket_same_uid(void)
+{
+	struct stat	sb;
+
+	if (socket_path == NULL)
+		return (0);
+	if (stat(socket_path, &sb) != 0)
+		return (0);
+	return (sb.st_uid == geteuid());
 }
 
 /* Attempt to execv() into the replacement client binary for seamless reattach. */
@@ -607,26 +764,37 @@ static void
 client_try_exec_reattach(void)
 {
 	const char	*target;
-	char		*argv[16];
-	char		 sidbuf[32], msbuf[32];
+	char		*argv[20];
+	char		 sidbuf[32], msbuf[32], idbuf[64];
 	int		 argc = 0;
 
-	target = (client_restart_target != NULL &&
-	    *client_restart_target != '\0' &&
-	    access(client_restart_target, X_OK) == 0) ?
-	    client_restart_target : restart_exec_default_binary_path();
-	if (target == NULL || *target == '\0' || access(target, X_OK) != 0)
+	if (client_restart_peer_same_uid && client_socket_same_uid() &&
+	    client_target_trusted(client_restart_target))
+		target = client_restart_target;
+	else if (client_target_trusted(restart_exec_default_binary_path()))
+		target = restart_exec_default_binary_path();
+	else
 		return;
 
 	xsnprintf(sidbuf, sizeof sidbuf, "$%u", client_restart_sid);
 	xsnprintf(msbuf, sizeof msbuf, "%u",
 	    client_restart_timeout_ms != 0 ? client_restart_timeout_ms : 10000);
 	setenv(CLIENT_ENV_REATTACH_MS, msbuf, 1);
+	if (client_restart_instance != 0) {
+		xsnprintf(idbuf, sizeof idbuf, "%llx:%u",
+		    (unsigned long long)client_restart_instance,
+		    client_restart_gen);
+		setenv(CLIENT_ENV_REATTACH_ID, idbuf, 1);
+	}
 
 	argv[argc++] = (char *)target;
 	argv[argc++] = (char *)"-N";
 	if (client_restart_flags & CLIENT_UTF8)
 		argv[argc++] = (char *)"-u";
+	if (client_feat_override != NULL && *client_feat_override != '\0') {
+		argv[argc++] = (char *)"-T";
+		argv[argc++] = client_feat_override;
+	}
 	if (socket_path != NULL) {
 		argv[argc++] = (char *)"-S";
 		argv[argc++] = (char *)socket_path;
@@ -807,7 +975,8 @@ client_dispatch_wait(struct imsg *imsg)
 	 * get the first message from the server.
 	 */
 	if (!pledge_applied) {
-		if (pledge(
+		if (pledge((client_flags & CLIENT_CAP_RESTART_REATTACH) ?
+		    "stdio rpath wpath cpath unix sendfd proc exec tty" :
 		    "stdio rpath wpath cpath unix proc exec tty",
 		    NULL) != 0)
 			fatal("pledge failed");
@@ -828,6 +997,9 @@ client_dispatch_wait(struct imsg *imsg)
 		if (datalen != 0)
 			fatalx("bad MSG_READY size");
 
+		if (event_initialized(&client_reattach_timer))
+			evtimer_del(&client_reattach_timer);
+		client_reattach_deadline = 0;
 		client_attached = 1;
 		proc_send(client_peer, MSG_RESIZE, -1, NULL, 0);
 		break;
@@ -948,8 +1120,12 @@ client_dispatch_attached(struct imsg *imsg)
 			tpath = p;
 
 		client_restart_sid = mr.session_id;
+		client_restart_gen = mr.generation;
+		client_restart_instance = mr.instance_id;
 		client_restart_flags = mr.reattach_flags;
 		client_restart_timeout_ms = mr.timeout_ms;
+		client_restart_peer_same_uid = (client_peer != NULL &&
+		    proc_get_peer_uid(client_peer) == geteuid());
 		free(client_restart_sname);
 		client_restart_sname = xstrdup(sname);
 		free(client_restart_target);

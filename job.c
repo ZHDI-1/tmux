@@ -141,7 +141,11 @@ job_spawn_shell(pid_t *pid, const char *shell, char *argv0, const char *cmd,
 			for (entry = environ_first(env); entry != NULL;
 			    entry = environ_next(entry)) {
 				if (entry->value != NULL && *entry->name != '\0' &&
-				    (~entry->flags & ENVIRON_HIDDEN))
+				    (~entry->flags & ENVIRON_HIDDEN) &&
+				    strcmp(entry->name,
+				    "TMUX_RESTART_HANDOFF") != 0 &&
+				    strcmp(entry->name,
+				    "TMUX_RESTART_CHECK") != 0)
 					xasprintf(&envp[j++], "%s=%s", entry->name, entry->value);
 			}
 			err = posix_spawn(pid, shell, &actions, &attributes, argv, envp);
@@ -207,9 +211,12 @@ job_run(const char *cmd, int argc, char **argv, struct environ *e,
 		ws.ws_col = sx;
 		ws.ws_row = sy;
 		pid = fdforkpty(ptm_fd, &master, tty, NULL, &ws);
+		if (pid > 0)
+			fcntl(master, F_SETFD, FD_CLOEXEC);
 	} else {
 		if (socketpair(AF_UNIX, SOCK_STREAM, PF_UNSPEC, out) != 0)
 			goto fail;
+		fcntl(out[0], F_SETFD, FD_CLOEXEC);
 #ifdef JOB_HAVE_SPAWN
 		if (cmd != NULL) {
 			errno = job_spawn_shell(&pid, shell, argv0, cmd, env, cwd,
@@ -532,14 +539,16 @@ job_still_running(void)
 	return (0);
 }
 
-/* Are any user-initiated jobs (including run-shell -b) running? */
+/* Are any user-initiated jobs (including run-shell -b or JOB_CLOSED) active? */
 int
 job_has_user_running(void)
 {
 	struct job	*job;
 
 	LIST_FOREACH(job, &all_jobs, entry) {
-		if ((~job->flags & JOB_TRANSIENT) && job->state == JOB_RUNNING)
+		if ((~job->flags & JOB_TRANSIENT) &&
+		    (job->state == JOB_RUNNING || job->state == JOB_CLOSED ||
+		    job->pid != -1))
 			return (1);
 	}
 	return (0);

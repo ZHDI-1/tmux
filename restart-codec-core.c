@@ -24,7 +24,7 @@
 	(PANE_ZOOMED|PANE_INPUTOFF|PANE_EXITED|PANE_STATUSREADY| \
 	 PANE_STATUSDRAWN|PANE_EMPTY|PANE_UNSEENCHANGES|PANE_CMDRUNNING| \
 	 PANE_ACTIVITY|PANE_CLOSEONCLICK|PANE_CAPTUREALLKEYS| \
-	 PANE_FLOATOVERZOOM|PANE_CLOSEONCANCEL)
+	 PANE_FLOATOVERZOOM|PANE_CLOSEONCANCEL|PANE_UTMP)
 
 /* Durable window flags preserved across live upgrade. */
 #define RESTART_WINDOW_DURABLE_FLAGS \
@@ -106,6 +106,20 @@ restart_staging_free(struct restart_staging *st)
 	}
 	free(st->key_tables);
 
+	for (i = 0; i < st->wait_channel_count; i++)
+		free(st->wait_channels[i].name);
+	free(st->wait_channels);
+
+	for (i = 0; i < st->custom_hook_count; i++)
+		free(st->custom_hooks[i]);
+	free(st->custom_hooks);
+
+	for (i = 0; i < st->hook_monitor_count; i++) {
+		free(st->hook_monitors[i].name);
+		free(st->hook_monitors[i].format);
+	}
+	free(st->hook_monitors);
+
 	for (i = 0; i < st->paste_count; i++) {
 		free(st->paste_bufs[i].name);
 		free(st->paste_bufs[i].data);
@@ -156,6 +170,8 @@ restart_staging_free(struct restart_staging *st)
 			free(t->titles[j]);
 		free(t->titles);
 		free(t->tabs);
+		free(t->saved_cell_link_id);
+		free(t->saved_cell_link_uri);
 		if (t->primary_grid != NULL)
 			grid_destroy(t->primary_grid);
 		if (t->alt_grid != NULL)
@@ -173,8 +189,11 @@ restart_staging_free(struct restart_staging *st)
 	}
 	free(st->panes);
 
-	for (i = 0; i < st->osc66_count; i++)
+	for (i = 0; i < st->osc66_count; i++) {
+		free(st->osc66_blocks[i].style_link_id);
+		free(st->osc66_blocks[i].style_link_uri);
 		free(st->osc66_blocks[i].text);
+	}
 	free(st->osc66_blocks);
 
 	for (i = 0; i < st->image_count; i++)
@@ -184,6 +203,10 @@ restart_staging_free(struct restart_staging *st)
 	for (i = 0; i < st->img_placement_count; i++)
 		free(st->img_placements[i].spans);
 	free(st->img_placements);
+
+	for (i = 0; i < st->kitty_map_count; i++)
+		free(st->kitty_maps[i].placements);
+	free(st->kitty_maps);
 
 	free(st);
 }
@@ -212,15 +235,20 @@ restart_staging_find_window(struct restart_staging *st, u_int window_id)
 	return (NULL);
 }
 
-/* Shared grid_cell wire helpers. */
+/* Shared grid_cell wire helpers (logical OSC 8 hyperlinks, no raw IDs). */
 int
 restart_put_grid_cell(struct ckpt_writer *w, const struct grid_cell *gc,
-    char **cause)
+    struct hyperlinks *hl, char **cause)
 {
-	uint8_t	sz = gc->data.size;
+	uint8_t		 sz = gc->data.size;
+	const char	*id_str = NULL, *uri_str = NULL;
+	uint8_t		 has_link = 0;
 
 	if (sz > UTF8_SIZE)
 		sz = UTF8_SIZE;
+	if (gc->link != 0 && hl != NULL &&
+	    hyperlinks_get_entry(hl, gc->link, &id_str, &uri_str))
+		has_link = 1;
 	if (ckpt_put_u8(w, sz, cause) != 0 ||
 	    ckpt_put_u8(w, gc->data.width, cause) != 0 ||
 	    ckpt_put_bytes(w, gc->data.data, sz, cause) != 0 ||
@@ -229,20 +257,30 @@ restart_put_grid_cell(struct ckpt_writer *w, const struct grid_cell *gc,
 	    ckpt_put_i32(w, gc->fg, cause) != 0 ||
 	    ckpt_put_i32(w, gc->bg, cause) != 0 ||
 	    ckpt_put_i32(w, gc->us, cause) != 0 ||
-	    ckpt_put_u32(w, gc->link, cause) != 0)
+	    ckpt_put_u8(w, has_link, cause) != 0)
 		return (-1);
+	if (has_link) {
+		if (ckpt_put_str(w, id_str != NULL ? id_str : "", cause) != 0 ||
+		    ckpt_put_str(w, uri_str != NULL ? uri_str : "", cause) != 0)
+			return (-1);
+	}
 	return (0);
 }
 
 int
-restart_get_grid_cell(struct ckpt_reader *r, struct grid_cell *gc, char **cause)
+restart_get_grid_cell(struct ckpt_reader *r, struct grid_cell *gc,
+    char **link_id_out, char **link_uri_out, char **cause)
 {
-	uint8_t		sz, width, flags;
-	uint16_t	attr;
-	int32_t		fg, bg, us;
-	uint32_t	link;
+	uint8_t		 sz, width, flags, has_link;
+	uint16_t	 attr;
+	int32_t		 fg, bg, us;
+	char		*lid = NULL, *luri = NULL;
 
 	memset(gc, 0, sizeof *gc);
+	if (link_id_out != NULL)
+		*link_id_out = NULL;
+	if (link_uri_out != NULL)
+		*link_uri_out = NULL;
 	if (ckpt_get_u8(r, &sz, cause) != 0 ||
 	    ckpt_get_u8(r, &width, cause) != 0)
 		return (-1);
@@ -257,8 +295,27 @@ restart_get_grid_cell(struct ckpt_reader *r, struct grid_cell *gc, char **cause)
 	    ckpt_get_i32(r, &fg, cause) != 0 ||
 	    ckpt_get_i32(r, &bg, cause) != 0 ||
 	    ckpt_get_i32(r, &us, cause) != 0 ||
-	    ckpt_get_u32(r, &link, cause) != 0)
+	    ckpt_get_u8(r, &has_link, cause) != 0)
 		return (-1);
+	if (has_link == 1) {
+		if (ckpt_get_str(r, &lid, 4096, cause) != 0 ||
+		    ckpt_get_str(r, &luri, 4096, cause) != 0) {
+			free(lid);
+			free(luri);
+			return (-1);
+		}
+		if (link_id_out != NULL)
+			*link_id_out = lid;
+		else
+			free(lid);
+		if (link_uri_out != NULL)
+			*link_uri_out = luri;
+		else
+			free(luri);
+	} else if (has_link != 0) {
+		xasprintf(cause, "bad grid_cell link flag %u", has_link);
+		return (-1);
+	}
 	gc->data.size = sz;
 	gc->data.have = sz;
 	gc->data.width = width;
@@ -267,7 +324,7 @@ restart_get_grid_cell(struct ckpt_reader *r, struct grid_cell *gc, char **cause)
 	gc->fg = fg;
 	gc->bg = bg;
 	gc->us = us;
-	gc->link = link;
+	gc->link = 0;
 	return (0);
 }
 
@@ -556,6 +613,8 @@ encode_glob(struct ckpt_writer *w, __unused const struct restart_encode_ctx *ctx
 	if (ckpt_put_u32(w, next_session_id, cause) != 0 ||
 	    ckpt_put_u32(w, next_win, cause) != 0 ||
 	    ckpt_put_u32(w, next_pane, cause) != 0 ||
+	    ckpt_put_u32(w, window_get_next_active_point(), cause) != 0 ||
+	    ckpt_put_u64(w, server_restart_instance_id(), cause) != 0 ||
 	    put_timeval(w, &start_time, cause) != 0)
 		return (-1);
 
@@ -607,6 +666,8 @@ decode_glob(struct ckpt_reader *r, __unused uint16_t ver,
 	if (ckpt_get_u32(r, &st->next_session_id, cause) != 0 ||
 	    ckpt_get_u32(r, &st->next_window_id, cause) != 0 ||
 	    ckpt_get_u32(r, &st->next_window_pane_id, cause) != 0 ||
+	    ckpt_get_u32(r, &st->next_active_point, cause) != 0 ||
+	    ckpt_get_u64(r, &st->instance_id, cause) != 0 ||
 	    get_timeval(r, &st->start_time, cause) != 0 ||
 	    ckpt_get_u8(r, &has_marked, cause) != 0)
 		return (-1);
@@ -819,15 +880,19 @@ decode_past(struct ckpt_reader *r, __unused uint16_t ver,
 		if (ckpt_get_str(r, &name, 4096, cause) != 0 ||
 		    ckpt_get_u8(r, &automatic, cause) != 0 ||
 		    ckpt_get_u32(r, &ord, cause) != 0 ||
-		    ckpt_get_i64(r, &created, cause) != 0 ||
-		    ckpt_get_blob(r, &blob, &blen, 0, cause) != 0) {
+		    ckpt_get_i64(r, &created, cause) != 0) {
 			free(name);
 			return (-1);
 		}
 		if (validate_only) {
 			free(name);
-			free(blob);
+			if (ckpt_skip_blob(r, &blen, 0, cause) != 0)
+				return (-1);
 		} else {
+			if (ckpt_get_blob(r, &blob, &blen, 0, cause) != 0) {
+				free(name);
+				return (-1);
+			}
 			st->paste_bufs[i].name = name;
 			st->paste_bufs[i].automatic = automatic ? 1 : 0;
 			st->paste_bufs[i].order = ord;
@@ -840,16 +905,379 @@ decode_past(struct ckpt_reader *r, __unused uint16_t ver,
 }
 
 /* =========================================================================
+ * Section 4b: WAIT (wait-for channel lock & woken state)
+ * ========================================================================= */
+struct wait_collect_ctx {
+	struct stg_wait_channel	*items;
+	size_t			 count;
+	size_t			 cap;
+};
+
+static void
+wait_collect_cb(const char *name, int locked, int woken, void *arg)
+{
+	struct wait_collect_ctx	*wc = arg;
+
+	if (wc->count == wc->cap) {
+		wc->cap = wc->cap == 0 ? 8 : wc->cap * 2;
+		wc->items = xreallocarray(wc->items, wc->cap, sizeof *wc->items);
+	}
+	wc->items[wc->count].name = xstrdup(name);
+	wc->items[wc->count].locked = locked;
+	wc->items[wc->count].woken = woken;
+	wc->count++;
+}
+
+static int
+encode_wait(struct ckpt_writer *w, __unused const struct restart_encode_ctx *ctx,
+    char **cause)
+{
+	struct wait_collect_ctx	wc;
+	size_t			i;
+	int			rc = 0;
+
+	memset(&wc, 0, sizeof wc);
+	cmd_wait_for_foreach_state(wait_collect_cb, &wc);
+	if (ckpt_put_varint(w, wc.count, cause) != 0) {
+		rc = -1;
+		goto out;
+	}
+	for (i = 0; i < wc.count; i++) {
+		if (ckpt_put_str(w, wc.items[i].name, cause) != 0 ||
+		    ckpt_put_u8(w, wc.items[i].locked ? 1 : 0, cause) != 0 ||
+		    ckpt_put_u8(w, wc.items[i].woken ? 1 : 0, cause) != 0) {
+			rc = -1;
+			goto out;
+		}
+	}
+out:
+	for (i = 0; i < wc.count; i++)
+		free(wc.items[i].name);
+	free(wc.items);
+	return (rc);
+}
+
+static int
+decode_wait(struct ckpt_reader *r, __unused uint16_t ver,
+    struct restart_staging *st, __unused int validate_only, char **cause)
+{
+	uint64_t	count, i;
+	uint8_t		locked, woken;
+
+	if (st->has_wait) {
+		xasprintf(cause, "duplicate WAIT chunk");
+		return (-1);
+	}
+	if (ckpt_get_varint(r, &count, cause) != 0)
+		return (-1);
+	if (count > MAX_ENTITIES) {
+		xasprintf(cause, "too many WAIT channels (%llu)",
+		    (unsigned long long)count);
+		return (-1);
+	}
+	if (count != 0) {
+		st->wait_channels = xcalloc((size_t)count,
+		    sizeof *st->wait_channels);
+		st->wait_channel_count = (size_t)count;
+		for (i = 0; i < count; i++) {
+			if (ckpt_get_str(r, &st->wait_channels[i].name, 4096,
+			    cause) != 0 ||
+			    ckpt_get_u8(r, &locked, cause) != 0 ||
+			    ckpt_get_u8(r, &woken, cause) != 0)
+				return (-1);
+			if (locked > 1 || woken > 1) {
+				xasprintf(cause, "bad WAIT channel flags");
+				return (-1);
+			}
+			st->wait_channels[i].locked = locked;
+			st->wait_channels[i].woken = woken;
+		}
+	}
+	st->has_wait = 1;
+	return (0);
+}
+
+/* =========================================================================
+ * Section 4c: HOOK (Custom @... hook event sinks & set-hook -B monitors)
+ * ========================================================================= */
+struct hook_collect_ctx {
+	char			**names;
+	size_t			  name_count;
+	size_t			  name_cap;
+	struct stg_hook_monitor	 *mons;
+	size_t			  mon_count;
+	size_t			  mon_cap;
+};
+
+static void
+hook_name_cb(const char *name, void *arg)
+{
+	struct hook_collect_ctx	*hc = arg;
+
+	if (hc->name_count == hc->name_cap) {
+		hc->name_cap = hc->name_cap == 0 ? 8 : hc->name_cap * 2;
+		hc->names = xreallocarray(hc->names, hc->name_cap,
+		    sizeof *hc->names);
+	}
+	hc->names[hc->name_count++] = xstrdup(name);
+}
+
+static void
+hook_collect_options_monitors(struct hook_collect_ctx *hc, uint8_t scope,
+    u_int owner_id, struct options *oo)
+{
+	struct options_entry	*o;
+	enum monitor_type	 type;
+	int			 id, flags;
+	const char		*fmt;
+
+	if (oo == NULL)
+		return;
+	for (o = options_first(oo); o != NULL; o = options_next(o)) {
+		if (!hooks_monitor_get_full(o, &type, &id, &fmt, &flags))
+			continue;
+		if (hc->mon_count == hc->mon_cap) {
+			hc->mon_cap = hc->mon_cap == 0 ? 8 : hc->mon_cap * 2;
+			hc->mons = xreallocarray(hc->mons, hc->mon_cap,
+			    sizeof *hc->mons);
+		}
+		hc->mons[hc->mon_count].scope = scope;
+		hc->mons[hc->mon_count].owner_id = owner_id;
+		hc->mons[hc->mon_count].name = xstrdup(options_name(o));
+		hc->mons[hc->mon_count].type = (int)type;
+		hc->mons[hc->mon_count].id = id;
+		hc->mons[hc->mon_count].format = xstrdup(fmt != NULL ? fmt : "");
+		hc->mons[hc->mon_count].flags = flags;
+		hc->mon_count++;
+	}
+}
+
+static int
+encode_hook(struct ckpt_writer *w, __unused const struct restart_encode_ctx *ctx,
+    char **cause)
+{
+	struct hook_collect_ctx	 hc;
+	struct session		*s;
+	struct window		*win;
+	struct window_pane	*wp;
+	size_t			 i;
+	int			 rc = 0;
+
+	memset(&hc, 0, sizeof hc);
+	hooks_foreach_custom_event(hook_name_cb, &hc);
+	hook_collect_options_monitors(&hc, RESTART_HOOK_SCOPE_GLOBAL, 0,
+	    global_options);
+	hook_collect_options_monitors(&hc, RESTART_HOOK_SCOPE_GLOBAL_S, 0,
+	    global_s_options);
+	hook_collect_options_monitors(&hc, RESTART_HOOK_SCOPE_GLOBAL_W, 0,
+	    global_w_options);
+	RB_FOREACH(s, sessions, &sessions)
+		hook_collect_options_monitors(&hc, RESTART_HOOK_SCOPE_SESSION,
+		    s->id, s->options);
+	RB_FOREACH(win, windows, &windows) {
+		hook_collect_options_monitors(&hc, RESTART_HOOK_SCOPE_WINDOW,
+		    win->id, win->options);
+		TAILQ_FOREACH(wp, &win->panes, entry)
+			hook_collect_options_monitors(&hc,
+			    RESTART_HOOK_SCOPE_PANE, wp->id, wp->options);
+	}
+
+	if (ckpt_put_varint(w, hc.name_count, cause) != 0) {
+		rc = -1;
+		goto out;
+	}
+	for (i = 0; i < hc.name_count; i++) {
+		if (ckpt_put_str(w, hc.names[i], cause) != 0) {
+			rc = -1;
+			goto out;
+		}
+	}
+	if (ckpt_put_varint(w, hc.mon_count, cause) != 0) {
+		rc = -1;
+		goto out;
+	}
+	for (i = 0; i < hc.mon_count; i++) {
+		if (ckpt_put_u8(w, hc.mons[i].scope, cause) != 0 ||
+		    ckpt_put_u32(w, hc.mons[i].owner_id, cause) != 0 ||
+		    ckpt_put_str(w, hc.mons[i].name, cause) != 0 ||
+		    ckpt_put_i32(w, hc.mons[i].type, cause) != 0 ||
+		    ckpt_put_i32(w, hc.mons[i].id, cause) != 0 ||
+		    ckpt_put_str(w, hc.mons[i].format, cause) != 0 ||
+		    ckpt_put_i32(w, hc.mons[i].flags, cause) != 0) {
+			rc = -1;
+			goto out;
+		}
+	}
+out:
+	for (i = 0; i < hc.name_count; i++)
+		free(hc.names[i]);
+	free(hc.names);
+	for (i = 0; i < hc.mon_count; i++) {
+		free(hc.mons[i].name);
+		free(hc.mons[i].format);
+	}
+	free(hc.mons);
+	return (rc);
+}
+
+static int
+decode_hook(struct ckpt_reader *r, __unused uint16_t ver,
+    struct restart_staging *st, __unused int validate_only, char **cause)
+{
+	uint64_t	ncount, mcount, i;
+	int32_t		mtype, mid, mflags;
+
+	if (st->has_hook) {
+		xasprintf(cause, "duplicate HOOK chunk");
+		return (-1);
+	}
+	if (ckpt_get_varint(r, &ncount, cause) != 0)
+		return (-1);
+	if (ncount > MAX_OPT_ENTRIES) {
+		xasprintf(cause, "too many custom hooks (%llu)",
+		    (unsigned long long)ncount);
+		return (-1);
+	}
+	if (ncount != 0) {
+		st->custom_hooks = xcalloc((size_t)ncount,
+		    sizeof *st->custom_hooks);
+		st->custom_hook_count = (size_t)ncount;
+		for (i = 0; i < ncount; i++) {
+			if (ckpt_get_str(r, &st->custom_hooks[i], 4096,
+			    cause) != 0)
+				return (-1);
+		}
+	}
+	if (ckpt_get_varint(r, &mcount, cause) != 0)
+		return (-1);
+	if (mcount > MAX_OPT_ENTRIES) {
+		xasprintf(cause, "too many hook monitors (%llu)",
+		    (unsigned long long)mcount);
+		return (-1);
+	}
+	if (mcount != 0) {
+		st->hook_monitors = xcalloc((size_t)mcount,
+		    sizeof *st->hook_monitors);
+		st->hook_monitor_count = (size_t)mcount;
+		for (i = 0; i < mcount; i++) {
+			struct stg_hook_monitor	*hm = &st->hook_monitors[i];
+
+			if (ckpt_get_u8(r, &hm->scope, cause) != 0 ||
+			    ckpt_get_u32(r, &hm->owner_id, cause) != 0 ||
+			    ckpt_get_str(r, &hm->name, 4096, cause) != 0 ||
+			    ckpt_get_i32(r, &mtype, cause) != 0 ||
+			    ckpt_get_i32(r, &mid, cause) != 0 ||
+			    ckpt_get_str(r, &hm->format, 0, cause) != 0 ||
+			    ckpt_get_i32(r, &mflags, cause) != 0)
+				return (-1);
+			if (hm->scope > RESTART_HOOK_SCOPE_PANE ||
+			    mtype < MONITOR_SESSION ||
+			    mtype > MONITOR_ALL_WINDOWS) {
+				xasprintf(cause, "invalid HOOK monitor entry");
+				return (-1);
+			}
+			hm->type = mtype;
+			hm->id = mid;
+			hm->flags = mflags;
+		}
+	}
+	st->has_hook = 1;
+	return (0);
+}
+
+/* =========================================================================
  * Section 5: SESS (Sessions, winlinks, groups)
  * ========================================================================= */
+/* Portable logical POSIX termios encoding (ABI-independent). */
+static int
+encode_termios_portable(struct ckpt_writer *w, const struct termios *tio,
+    char **cause)
+{
+	uint8_t	cc[12];
+
+	cc[0] = (uint8_t)tio->c_cc[VERASE];
+	cc[1] = (uint8_t)tio->c_cc[VINTR];
+	cc[2] = (uint8_t)tio->c_cc[VQUIT];
+	cc[3] = (uint8_t)tio->c_cc[VEOF];
+	cc[4] = (uint8_t)tio->c_cc[VKILL];
+	cc[5] = (uint8_t)tio->c_cc[VSTART];
+	cc[6] = (uint8_t)tio->c_cc[VSTOP];
+	cc[7] = (uint8_t)tio->c_cc[VSUSP];
+	cc[8] = (uint8_t)tio->c_cc[VEOL];
+	cc[9] = (uint8_t)tio->c_cc[VMIN];
+	cc[10] = (uint8_t)tio->c_cc[VTIME];
+#ifdef VWERASE
+	cc[11] = (uint8_t)tio->c_cc[VWERASE];
+#else
+	cc[11] = 0;
+#endif
+	if (ckpt_put_u64(w, (uint64_t)tio->c_iflag, cause) != 0 ||
+	    ckpt_put_u64(w, (uint64_t)tio->c_oflag, cause) != 0 ||
+	    ckpt_put_u64(w, (uint64_t)tio->c_cflag, cause) != 0 ||
+	    ckpt_put_u64(w, (uint64_t)tio->c_lflag, cause) != 0 ||
+	    ckpt_put_u64(w, (uint64_t)cfgetispeed(tio), cause) != 0 ||
+	    ckpt_put_u64(w, (uint64_t)cfgetospeed(tio), cause) != 0 ||
+	    ckpt_put_u8(w, (uint8_t)sizeof cc, cause) != 0 ||
+	    ckpt_put_bytes(w, cc, sizeof cc, cause) != 0)
+		return (-1);
+	return (0);
+}
+
+static int
+decode_termios_portable(struct ckpt_reader *r, struct termios *tio,
+    char **cause)
+{
+	uint64_t	iflag, oflag, cflag, lflag, ispeed, ospeed;
+	uint8_t		cc_len, cc[12];
+
+	memset(tio, 0, sizeof *tio);
+	memset(cc, 0, sizeof cc);
+	if (ckpt_get_u64(r, &iflag, cause) != 0 ||
+	    ckpt_get_u64(r, &oflag, cause) != 0 ||
+	    ckpt_get_u64(r, &cflag, cause) != 0 ||
+	    ckpt_get_u64(r, &lflag, cause) != 0 ||
+	    ckpt_get_u64(r, &ispeed, cause) != 0 ||
+	    ckpt_get_u64(r, &ospeed, cause) != 0 ||
+	    ckpt_get_u8(r, &cc_len, cause) != 0)
+		return (-1);
+	if (cc_len != sizeof cc) {
+		xasprintf(cause, "bad termios cc_len %u", cc_len);
+		return (-1);
+	}
+	if (ckpt_get_bytes(r, cc, sizeof cc, cause) != 0)
+		return (-1);
+	tio->c_iflag = (tcflag_t)iflag;
+	tio->c_oflag = (tcflag_t)oflag;
+	tio->c_cflag = (tcflag_t)cflag;
+	tio->c_lflag = (tcflag_t)lflag;
+	cfsetispeed(tio, (speed_t)ispeed);
+	cfsetospeed(tio, (speed_t)ospeed);
+	tio->c_cc[VERASE] = (cc_t)cc[0];
+	tio->c_cc[VINTR] = (cc_t)cc[1];
+	tio->c_cc[VQUIT] = (cc_t)cc[2];
+	tio->c_cc[VEOF] = (cc_t)cc[3];
+	tio->c_cc[VKILL] = (cc_t)cc[4];
+	tio->c_cc[VSTART] = (cc_t)cc[5];
+	tio->c_cc[VSTOP] = (cc_t)cc[6];
+	tio->c_cc[VSUSP] = (cc_t)cc[7];
+	tio->c_cc[VEOL] = (cc_t)cc[8];
+	tio->c_cc[VMIN] = (cc_t)cc[9];
+	tio->c_cc[VTIME] = (cc_t)cc[10];
+#ifdef VWERASE
+	tio->c_cc[VWERASE] = (cc_t)cc[11];
+#endif
+	return (0);
+}
+
 static int
 encode_sess(struct ckpt_writer *w, __unused const struct restart_encode_ctx *ctx,
     char **cause)
 {
-	struct session		*s;
+	struct session		*s, *gs;
 	struct session_group	*sg;
 	struct winlink		*wl;
 	uint64_t		 count = 0, wcount, lcount;
+	uint32_t		 gorder;
 
 	RB_FOREACH(s, sessions, &sessions)
 		count++;
@@ -858,6 +1286,14 @@ encode_sess(struct ckpt_writer *w, __unused const struct restart_encode_ctx *ctx
 
 	RB_FOREACH(s, sessions, &sessions) {
 		sg = session_group_contains(s);
+		gorder = 0;
+		if (sg != NULL) {
+			TAILQ_FOREACH(gs, &sg->sessions, gentry) {
+				if (gs == s)
+					break;
+				gorder++;
+			}
+		}
 		if (ckpt_put_u32(w, s->id, cause) != 0 ||
 		    ckpt_put_str(w, s->name, cause) != 0 ||
 		    ckpt_put_optstr(w, s->cwd, cause) != 0 ||
@@ -867,13 +1303,13 @@ encode_sess(struct ckpt_writer *w, __unused const struct restart_encode_ctx *ctx
 		    put_timeval(w, &s->last_activity_time, cause) != 0 ||
 		    ckpt_put_i32(w, s->flags, cause) != 0 ||
 		    ckpt_put_optstr(w, sg != NULL ? sg->name : NULL,
-		    cause) != 0)
+		    cause) != 0 ||
+		    ckpt_put_u32(w, gorder, cause) != 0)
 			return (-1);
 
 		if (s->tio != NULL) {
 			if (ckpt_put_u8(w, 1, cause) != 0 ||
-			    ckpt_put_blob(w, s->tio, sizeof *s->tio,
-			    cause) != 0)
+			    encode_termios_portable(w, s->tio, cause) != 0)
 				return (-1);
 		} else if (ckpt_put_u8(w, 0, cause) != 0)
 			return (-1);
@@ -919,8 +1355,6 @@ decode_sess(struct ckpt_reader *r, __unused uint16_t ver,
 	uint64_t	count, lcount, wcount, i, j;
 	uint8_t		has_tio;
 	int32_t		flags, curw, idx;
-	u_char		*tiobuf;
-	size_t		 tiolen;
 
 	if (ckpt_get_varint(r, &count, cause) != 0)
 		return (-1);
@@ -946,18 +1380,14 @@ decode_sess(struct ckpt_reader *r, __unused uint16_t ver,
 		    get_timeval(r, &ss->last_activity_time, cause) != 0 ||
 		    ckpt_get_i32(r, &flags, cause) != 0 ||
 		    ckpt_get_optstr(r, &ss->group_name, 4096, cause) != 0 ||
+		    ckpt_get_u32(r, &ss->group_order, cause) != 0 ||
 		    ckpt_get_u8(r, &has_tio, cause) != 0)
 			return (-1);
 		ss->flags = flags;
 		if (has_tio == 1) {
-			if (ckpt_get_blob(r, &tiobuf, &tiolen,
-			    sizeof(struct termios) + 64, cause) != 0)
+			if (decode_termios_portable(r, &ss->tio, cause) != 0)
 				return (-1);
-			if (tiolen == sizeof ss->tio) {
-				memcpy(&ss->tio, tiobuf, sizeof ss->tio);
-				ss->has_tio = 1;
-			}
-			free(tiobuf);
+			ss->has_tio = 1;
 		} else if (has_tio != 0) {
 			xasprintf(cause, "bad termios flag %u", has_tio);
 			return (-1);
@@ -1487,7 +1917,7 @@ encode_term(struct ckpt_writer *w, __unused const struct restart_encode_ctx *ctx
 			    ckpt_put_u32(w, s->saved_cx, cause) != 0 ||
 			    ckpt_put_u32(w, s->saved_cy, cause) != 0 ||
 			    restart_put_grid_cell(w, &s->saved_cell,
-			    cause) != 0 ||
+			    s->hyperlinks, cause) != 0 ||
 			    ckpt_put_i32(w, s->saved_flags, cause) != 0 ||
 			    ckpt_put_blob(w, s->tabs, tabs_bytes, cause) != 0 ||
 			    ckpt_put_i32(w, (int32_t)s->progress_bar.state,
@@ -1651,7 +2081,9 @@ decode_term(struct ckpt_reader *r, __unused uint16_t ver,
 		t->default_mode = v32;
 		if (ckpt_get_u32(r, &t->saved_cx, cause) != 0 ||
 		    ckpt_get_u32(r, &t->saved_cy, cause) != 0 ||
-		    restart_get_grid_cell(r, &t->saved_cell, cause) != 0 ||
+		    restart_get_grid_cell(r, &t->saved_cell,
+		    &t->saved_cell_link_id, &t->saved_cell_link_uri,
+		    cause) != 0 ||
 		    ckpt_get_i32(r, &v32, cause) != 0)
 			return (-1);
 		t->saved_flags = v32;
@@ -1709,13 +2141,13 @@ encode_pane(struct ckpt_writer *w, __unused const struct restart_encode_ctx *ctx
 			    ckpt_put_u8(w, wp->border_gc_set ? 1 : 0,
 			    cause) != 0 ||
 			    (wp->border_gc_set &&
-			    restart_put_grid_cell(w, &wp->border_gc,
+			    restart_put_grid_cell(w, &wp->border_gc, NULL,
 			    cause) != 0) ||
 			    ckpt_put_u8(w, wp->active_border_gc_set ? 1 : 0,
 			    cause) != 0 ||
 			    (wp->active_border_gc_set &&
 			    restart_put_grid_cell(w, &wp->active_border_gc,
-			    cause) != 0) ||
+			    NULL, cause) != 0) ||
 			    ckpt_put_i32(w, wp->control_bg, cause) != 0 ||
 			    ckpt_put_i32(w, wp->control_fg, cause) != 0 ||
 			    ckpt_put_optstr(w, wp->searchstr, cause) != 0 ||
@@ -1775,13 +2207,15 @@ decode_pane(struct ckpt_reader *r, __unused uint16_t ver,
 			return (-1);
 		sp->border_gc_set = bflag ? 1 : 0;
 		if (sp->border_gc_set &&
-		    restart_get_grid_cell(r, &sp->border_gc, cause) != 0)
+		    restart_get_grid_cell(r, &sp->border_gc, NULL, NULL,
+		    cause) != 0)
 			return (-1);
 		if (ckpt_get_u8(r, &bflag, cause) != 0)
 			return (-1);
 		sp->active_border_gc_set = bflag ? 1 : 0;
 		if (sp->active_border_gc_set &&
-		    restart_get_grid_cell(r, &sp->active_border_gc, cause) != 0)
+		    restart_get_grid_cell(r, &sp->active_border_gc, NULL, NULL,
+		    cause) != 0)
 			return (-1);
 		if (ckpt_get_i32(r, &v32, cause) != 0)
 			return (-1);
@@ -1862,12 +2296,27 @@ decode_pdio(struct ckpt_reader *r, __unused uint16_t ver,
 	for (i = 0; i < count; i++) {
 		struct stg_term	*t;
 
-		if (ckpt_get_u32(r, &tid, cause) != 0 ||
-		    ckpt_get_blob(r, &in_data, &in_len, 0, cause) != 0 ||
-		    ckpt_get_blob(r, &out_data, &out_len, 0, cause) != 0 ||
-		    ckpt_get_u8(r, &eof, cause) != 0 ||
-		    ckpt_get_i32(r, &err, cause) != 0)
+		in_data = out_data = NULL;
+		in_len = out_len = 0;
+		if (ckpt_get_u32(r, &tid, cause) != 0)
 			return (-1);
+		if (validate_only) {
+			if (ckpt_skip_blob(r, &in_len, 0, cause) != 0 ||
+			    ckpt_skip_blob(r, &out_len, 0, cause) != 0 ||
+			    ckpt_get_u8(r, &eof, cause) != 0 ||
+			    ckpt_get_i32(r, &err, cause) != 0)
+				return (-1);
+		} else {
+			if (ckpt_get_blob(r, &in_data, &in_len, 0, cause) != 0 ||
+			    ckpt_get_blob(r, &out_data, &out_len, 0,
+			    cause) != 0 ||
+			    ckpt_get_u8(r, &eof, cause) != 0 ||
+			    ckpt_get_i32(r, &err, cause) != 0) {
+				free(in_data);
+				free(out_data);
+				return (-1);
+			}
+		}
 		t = restart_staging_find_term(st, tid);
 		if (t == NULL) {
 			free(in_data);
@@ -1876,10 +2325,7 @@ decode_pdio(struct ckpt_reader *r, __unused uint16_t ver,
 			    tid);
 			return (-1);
 		}
-		if (validate_only) {
-			free(in_data);
-			free(out_data);
-		} else {
+		if (!validate_only) {
 			pane_pending_io_free(&t->pending_io);
 			t->pending_io.in_data = in_data;
 			t->pending_io.in_len = in_len;
@@ -1898,6 +2344,11 @@ static const struct restart_section_ops sec_fdmn = {
 	.flags = CKPT_CHUNK_CRITICAL, .encode_order = 10,
 	.encode = encode_fdmn, .decode = decode_fdmn
 };
+static const struct restart_section_ops sec_wait = {
+	.fourcc = "WAIT", .schema_version = 1, .min_version = 1,
+	.flags = CKPT_CHUNK_CRITICAL, .encode_order = 15,
+	.encode = encode_wait, .decode = decode_wait
+};
 static const struct restart_section_ops sec_glob = {
 	.fourcc = "GLOB", .schema_version = 1, .min_version = 1,
 	.flags = CKPT_CHUNK_CRITICAL, .encode_order = 20,
@@ -1907,6 +2358,11 @@ static const struct restart_section_ops sec_keys = {
 	.fourcc = "KEYS", .schema_version = 1, .min_version = 1,
 	.flags = CKPT_CHUNK_CRITICAL, .encode_order = 30,
 	.encode = encode_keys, .decode = decode_keys
+};
+static const struct restart_section_ops sec_hook = {
+	.fourcc = "HOOK", .schema_version = 1, .min_version = 1,
+	.flags = CKPT_CHUNK_CRITICAL, .encode_order = 35,
+	.encode = encode_hook, .decode = decode_hook
 };
 static const struct restart_section_ops sec_past = {
 	.fourcc = "PAST", .schema_version = 1, .min_version = 1,
@@ -1948,8 +2404,10 @@ void
 restart_codec_core_register(void)
 {
 	restart_register_section(&sec_fdmn);
+	restart_register_section(&sec_wait);
 	restart_register_section(&sec_glob);
 	restart_register_section(&sec_keys);
+	restart_register_section(&sec_hook);
 	restart_register_section(&sec_past);
 	restart_register_section(&sec_sess);
 	restart_register_section(&sec_wind);

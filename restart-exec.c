@@ -2,9 +2,21 @@
 
 /*
  * In-place execve() handoff transport for tmux live upgrade.
+ *
+ * Security & reliability invariants:
+ * - Startup control env vars (TMUX_RESTART_CHECK / TMUX_RESTART_HANDOFF) are
+ *   captured and unsetenv()'d BEFORE global_environ is constructed.
+ * - Target binary is canonicalized with realpath() and pinned via an
+ *   O_RDONLY|O_CLOEXEC file descriptor used for both preflight and fexecve()
+ *   on Linux (eliminating probe-to-exec TOCTOU).
+ * - Preflight probe bounds BOTH pipe draining (continuing to drain excess
+ *   output without deadlocking) AND waitpid() under a single monotonic deadline.
+ * - All inherited FDs (listen_fd, checkpoint_fd, PTY masters) are normalized
+ *   to >= 3, checked for uniqueness/roles, and verified on restore.
  */
 
 #include <sys/types.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #ifdef __linux__
@@ -21,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "tmux.h"
@@ -34,8 +47,17 @@
 static char			*restart_default_path;
 static uint64_t			 restart_server_flags;
 
+/* Captured & removed from libc environ at process startup before global_environ. */
+static char			*restart_startup_check_nonce;
+static char			*restart_startup_handoff;
+
+/* Pinned target binary FD opened during preflight, moved into armed state. */
+static int			 restart_probed_bin_fd = -1;
+static char			*restart_probed_path;
+
 static int			 restart_armed;
 static char			*restart_armed_path;
+static int			 restart_armed_bin_fd = -1;
 static int			 restart_armed_ckpt_fd = -1;
 static struct restart_fd_entry	*restart_armed_fds;
 static size_t			 restart_armed_fd_count;
@@ -88,16 +110,73 @@ restart_exec_set_server_flags(uint64_t flags)
 	restart_server_flags = flags;
 }
 
+void
+restart_exec_consume_startup_env(int argc, char **argv)
+{
+	const char	*v;
+	int		 is_probe_argv = 0;
+
+	free(restart_startup_check_nonce);
+	restart_startup_check_nonce = NULL;
+	free(restart_startup_handoff);
+	restart_startup_handoff = NULL;
+
+	/*
+	 * Extract and remove internal live-upgrade control variables before
+	 * tmux copies environ into global_environ, so no post-upgrade pane or
+	 * job can ever inherit them. Restrict activation to their explicit
+	 * internal invocation roles.
+	 */
+	if (argc == 1 ||
+	    (argc == 4 && strcmp(argv[1], "-S") == 0 &&
+	    strcmp(argv[2], "/dev/null") == 0 &&
+	    strcmp(argv[3], "has-session") == 0))
+		is_probe_argv = 1;
+
+	v = getenv(RESTART_ENV_CHECK);
+	if (v != NULL && *v != '\0' && is_probe_argv && !isatty(STDIN_FILENO))
+		restart_startup_check_nonce = xstrdup(v);
+	if (v != NULL)
+		unsetenv(RESTART_ENV_CHECK);
+
+	v = getenv(RESTART_ENV_HANDOFF);
+	if (v != NULL && strncmp(v, "v1:", 3) == 0 && argc >= 3) {
+		int	i, saw_f_devnull = 0, bad_arg = 0;
+
+		for (i = 1; i < argc; i++) {
+			if (strcmp(argv[i], "-D") == 0 ||
+			    strcmp(argv[i], "-v") == 0)
+				continue;
+			if (strcmp(argv[i], "-f") == 0 && i + 1 < argc) {
+				if (strcmp(argv[i + 1], "/dev/null") == 0)
+					saw_f_devnull = 1;
+				i++;
+				continue;
+			}
+			if (strcmp(argv[i], "-S") == 0 && i + 1 < argc) {
+				i++;
+				continue;
+			}
+			bad_arg = 1;
+			break;
+		}
+		if (saw_f_devnull && !bad_arg)
+			restart_startup_handoff = xstrdup(v);
+	}
+	if (v != NULL)
+		unsetenv(RESTART_ENV_HANDOFF);
+}
+
 int
 restart_exec_checking(void)
 {
-	return (getenv(RESTART_ENV_CHECK) != NULL);
+	return (restart_startup_check_nonce != NULL);
 }
 
 int
 restart_exec_activated(void)
 {
-	return (getenv(RESTART_ENV_HANDOFF) != NULL);
+	return (restart_startup_handoff != NULL);
 }
 
 void
@@ -137,17 +216,81 @@ restart_parse_fd(const char *s, int *out)
 	return (0);
 }
 
+static void
+restart_close_probed(void)
+{
+	if (restart_probed_bin_fd != -1) {
+		close(restart_probed_bin_fd);
+		restart_probed_bin_fd = -1;
+	}
+	free(restart_probed_path);
+	restart_probed_path = NULL;
+}
+
+static int
+restart_open_verified_binary(const char *target_path, int *out_fd,
+    char **out_resolved, char **cause)
+{
+	char		 resolved[PATH_MAX];
+	struct stat	 sb;
+	int		 fd;
+
+	*out_fd = -1;
+	if (out_resolved != NULL)
+		*out_resolved = NULL;
+
+	if (target_path == NULL || *target_path == '\0') {
+		xasprintf(cause, "no target binary path for restart");
+		return (-1);
+	}
+	if (realpath(target_path, resolved) == NULL) {
+		xasprintf(cause, "cannot resolve restart target %s: %s",
+		    target_path, strerror(errno));
+		return (-1);
+	}
+	fd = open(resolved, O_RDONLY|O_CLOEXEC);
+	if (fd == -1) {
+		xasprintf(cause, "cannot open restart target %s: %s",
+		    resolved, strerror(errno));
+		return (-1);
+	}
+	if (fstat(fd, &sb) != 0) {
+		xasprintf(cause, "cannot stat restart target %s: %s",
+		    resolved, strerror(errno));
+		close(fd);
+		return (-1);
+	}
+	if (!S_ISREG(sb.st_mode)) {
+		xasprintf(cause, "restart target %s is not a regular file",
+		    resolved);
+		close(fd);
+		return (-1);
+	}
+	if ((sb.st_mode & (S_IXUSR|S_IXGRP|S_IXOTH)) == 0 ||
+	    access(resolved, X_OK) != 0) {
+		xasprintf(cause, "restart target %s is not executable: %s",
+		    resolved, strerror(errno != 0 ? errno : EACCES));
+		close(fd);
+		return (-1);
+	}
+	*out_fd = fd;
+	if (out_resolved != NULL)
+		*out_resolved = xstrdup(resolved);
+	return (0);
+}
+
 static int
 restart_exec_detect_activation(uint64_t client_flags,
     struct restart_activation **out, int *listen_fd, char **cause)
 {
 	struct restart_activation	*act;
-	const char			*env;
 	char				*copy, *p, *tok_ver, *tok_l, *tok_s;
 	char				*tok_g;
 	const char			*errstr;
 	long long			 gen;
-	int				 lfd, sfd;
+	int				 lfd, sfd, sock_listen = 0;
+	socklen_t			 optlen = sizeof sock_listen;
+	struct stat			 sb;
 
 	*out = NULL;
 	*listen_fd = -1;
@@ -157,8 +300,7 @@ restart_exec_detect_activation(uint64_t client_flags,
 	act->listen_fd = -1;
 	act->state_fd = -1;
 
-	env = getenv(RESTART_ENV_HANDOFF);
-	if (env == NULL) {
+	if (restart_startup_handoff == NULL) {
 		lfd = server_create_socket(client_flags, cause);
 		if (lfd == -1) {
 			free(act);
@@ -170,8 +312,8 @@ restart_exec_detect_activation(uint64_t client_flags,
 		return (0);
 	}
 
-	copy = xstrdup(env);
-	unsetenv(RESTART_ENV_HANDOFF);
+	copy = restart_startup_handoff;
+	restart_startup_handoff = NULL;
 
 	p = copy;
 	tok_ver = strsep(&p, ":");
@@ -195,12 +337,34 @@ restart_exec_detect_activation(uint64_t client_flags,
 		xasprintf(cause, "bad generation in %s", RESTART_ENV_HANDOFF);
 		return (-1);
 	}
-	if (fcntl(lfd, F_GETFD) == -1 || fcntl(sfd, F_GETFD) == -1) {
+	if (lfd == sfd) {
 		free(act);
-		xasprintf(cause, "inherited listen/state descriptor invalid");
+		xasprintf(cause, "listen and state descriptors collide (%d)",
+		    lfd);
 		return (-1);
 	}
-	fcntl(sfd, F_SETFD, FD_CLOEXEC);
+	if (fcntl(lfd, F_GETFD) == -1 || fstat(lfd, &sb) != 0 ||
+	    !S_ISSOCK(sb.st_mode) ||
+	    getsockopt(lfd, SOL_SOCKET, SO_ACCEPTCONN, &sock_listen,
+	    &optlen) != 0 || !sock_listen) {
+		free(act);
+		xasprintf(cause, "inherited listen descriptor %d is not a "
+		    "listening socket", lfd);
+		return (-1);
+	}
+	if (fcntl(sfd, F_GETFD) == -1 || fstat(sfd, &sb) != 0 ||
+	    !S_ISREG(sb.st_mode) || lseek(sfd, 0, SEEK_SET) == -1) {
+		free(act);
+		xasprintf(cause, "inherited state descriptor %d is not a "
+		    "seekable regular file", sfd);
+		return (-1);
+	}
+	if (fcntl(sfd, F_SETFD, FD_CLOEXEC) == -1 ||
+	    fcntl(lfd, F_SETFD, FD_CLOEXEC) == -1) {
+		free(act);
+		xasprintf(cause, "cannot set CLOEXEC on inherited descriptors");
+		return (-1);
+	}
 	setblocking(lfd, 0);
 
 	act->kind = RESTART_ACT_RESTORE;
@@ -219,27 +383,11 @@ restart_exec_detect_activation(uint64_t client_flags,
 static int
 restart_exec_check_target(const char *target_path, char **cause)
 {
-	struct stat	sb;
+	int	fd = -1;
 
-	if (target_path == NULL || *target_path == '\0') {
-		xasprintf(cause, "no target binary path for restart");
+	if (restart_open_verified_binary(target_path, &fd, NULL, cause) != 0)
 		return (-1);
-	}
-	if (stat(target_path, &sb) != 0) {
-		xasprintf(cause, "cannot stat restart target %s: %s",
-		    target_path, strerror(errno));
-		return (-1);
-	}
-	if (!S_ISREG(sb.st_mode)) {
-		xasprintf(cause, "restart target %s is not a regular file",
-		    target_path);
-		return (-1);
-	}
-	if (access(target_path, X_OK) != 0) {
-		xasprintf(cause, "restart target %s is not executable: %s",
-		    target_path, strerror(errno));
-		return (-1);
-	}
+	close(fd);
 	return (0);
 }
 
@@ -247,7 +395,7 @@ static int
 restart_exec_checkpoint_create(int *out_fd, char **cause)
 {
 	char	*path;
-	int	 fd, saved_errno;
+	int	 fd, dupfd, saved_errno = EINVAL;
 
 	*out_fd = -1;
 
@@ -256,25 +404,49 @@ restart_exec_checkpoint_create(int *out_fd, char **cause)
 		xasprintf(&path, "%s.restart.XXXXXX", socket_path);
 		fd = mkstemp(path);
 		if (fd != -1) {
-			fchmod(fd, 0600);
-			unlink(path);
+			if (fchmod(fd, 0600) != 0 ||
+			    unlink(path) != 0 ||
+			    fcntl(fd, F_SETFD, FD_CLOEXEC) == -1) {
+				saved_errno = errno;
+				unlink(path);
+				close(fd);
+				free(path);
+				goto try_memfd;
+			}
 			free(path);
-			fcntl(fd, F_SETFD, FD_CLOEXEC);
+			if (fd < 3) {
+				dupfd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+				saved_errno = errno;
+				close(fd);
+				if (dupfd == -1)
+					goto try_memfd;
+				fd = dupfd;
+			}
 			*out_fd = fd;
 			return (0);
 		}
 		saved_errno = errno;
 		free(path);
-	} else
-		saved_errno = EINVAL;
+	}
 
+try_memfd:
 #if defined(__linux__) && defined(SYS_memfd_create)
 	fd = (int)syscall(SYS_memfd_create, "tmux-restart",
 	    (unsigned int)MFD_CLOEXEC);
 	if (fd != -1) {
+		if (fd < 3) {
+			dupfd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+			saved_errno = errno;
+			close(fd);
+			if (dupfd == -1)
+				goto fail;
+			fd = dupfd;
+		}
 		*out_fd = fd;
 		return (0);
 	}
+	saved_errno = errno;
+fail:
 #endif
 	xasprintf(cause, "cannot create restart checkpoint: %s",
 	    strerror(saved_errno));
@@ -317,11 +489,40 @@ restart_free_strv(char **v)
 }
 
 static int
+restart_waitpid_bounded(pid_t pid, int *status, uint64_t deadline)
+{
+	struct timespec	ts;
+	pid_t		got;
+
+	for (;;) {
+		got = waitpid(pid, status, WNOHANG);
+		if (got == pid)
+			return (0);
+		if (got == -1) {
+			if (errno == EINTR)
+				continue;
+			return (-1);
+		}
+		if (get_timer() >= deadline)
+			return (1); /* timed out */
+		ts.tv_sec = 0;
+		ts.tv_nsec = 5 * 1000 * 1000; /* 5 ms */
+		nanosleep(&ts, NULL);
+	}
+}
+
+static int
 restart_exec_probe_target(const char *target_path, int checkpoint_fd,
     char **cause)
 {
 	int				 outpipe[2] = { -1, -1 };
 	int				 errpipe[2] = { -1, -1 };
+	int				 bin_fd = -1;
+	char				*resolved_path = NULL;
+	const char			*spawn_path;
+#ifdef __linux__
+	char				 fdpath[64];
+#endif
 	posix_spawn_file_actions_t	 actions;
 	posix_spawnattr_t		 attr;
 	sigset_t			 empty;
@@ -329,28 +530,38 @@ restart_exec_probe_target(const char *target_path, int checkpoint_fd,
 	char				*argv[5];
 	char				**envp = NULL;
 	char				 nonce[64], want_out[128];
-	char				 outbuf[256], errbuf[1024];
+	char				 outbuf[256], errbuf[1024], discard[512];
 	size_t				 outlen = 0, errlen = 0;
 	uint64_t			 deadline, now;
-	int				 err, status = 0, rc = -1;
+	int				 err, status = 0, rc = -1, wrc;
 	struct pollfd			 pfds[2];
 	ssize_t				 n;
 	int				 timeout, out_eof = 0, err_eof = 0;
+
+	restart_close_probed();
 
 	if (lseek(checkpoint_fd, 0, SEEK_SET) == -1) {
 		xasprintf(cause, "cannot rewind checkpoint for preflight: %s",
 		    strerror(errno));
 		return (-1);
 	}
+	if (restart_open_verified_binary(target_path, &bin_fd, &resolved_path,
+	    cause) != 0)
+		return (-1);
+
 	if (pipe(outpipe) != 0 || pipe(errpipe) != 0) {
 		xasprintf(cause, "cannot create preflight pipes: %s",
 		    strerror(errno));
 		goto out_pipe;
 	}
-	fcntl(outpipe[0], F_SETFD, FD_CLOEXEC);
-	fcntl(outpipe[1], F_SETFD, FD_CLOEXEC);
-	fcntl(errpipe[0], F_SETFD, FD_CLOEXEC);
-	fcntl(errpipe[1], F_SETFD, FD_CLOEXEC);
+	if (fcntl(outpipe[0], F_SETFD, FD_CLOEXEC) == -1 ||
+	    fcntl(outpipe[1], F_SETFD, FD_CLOEXEC) == -1 ||
+	    fcntl(errpipe[0], F_SETFD, FD_CLOEXEC) == -1 ||
+	    fcntl(errpipe[1], F_SETFD, FD_CLOEXEC) == -1) {
+		xasprintf(cause, "cannot set CLOEXEC on preflight pipes: %s",
+		    strerror(errno));
+		goto out_pipe;
+	}
 	setblocking(outpipe[0], 0);
 	setblocking(errpipe[0], 0);
 
@@ -358,7 +569,7 @@ restart_exec_probe_target(const char *target_path, int checkpoint_fd,
 	    (unsigned long long)get_timer());
 	xsnprintf(want_out, sizeof want_out, "TMUX_RESTART_OK %s\n", nonce);
 
-	argv[0] = (char *)target_path;
+	argv[0] = resolved_path;
 	argv[1] = (char *)"-S";
 	argv[2] = (char *)"/dev/null";
 	argv[3] = (char *)"has-session";
@@ -395,9 +606,46 @@ restart_exec_probe_target(const char *target_path, int checkpoint_fd,
 		err = posix_spawn_file_actions_addclosefrom_np(&actions,
 		    STDERR_FILENO + 1);
 #endif
-	if (err == 0)
-		err = posix_spawn(&pid, target_path, &actions, &attr, argv,
-		    envp);
+	spawn_path = resolved_path;
+#ifdef __linux__
+	/*
+	 * Execute the exact pinned inode via /proc/self/fd/<bin_fd> when
+	 * available so the probed image is guaranteed identical to the final
+	 * fexecve() image. Note addclosefrom_np runs in the child before exec,
+	 * so if we use /proc/self/fd we must NOT close bin_fd before exec;
+	 * bin_fd already has O_CLOEXEC so the kernel closes it after exec.
+	 */
+	if (err == 0) {
+		xsnprintf(fdpath, sizeof fdpath, "/proc/self/fd/%d", bin_fd);
+		if (access(fdpath, X_OK) == 0)
+			spawn_path = fdpath;
+	}
+#endif
+	if (err == 0) {
+#if defined(__linux__) && defined(HAVE_POSIX_SPAWN_FILE_ACTIONS_ADDCLOSEFROM_NP)
+		if (spawn_path == fdpath) {
+			/*
+			 * Rebuild actions without addclosefrom_np closing
+			 * bin_fd; all server FDs have FD_CLOEXEC except
+			 * stdin/stdout/stderr which we dup2'd above.
+			 */
+			posix_spawn_file_actions_destroy(&actions);
+			err = posix_spawn_file_actions_init(&actions);
+			if (err == 0)
+				err = posix_spawn_file_actions_adddup2(&actions,
+				    checkpoint_fd, STDIN_FILENO);
+			if (err == 0)
+				err = posix_spawn_file_actions_adddup2(&actions,
+				    outpipe[1], STDOUT_FILENO);
+			if (err == 0)
+				err = posix_spawn_file_actions_adddup2(&actions,
+				    errpipe[1], STDERR_FILENO);
+		}
+#endif
+		if (err == 0)
+			err = posix_spawn(&pid, spawn_path, &actions, &attr,
+			    argv, envp);
+	}
 
 	posix_spawn_file_actions_destroy(&actions);
 	posix_spawnattr_destroy(&attr);
@@ -408,20 +656,24 @@ restart_exec_probe_target(const char *target_path, int checkpoint_fd,
 
 	if (err != 0) {
 		xasprintf(cause, "cannot execute restart target %s: %s",
-		    target_path, strerror(err));
+		    resolved_path, strerror(err));
 		goto out_pipe;
 	}
 
-	/* Collect stdout (ack token) and stderr until both close or timeout. */
+	/*
+	 * Collect stdout/stderr until true EOF (draining excess bytes after
+	 * capture buffers fill so child never blocks on a full pipe), all
+	 * under a single monotonic deadline.
+	 */
 	deadline = get_timer() + RESTART_PROBE_TIMEOUT_MS;
 	while (!out_eof || !err_eof) {
 		now = get_timer();
 		if (now >= deadline) {
 			kill(pid, SIGKILL);
-			while (waitpid(pid, &status, 0) == -1 && errno == EINTR)
-				;
+			restart_waitpid_bounded(pid, &status,
+			    get_timer() + 2000);
 			xasprintf(cause,
-			    "restart preflight of %s timed out", target_path);
+			    "restart preflight of %s timed out", resolved_path);
 			goto out_pipe;
 		}
 		timeout = (int)(deadline - now);
@@ -440,23 +692,35 @@ restart_exec_probe_target(const char *target_path, int checkpoint_fd,
 		if (err == 0)
 			continue;
 		if (!out_eof && (pfds[0].revents & (POLLIN|POLLHUP|POLLERR))) {
-			n = read(outpipe[0], outbuf + outlen,
-			    sizeof outbuf - 1 - outlen);
+			if (outlen < sizeof outbuf - 1)
+				n = read(outpipe[0], outbuf + outlen,
+				    sizeof outbuf - 1 - outlen);
+			else
+				n = read(outpipe[0], discard, sizeof discard);
 			if (n > 0) {
-				outlen += (size_t)n;
-				if (outlen == sizeof outbuf - 1)
-					out_eof = 1;
+				if (outlen < sizeof outbuf - 1) {
+					size_t add = (size_t)n;
+					if (add > sizeof outbuf - 1 - outlen)
+						add = sizeof outbuf - 1 - outlen;
+					outlen += add;
+				}
 			} else if (n == 0 || (errno != EINTR &&
 			    errno != EAGAIN))
 				out_eof = 1;
 		}
 		if (!err_eof && (pfds[1].revents & (POLLIN|POLLHUP|POLLERR))) {
-			n = read(errpipe[0], errbuf + errlen,
-			    sizeof errbuf - 1 - errlen);
+			if (errlen < sizeof errbuf - 1)
+				n = read(errpipe[0], errbuf + errlen,
+				    sizeof errbuf - 1 - errlen);
+			else
+				n = read(errpipe[0], discard, sizeof discard);
 			if (n > 0) {
-				errlen += (size_t)n;
-				if (errlen == sizeof errbuf - 1)
-					err_eof = 1;
+				if (errlen < sizeof errbuf - 1) {
+					size_t add = (size_t)n;
+					if (add > sizeof errbuf - 1 - errlen)
+						add = sizeof errbuf - 1 - errlen;
+					errlen += add;
+				}
 			} else if (n == 0 || (errno != EINTR &&
 			    errno != EAGAIN))
 				err_eof = 1;
@@ -468,35 +732,55 @@ restart_exec_probe_target(const char *target_path, int checkpoint_fd,
 	    errbuf[errlen - 1] == '\r'))
 		errbuf[--errlen] = '\0';
 
-	while (waitpid(pid, &status, 0) == -1) {
-		if (errno != EINTR) {
-			xasprintf(cause, "preflight waitpid failed: %s",
-			    strerror(errno));
-			goto out_pipe;
-		}
+	/* Bounded waitpid under the same deadline (never block indefinitely). */
+	wrc = restart_waitpid_bounded(pid, &status, deadline);
+	if (wrc == 1) {
+		kill(pid, SIGKILL);
+		restart_waitpid_bounded(pid, &status, get_timer() + 2000);
+		xasprintf(cause, "restart preflight of %s timed out waiting "
+		    "for exit", resolved_path);
+		goto out_pipe;
+	}
+	if (wrc == -1) {
+		xasprintf(cause, "preflight waitpid failed: %s",
+		    strerror(errno));
+		goto out_pipe;
 	}
 
 	if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
 		if (strcmp(outbuf, want_out) == 0) {
-			lseek(checkpoint_fd, 0, SEEK_SET);
-			rc = 0;
+			if (lseek(checkpoint_fd, 0, SEEK_SET) == -1) {
+				xasprintf(cause,
+				    "cannot rewind checkpoint after probe: %s",
+				    strerror(errno));
+			} else {
+				/* Pin verified image FD for arm()/fexecve(). */
+				restart_probed_bin_fd = bin_fd;
+				bin_fd = -1;
+				restart_probed_path = resolved_path;
+				resolved_path = NULL;
+				rc = 0;
+			}
 		} else {
 			xasprintf(cause,
 			    "preflight rejected %s: target does not support "
-			    "live upgrade protocol", target_path);
+			    "live upgrade protocol", resolved_path);
 		}
 	} else if (errlen != 0) {
-		xasprintf(cause, "preflight rejected %s: %s", target_path,
+		xasprintf(cause, "preflight rejected %s: %s", resolved_path,
 		    errbuf);
 	} else if (WIFSIGNALED(status)) {
 		xasprintf(cause, "preflight target %s killed by signal %d",
-		    target_path, WTERMSIG(status));
+		    resolved_path, WTERMSIG(status));
 	} else {
 		xasprintf(cause, "preflight target %s exited with status %d",
-		    target_path, WEXITSTATUS(status));
+		    resolved_path, WEXITSTATUS(status));
 	}
 
 out_pipe:
+	if (bin_fd != -1)
+		close(bin_fd);
+	free(resolved_path);
 	if (outpipe[0] != -1)
 		close(outpipe[0]);
 	if (outpipe[1] != -1)
@@ -512,9 +796,14 @@ out_pipe:
 static void
 restart_exec_disarm(void)
 {
+	restart_close_probed();
 	restart_armed = 0;
 	free(restart_armed_path);
 	restart_armed_path = NULL;
+	if (restart_armed_bin_fd != -1) {
+		close(restart_armed_bin_fd);
+		restart_armed_bin_fd = -1;
+	}
 	if (restart_armed_ckpt_fd != -1) {
 		close(restart_armed_ckpt_fd);
 		restart_armed_ckpt_fd = -1;
@@ -530,19 +819,62 @@ restart_exec_arm(const char *target_path, int checkpoint_fd,
     const struct restart_fd_entry *fds, size_t count, uint32_t generation,
     char **cause)
 {
-	int	dupfd;
+	int	dupfd, bin_fd = -1;
+	char	*rpath = NULL;
+	size_t	i, j;
+
+	/* Consume pinned binary FD from probe_target before disarming. */
+	bin_fd = restart_probed_bin_fd;
+	restart_probed_bin_fd = -1;
+	rpath = restart_probed_path;
+	restart_probed_path = NULL;
 
 	restart_exec_disarm();
 
-	dupfd = dup(checkpoint_fd);
+	if (bin_fd == -1 || rpath == NULL) {
+		if (bin_fd != -1)
+			close(bin_fd);
+		free(rpath);
+		if (restart_open_verified_binary(target_path, &bin_fd, &rpath,
+		    cause) != 0)
+			return (-1);
+	}
+
+	/* Normalize checkpoint FD strictly >= 3 with CLOEXEC. */
+	dupfd = fcntl(checkpoint_fd, F_DUPFD_CLOEXEC, 3);
 	if (dupfd == -1) {
-		xasprintf(cause, "cannot dup checkpoint fd: %s",
+		xasprintf(cause, "cannot dup checkpoint fd >= 3: %s",
 		    strerror(errno));
+		close(bin_fd);
+		free(rpath);
 		return (-1);
 	}
-	fcntl(dupfd, F_SETFD, FD_CLOEXEC);
 
-	restart_armed_path = xstrdup(target_path);
+	/* Verify every PTY FD is >= 3, open, and distinct from checkpoint & peers. */
+	for (i = 0; i < count; i++) {
+		if (fds[i].fd < 3 || fds[i].fd == dupfd ||
+		    fcntl(fds[i].fd, F_GETFD) == -1) {
+			xasprintf(cause, "invalid pane fd %d for term %%%u",
+			    fds[i].fd, fds[i].term_id);
+			close(dupfd);
+			close(bin_fd);
+			free(rpath);
+			return (-1);
+		}
+		for (j = i + 1; j < count; j++) {
+			if (fds[i].fd == fds[j].fd) {
+				xasprintf(cause, "duplicate pane fd %d",
+				    fds[i].fd);
+				close(dupfd);
+				close(bin_fd);
+				free(rpath);
+				return (-1);
+			}
+		}
+	}
+
+	restart_armed_path = rpath;
+	restart_armed_bin_fd = bin_fd;
 	restart_armed_ckpt_fd = dupfd;
 	if (count != 0) {
 		restart_armed_fds = xcalloc(count, sizeof *fds);
@@ -572,11 +904,13 @@ restart_clear_cloexec(int fd, int *saved)
 static int
 restart_exec_handoff(int listen_fd, char **cause)
 {
-	char	*handoff = NULL, *argv0 = NULL;
-	char	*argv[RESTART_EXEC_MAXARGV];
-	int	*saved_flags = NULL;
-	int	 listen_saved = 0, i, argc = 0, loglvl, saved_errno;
-	size_t	 k;
+	extern char	**environ;
+	char		*handoff = NULL, *argv0 = NULL;
+	char		*argv[RESTART_EXEC_MAXARGV];
+	int		*saved_flags = NULL;
+	int		 listen_saved = 0, use_lfd = listen_fd, dup_lfd = -1;
+	int		 i, argc = 0, loglvl, saved_errno = 0;
+	size_t		 k, cleared = 0;
 
 	if (!restart_armed) {
 		xasprintf(cause, "no restart is armed");
@@ -588,19 +922,56 @@ restart_exec_handoff(int listen_fd, char **cause)
 		return (-1);
 	}
 
+	/* Ensure listen_fd >= 3 and distinct from checkpoint & PTY FDs. */
+	if (use_lfd < 3 || use_lfd == restart_armed_ckpt_fd) {
+		dup_lfd = fcntl(listen_fd, F_DUPFD_CLOEXEC, 3);
+		if (dup_lfd == -1) {
+			xasprintf(cause, "cannot normalize listen fd: %s",
+			    strerror(errno));
+			return (-1);
+		}
+		use_lfd = dup_lfd;
+	}
+	for (k = 0; k < restart_armed_fd_count; k++) {
+		if (restart_armed_fds[k].fd == use_lfd) {
+			xasprintf(cause, "listen fd %d collides with pane fd",
+			    use_lfd);
+			if (dup_lfd != -1)
+				close(dup_lfd);
+			return (-1);
+		}
+	}
+
 	if (restart_armed_fd_count != 0)
 		saved_flags = xcalloc(restart_armed_fd_count,
 		    sizeof *saved_flags);
 
-	restart_clear_cloexec(listen_fd, &listen_saved);
-	restart_clear_cloexec(restart_armed_ckpt_fd, NULL);
-	for (k = 0; k < restart_armed_fd_count; k++)
-		restart_clear_cloexec(restart_armed_fds[k].fd,
-		    &saved_flags[k]);
+	if (restart_clear_cloexec(use_lfd, &listen_saved) != 0) {
+		saved_errno = errno;
+		goto fail_cloexec;
+	}
+	if (restart_clear_cloexec(restart_armed_ckpt_fd, NULL) != 0) {
+		saved_errno = errno;
+		fcntl(use_lfd, F_SETFD, listen_saved);
+		goto fail_cloexec;
+	}
+	for (k = 0; k < restart_armed_fd_count; k++) {
+		if (restart_clear_cloexec(restart_armed_fds[k].fd,
+		    &saved_flags[k]) != 0) {
+			saved_errno = errno;
+			cleared = k;
+			goto fail_partial;
+		}
+	}
+	cleared = restart_armed_fd_count;
 
-	xasprintf(&handoff, "v1:%d:%d:%u", listen_fd, restart_armed_ckpt_fd,
+	xasprintf(&handoff, "v1:%d:%d:%u", use_lfd, restart_armed_ckpt_fd,
 	    restart_armed_generation);
-	setenv(RESTART_ENV_HANDOFF, handoff, 1);
+	if (setenv(RESTART_ENV_HANDOFF, handoff, 1) != 0) {
+		saved_errno = errno;
+		free(handoff);
+		goto fail_partial;
+	}
 	free(handoff);
 
 	argv0 = xstrdup(restart_armed_path);
@@ -618,25 +989,43 @@ restart_exec_handoff(int listen_fd, char **cause)
 		argv[argc++] = (char *)"-v";
 	argv[argc] = NULL;
 
-	log_debug("%s: execv %s (listen=%d ckpt=%d fds=%zu gen=%u)", __func__,
-	    restart_armed_path, listen_fd, restart_armed_ckpt_fd,
+	log_debug("%s: fexecve/execv %s (listen=%d ckpt=%d fds=%zu gen=%u)",
+	    __func__, restart_armed_path, use_lfd, restart_armed_ckpt_fd,
 	    restart_armed_fd_count, restart_armed_generation);
 
 	log_close();
-	execv(restart_armed_path, argv);
-	saved_errno = errno;
+#ifdef __linux__
+	if (restart_armed_bin_fd != -1) {
+		fexecve(restart_armed_bin_fd, argv, environ);
+		saved_errno = errno;
+		if (saved_errno == ENOSYS) {
+			execv(restart_armed_path, argv);
+			saved_errno = errno;
+		}
+	} else
+#endif
+	{
+		execv(restart_armed_path, argv);
+		saved_errno = errno;
+	}
 
-	/* execv() failed: restore old server cleanly! */
+	/* exec failed: restore old server cleanly! */
 	log_open("server");
-	log_debug("%s: execv %s failed: %s", __func__, restart_armed_path,
+	log_debug("%s: exec %s failed: %s", __func__, restart_armed_path,
 	    strerror(saved_errno));
 
 	unsetenv(RESTART_ENV_HANDOFF);
-	fcntl(listen_fd, F_SETFD, listen_saved);
-	for (k = 0; k < restart_armed_fd_count; k++)
+fail_partial:
+	fcntl(use_lfd, F_SETFD, listen_saved);
+	fcntl(restart_armed_ckpt_fd, F_SETFD, FD_CLOEXEC);
+	for (k = 0; k < cleared; k++)
 		fcntl(restart_armed_fds[k].fd, F_SETFD, saved_flags[k]);
+fail_cloexec:
+	if (dup_lfd != -1)
+		close(dup_lfd);
 	free(saved_flags);
-	xasprintf(cause, "execv %s failed: %s", argv0 != NULL ? argv0 : "",
+	xasprintf(cause, "exec %s failed: %s", argv0 != NULL ? argv0 :
+	    (restart_armed_path != NULL ? restart_armed_path : ""),
 	    strerror(saved_errno));
 	free(argv0);
 	restart_exec_disarm();
@@ -647,17 +1036,24 @@ static int
 restart_exec_claim_fd(struct restart_activation *act, uint32_t term_id,
     pid_t pid, int *out_fd)
 {
-	size_t	i;
+	size_t		i;
+	struct stat	sb;
+	int		fd;
 
 	if (act == NULL || out_fd == NULL)
 		return (-1);
 	for (i = 0; i < act->fd_count; i++) {
 		if (act->fds[i].term_id == term_id &&
 		    act->fds[i].pid == pid && !act->fds[i].claimed) {
-			if (fcntl(act->fds[i].fd, F_GETFD) == -1)
+			fd = act->fds[i].fd;
+			if (fd < 3 || fd == act->listen_fd ||
+			    fd == act->state_fd ||
+			    fcntl(fd, F_GETFD) == -1 ||
+			    fstat(fd, &sb) != 0 || !S_ISCHR(sb.st_mode))
 				return (-1);
+			fcntl(fd, F_SETFD, FD_CLOEXEC);
 			act->fds[i].claimed = 1;
-			*out_fd = act->fds[i].fd;
+			*out_fd = fd;
 			return (0);
 		}
 	}
@@ -706,7 +1102,7 @@ restart_exec_check_mode(void)
 {
 	struct restart_staging	*st;
 	char			*cause = NULL;
-	const char		*nonce = getenv(RESTART_ENV_CHECK);
+	const char		*nonce = restart_startup_check_nonce;
 	uint32_t		 gen = 0;
 
 	st = restart_staging_create();
