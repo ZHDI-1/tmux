@@ -286,6 +286,8 @@ cmd_pack_argv(int argc, char **argv, char *buf, size_t len)
 
 	if (argc == 0)
 		return (0);
+	if (len == 0)
+		return (-1);
 	cmd_log_argv(argc, argv, "%s", __func__);
 
 	*buf = '\0';
