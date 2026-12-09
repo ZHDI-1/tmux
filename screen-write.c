@@ -1720,13 +1720,15 @@ screen_write_alignmenttest(struct screen_write_ctx *ctx)
  * starts to its left and is about to be cut in two by a write, insert, delete
  * or clear. Replace it and its padding with blank cells, keeping the background.
  */
+/* Break up a tab or wide character. */
 static int
 screen_write_clear_padding_at(struct screen_write_ctx *ctx, u_int px, u_int py)
 {
 	struct screen		*s = ctx->s;
 	struct grid		*gd = s->grid;
-	struct grid_cell	 gc;
+	struct grid_cell	 gc, blank;
 	u_int			 xx, sx = screen_size_x(s);
+	int			 tab;
 
 	if (px >= sx || (gd->sized_text != NULL &&
 	    text_sizing_contains(gd, px, gd->hsize + py)))
@@ -1744,16 +1746,28 @@ screen_write_clear_padding_at(struct screen_write_ctx *ctx, u_int px, u_int py)
 		}
 	}
 
-	/* Clear it and the padding that follows. */
-	screen_write_clear_cell(ctx, xx, py);
-	while (++xx < sx) {
+	/* If it is a tab, preserve the attributes. */
+	tab = (gc.flags & GRID_FLAG_TAB);
+	if (tab) {
+		memcpy(&blank, &gc, sizeof blank);
+		blank.flags &= ~GRID_FLAG_TAB;
+		utf8_set(&blank.data, ' ');
+	}
+
+	/* Replace it and its padding with spaces. */
+	for (;;) {
+		if (tab)
+			grid_view_set_cell(gd, xx, py, &blank);
+		else
+			screen_write_clear_cell(ctx, xx, py);
+		if (++xx == sx)
+			break;
 		if (gd->sized_text != NULL &&
 		    text_sizing_contains(gd, xx, gd->hsize + py))
 			break;
 		grid_view_get_cell(gd, xx, py, &gc);
 		if (~gc.flags & GRID_FLAG_PADDING)
 			break;
-		screen_write_clear_cell(ctx, xx, py);
 	}
 	return (1);
 }
@@ -2048,6 +2062,7 @@ screen_write_clearendofline(struct screen_write_ctx *ctx, u_int bg)
 	image_redraw_area(ctx, s->cx, s->cy, sx - s->cx, 1);
 #endif
 
+	screen_write_clear_padding(ctx, s->cx);
 	grid_view_clear(s->grid, s->cx, s->cy, sx - s->cx, 1, bg);
 
 	ci->x = s->cx;
@@ -2076,8 +2091,10 @@ screen_write_clearstartofline(struct screen_write_ctx *ctx, u_int bg)
 
 	if (s->cx > sx - 1)
 		grid_view_clear(s->grid, 0, s->cy, sx, 1, bg);
-	else
+	else {
+		screen_write_clear_padding(ctx, s->cx + 1);
 		grid_view_clear(s->grid, 0, s->cy, s->cx + 1, 1, bg);
+	}
 
 	ci->x = 0;
 	ci->used = s->cx + 1;
@@ -2464,8 +2481,10 @@ screen_write_clearendofscreen(struct screen_write_ctx *ctx, u_int bg)
 	    options_get_number(ctx->wp->options, "scroll-on-clear"))))
 		grid_view_clear_history(gd, bg);
 	else {
-		if (s->cx <= sx - 1)
+		if (s->cx <= sx - 1) {
+			screen_write_clear_padding(ctx, s->cx);
 			grid_view_clear(gd, s->cx, s->cy, sx - s->cx, 1, bg);
+		}
 		grid_view_clear(gd, 0, s->cy + 1, sx, sy - (s->cy + 1), bg);
 	}
 
@@ -2541,8 +2560,10 @@ screen_write_clearstartofscreen(struct screen_write_ctx *ctx, u_int bg)
 		grid_view_clear(s->grid, 0, 0, sx, s->cy, bg);
 	if (s->cx > sx - 1)
 		grid_view_clear(s->grid, 0, s->cy, sx, 1, bg);
-	else
+	else {
+		screen_write_clear_padding(ctx, s->cx + 1);
 		grid_view_clear(s->grid, 0, s->cy, s->cx + 1, 1, bg);
+	}
 
 	screen_write_collect_clear(ctx, 0, s->cy);
 	screen_write_collect_flush(ctx, 0, __func__);
@@ -3191,7 +3212,8 @@ screen_write_collect_end(struct screen_write_ctx *ctx)
 	struct screen_write_cline	*cl = &s->write_list[s->cy];
 	struct grid_cell		 gc;
 	struct grid			*gd = s->grid;
-	u_int				 xx, bx = 0, bnx = 0;
+	u_int				 px, bx, ex, i;
+	u_int				 start = s->cx, end = start + ci->used;
 	u_int				 y = gd->hsize + s->cy;
 
 	if (ci->used == 0)
@@ -3205,25 +3227,28 @@ screen_write_collect_end(struct screen_write_ctx *ctx)
 
 	if (gd->sized_text != NULL)
 		text_sizing_clear(gd, s->cx, y, ci->used, 1, ci->gc.bg);
-	if (s->cx != 0) {
-		for (xx = s->cx; xx > 0; xx--) {
-			if (~grid_get_cell_flags(s->grid, xx,
-			    s->grid->hsize + s->cy) & GRID_FLAG_PADDING)
+	for (i = 0; i < 2; i++) {
+		px = (i == 0 ? start : end);
+		if (px >= screen_size_x(s))
+			continue;
+		if (gd->sized_text != NULL && text_sizing_contains(gd, px, y))
+			continue;
+		if (~grid_get_cell_flags(gd, px, y) & GRID_FLAG_PADDING)
+			continue;
+		for (bx = px; bx > 0; bx--) {
+			grid_view_get_cell(gd, bx - 1, s->cy, &gc);
+			if (~gc.flags & GRID_FLAG_PADDING) {
+				bx--;
 				break;
-			screen_write_clear_cell(ctx, xx, s->cy);
-			log_debug("%s: padding erased (before) at %u (cx %u)",
-			    __func__, xx, s->cx);
-		}
-		if (xx != s->cx) {
-			grid_view_get_cell(s->grid, xx, s->cy, &gc);
-			if (gc.data.width > 1 ||
-			    (gc.flags & GRID_FLAG_PADDING)) {
-				screen_write_clear_cell(ctx, xx, s->cy);
-				log_debug("%s: padding erased (before) at %u "
-				    "(cx %u)", __func__, xx, s->cx);
 			}
-			bx = xx;
-			bnx = s->cx - xx;
+		}
+		ex = bx + gc.data.width;
+		screen_write_clear_padding(ctx, px);
+		if (~gc.flags & GRID_FLAG_TAB) {
+			if (bx < start)
+				screen_write_insert_clears(ctx, bx, start - bx);
+			if (ex > end)
+				screen_write_insert_clears(ctx, end, ex - end);
 		}
 	}
 
@@ -3233,22 +3258,7 @@ screen_write_collect_end(struct screen_write_ctx *ctx)
 
 	grid_view_set_cells(s->grid, s->cx, s->cy, &ci->gc, cl->data + ci->x,
 	    ci->used);
-	if (bnx != 0)
-		screen_write_insert_clears(ctx, bx, bnx);
-	screen_write_set_cursor(ctx, s->cx + ci->used, -1);
-
-	for (xx = s->cx; xx < screen_size_x(s); xx++) {
-		if (gd->sized_text != NULL && text_sizing_contains(gd, xx, y))
-			break;
-		if (~grid_get_cell_flags(s->grid, xx,
-		    s->grid->hsize + s->cy) & GRID_FLAG_PADDING)
-			break;
-		screen_write_clear_cell(ctx, xx, s->cy);
-		log_debug("%s: padding erased (after) at %u (cx %u)", __func__,
-		    xx, s->cx);
-	}
-	if (xx != s->cx)
-		screen_write_insert_clears(ctx, s->cx, xx - s->cx);
+	screen_write_set_cursor(ctx, end, -1);
 }
 
 /*

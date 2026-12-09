@@ -4068,7 +4068,7 @@ int		 pane_worker_submit_copy(struct pane_worker *, struct screen *,
 		     u_int, u_int, u_int, u_int, uint64_t);
 uint64_t	 pane_worker_copy_token(const struct pane_work *);
 void		 pane_worker_apply_copy(struct pane_work *, struct screen *,
-		     u_int *, u_int *);
+		     u_int *, u_int *, u_int *, u_int *);
 int		 window_copy_worker_submit(struct window_pane *, struct pane_worker *);
 int		 window_copy_worker_finish(struct window_pane *, struct pane_work *);
 struct pane_work *pane_worker_take(struct pane_worker *);

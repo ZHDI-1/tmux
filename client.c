@@ -333,7 +333,7 @@ client_connect(struct event_base *base, const char *path, uint64_t flags)
 {
 	struct sockaddr_un	sa;
 	size_t			size;
-	int			fd, lockfd = -1, locked = 0;
+	int			fd, lockfd = -1, locked = 0, saved_errno = 0;
 	char		       *lockfile = NULL;
 	uint64_t		deadline = 0;
 	u_int			backoff_ms = 15;
@@ -368,7 +368,7 @@ retry:
 			uint64_t	now = get_timer();
 
 			if (now >= deadline) {
-				errno = ETIMEDOUT;
+				saved_errno = ETIMEDOUT;
 				goto failed;
 			}
 			rem = (int)(deadline - now);
@@ -382,10 +382,11 @@ retry:
 			errno = prc == 0 ? ETIMEDOUT :
 			    (soerr != 0 ? soerr : errno);
 		}
-		log_debug("connect failed: %s", strerror(errno));
+		saved_errno = errno;
+		log_debug("connect failed: %s", strerror(saved_errno));
 		if (deadline != 0 &&
-		    (errno == ECONNREFUSED || errno == ENOENT ||
-		    errno == EAGAIN) && get_timer() < deadline) {
+		    (saved_errno == ECONNREFUSED || saved_errno == ENOENT ||
+		    saved_errno == EAGAIN) && get_timer() < deadline) {
 			struct timespec	ts;
 
 			close(fd);
@@ -396,7 +397,7 @@ retry:
 				backoff_ms = backoff_ms < 50 ? 30 : 100;
 			goto retry;
 		}
-		if (errno != ECONNREFUSED && errno != ENOENT)
+		if (saved_errno != ECONNREFUSED && saved_errno != ENOENT)
 			goto failed;
 		if (flags & CLIENT_NOSTARTSERVER)
 			goto failed;
@@ -428,8 +429,10 @@ retry:
 		}
 
 		if (lockfd >= 0 && unlink(path) != 0 && errno != ENOENT) {
+			saved_errno = errno;
 			free(lockfile);
 			close(lockfd);
+			errno = saved_errno;
 			return (-1);
 		}
 		fd = server_start(client_proc, flags, base, lockfd, lockfile);
@@ -449,6 +452,7 @@ failed:
 		close(lockfd);
 	}
 	close(fd);
+	errno = saved_errno;
 	return (-1);
 }
 

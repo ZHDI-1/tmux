@@ -1214,17 +1214,24 @@ window_copy_resize_now(struct window_mode_entry *wme, u_int sx, u_int sy)
 {
 	struct window_copy_mode_data *data = wme->data;
 	struct grid *gd = data->backing->grid;
-	u_int cx, cy, wx, wy;
+	u_int cx, cy, wx, wy, mwx, mwy;
 	int reflow = (gd->sx != sx);
 
 	data->resize_token = 0;
 	screen_resize(&data->screen, sx, sy, 0);
 	window_copy_resize_position(data, &cx, &cy);
-	if (reflow)
+	if (reflow) {
+		/* A refresh can shorten history. */
+		if (data->my >= gd->hsize + gd->sy)
+			data->my = gd->hsize + gd->sy - 1;
 		grid_wrap_position(gd, cx, cy, &wx, &wy);
+		grid_wrap_position(gd, data->mx, data->my, &mwx, &mwy);
+	}
 	screen_resize_cursor(data->backing, sx, sy, 1, 0, 0);
-	if (reflow)
+	if (reflow) {
 		grid_unwrap_position(gd, &cx, &cy, wx, wy);
+		grid_unwrap_position(gd, &data->mx, &data->my, mwx, mwy);
+	}
 	window_copy_resize_done(wme, cx, cy);
 }
 
@@ -1284,7 +1291,8 @@ window_copy_worker_finish(struct window_pane *wp, struct pane_work *work)
 		goto discard;
 	data->resize_token = 0;
 	window_copy_resize_position(data, &cx, &cy);
-	pane_worker_apply_copy(work, data->backing, &cx, &cy);
+	pane_worker_apply_copy(work, data->backing, &cx, &cy,
+	    &data->mx, &data->my);
 	screen_resize(&data->screen, screen_size_x(data->backing),
 	    screen_size_y(data->backing), 0);
 	window_copy_resize_done(wme, cx, cy);

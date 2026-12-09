@@ -641,9 +641,9 @@ pane_worker_swap_screen(struct pane_worker *worker, struct screen *dst,
 
 void
 pane_worker_apply_copy(struct pane_work *work, struct screen *dst,
-    u_int *cx, u_int *cy)
+    u_int *cx, u_int *cy, u_int *mx, u_int *my)
 {
-	u_int wx, wy;
+	u_int wx, wy, mwx, mwy;
 
 	if (*cx == work->anchor_x && *cy == work->anchor_y) {
 		*cx = work->mapped_x;
@@ -652,6 +652,12 @@ pane_worker_apply_copy(struct pane_work *work, struct screen *dst,
 		/* A navigation key may have moved the anchor while we reflowed. */
 		grid_wrap_position(dst->grid, *cx, *cy, &wx, &wy);
 		grid_unwrap_position(work->screen.grid, cx, cy, wx, wy);
+	}
+	if (mx != NULL && my != NULL && screen_size_x(dst) != work->sx) {
+		if (*my >= dst->grid->hsize + dst->grid->sy)
+			*my = dst->grid->hsize + dst->grid->sy - 1;
+		grid_wrap_position(dst->grid, *mx, *my, &mwx, &mwy);
+		grid_unwrap_position(work->screen.grid, mx, my, mwx, mwy);
 	}
 	pane_worker_swap_screen(work->worker, dst, &work->screen, 1);
 	pane_worker_discard(work);

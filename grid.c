@@ -457,7 +457,7 @@ grid_cells_look_equal(const struct grid_cell *gc1, const struct grid_cell *gc2)
 {
 	int flags1 = gc1->flags, flags2 = gc2->flags;
 
-	if (gc1->fg != gc2->fg || gc1->bg != gc2->bg)
+	if (gc1->fg != gc2->fg || gc1->bg != gc2->bg || gc1->us != gc2->us)
 		return (0);
 	if (gc1->attr != gc2->attr)
 		return (0);
@@ -1323,6 +1323,8 @@ grid_clear_cells(struct grid *gd, u_int px, u_int py, u_int nx, u_int ny,
 			gl = grid_rows_edit(gd, yy);
 		else
 			gl = grid_edit_line_record(gd, yy);
+		if (px + nx >= gd->sx)
+			gl->flags &= ~GRID_LINE_WRAPPED;
 
 		ox = nx;
 		if (COLOUR_DEFAULT(bg)) {
@@ -1888,6 +1890,8 @@ grid_string_line_with_sized_text(const struct grid_line *gl,
 	if (has_link) {
 		grid_string_cells_add_hyperlink(code, sizeof code, "", "",
 		    flags);
+		if (lastgc != NULL)
+			(*lastgc)->link = 0;
 		codelen = strlen(code);
 		while (len < off + codelen + 1) {
 			buf = xreallocarray(buf, 2, len);
@@ -2298,9 +2302,8 @@ grid_reflow_join(struct grid_reflow *rf, struct grid_line *dst, u_int *y,
 			else
 				n = grid_reflow_fit(&from, 0, target->sx, &width);
 			if (n == 0) {
-				/* An intact sized block can leave a gap at wrap. */
-				if (line != NULL)
-					wrapped = 1;
+				/* Next line did not fit; keep dst wrapped. */
+				wrapped = 1;
 				break;
 			}
 		}
