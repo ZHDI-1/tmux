@@ -1062,6 +1062,17 @@ restore_hook_monitors(const struct restart_staging *st)
 		}
 		if (oo == NULL)
 			continue;
+		/*
+		 * Window/pane monitors created by tmux are always bound to a
+		 * session. An unbound window/pane record can only come from an
+		 * older writer (e.g. 6697aefd) exporting a permanently dormant
+		 * monitor whose bound session was already destroyed; skip it
+		 * rather than reviving it with s=NULL on another session.
+		 */
+		if ((hm->scope == RESTART_HOOK_SCOPE_WINDOW ||
+		    hm->scope == RESTART_HOOK_SCOPE_PANE) &&
+		    !hm->has_target_session)
+			continue;
 		if (s == NULL && hm->has_target_session)
 			s = session_find_by_id(hm->target_session_id);
 		if (s != NULL && fs.s == NULL)

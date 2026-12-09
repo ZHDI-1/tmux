@@ -14,8 +14,8 @@
  *   0x02 OP_USE_STYLE   : slot(u8)
  *   0x03 OP_ASCII_RUN   : len(varint), bytes[len]
  *   0x04 OP_RLE_BLANK   : count(varint)
- *   0x05 OP_UTF8_INLINE : width(u8), len(u8, 1..3), bytes[len]
- *   0x06 OP_DEF_UTF8    : ckpt_id(varint), width(u8), len(u8, 4..32), bytes[len]
+ *   0x05 OP_UTF8_INLINE : width(u8), len(u8, 0..3), bytes[len]
+ *   0x06 OP_DEF_UTF8    : ckpt_id(varint), width(u8), len(u8, 4..31), bytes[len]
  *   0x07 OP_UTF8_REF    : ckpt_id(varint)
  *   0x08 OP_DEF_LINK    : ckpt_link_id(varint), internal_id(str), uri(str)
  *   0x09 OP_PADDING     : count(varint)
