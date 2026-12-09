@@ -949,6 +949,30 @@ restart_staging_validate(struct restart_staging *st,
 	}
 #endif
 
+	/* Validate ancillary PRGS (OSC 7501) references against pane_map. */
+	if (st->prgs_count != 0) {
+		struct u32_idx_map	prgs_seen;
+
+		u32_idx_init(&prgs_seen, st->prgs_count);
+		for (i = 0; i < st->prgs_count; i++) {
+			u_int	pid = st->prgs[i].pane_id;
+
+			if (!u32_idx_find(&pane_map, pid, NULL)) {
+				u32_idx_free(&prgs_seen);
+				xasprintf(cause,
+				    "PRGS references unknown pane %u", pid);
+				goto out;
+			}
+			if (u32_idx_insert(&prgs_seen, pid, i) != 0) {
+				u32_idx_free(&prgs_seen);
+				xasprintf(cause,
+				    "duplicate PRGS entry for pane %u", pid);
+				goto out;
+			}
+		}
+		u32_idx_free(&prgs_seen);
+	}
+
 	/* Attach validated FD manifest to activation for claim_fd(). */
 	if (!validate_only && act != NULL && st->fd_count != 0) {
 		struct restart_fd_entry	*copy;
@@ -1403,9 +1427,10 @@ restart_staging_publish(struct restart_staging *st,
 		redraw_invalidate_scene(w);
 	}
 
-	/* 3. Apply ancillary OSC 66 and images (+ Kitty maps) onto grids. */
+	/* 3. Apply ancillary OSC 66, images (+ Kitty maps), and OSC 7501. */
 	restart_apply_osc66(st);
 	restart_apply_images(st);
+	restart_apply_program_status(st);
 
 	/* 4. Sessions, winlinks, session groups (ordered), curw, lastw. */
 	if (st->session_count != 0)

@@ -1526,7 +1526,7 @@ input_local_osc(const u_char *buf, size_t len)
 		ok = 1;
 	if (!ok)
 		return (0);
-	limit = len < 4096 ? len : 4096;
+	limit = len < 4608 ? len : 4608;
 	for (i = 3; i < limit; i++) {
 		if (buf[i] == '\007')
 			return (i + 1);
@@ -1867,6 +1867,12 @@ input_worker_commit(struct window_pane *wp, const struct input_ctx *ictx)
 {
 	input_worker_state(wp->ictx, ictx);
 	if (ictx->worker_prompt_seen) {
+		if ((ictx->worker_prompt_seen & 2) &&
+		    wp->program_state != NULL) {
+			window_pane_clear_program_status(wp, 0);
+			server_status_window(wp->window);
+			server_redraw_window_borders(wp->window);
+		}
 		wp->last_prompt_time = time(NULL);
 		events_fire_pane("pane-shell-prompt", wp);
 	}
@@ -4494,7 +4500,7 @@ input_osc_133(struct input_ctx *ictx, const char *p)
 			wp->last_prompt_time = time(NULL);
 			events_fire_pane("pane-shell-prompt", wp);
 		} else
-			ictx->worker_prompt_seen = 1;
+			ictx->worker_prompt_seen |= (*p == 'A' ? 3 : 1);
 		break;
 	case 'P':
 		input_osc_133_mark_prompt(gl, s->cx, p);
@@ -5165,7 +5171,7 @@ input_checkpoint_encode(struct input_ctx *ictx, u_char **out, size_t *outlen)
 	if (sg_len != 0)
 		inpt_buf_put(&b, EVBUFFER_DATA(ictx->since_ground), sg_len);
 	inpt_put_u8(&b, ictx->since_ground_pending ? 1 : 0);
-	inpt_put_u8(&b, ictx->worker_prompt_seen ? 1 : 0);
+	inpt_put_u8(&b, (uint8_t)(ictx->worker_prompt_seen & 3));
 	inpt_put_u32(&b, (uint32_t)(ictx->input_space > CKPT_MAX_BLOB ?
 	    CKPT_MAX_BLOB : ictx->input_space));
 	{
@@ -5479,7 +5485,7 @@ input_checkpoint_decode(struct input_ctx *ictx, const u_char *buf, size_t len,
 		ictx->utf8started = u8st ? 1 : 0;
 		ictx->last = last;
 		ictx->since_ground_pending = sgp ? 1 : 0;
-		ictx->worker_prompt_seen = wps ? 1 : 0;
+		ictx->worker_prompt_seen = (int)(wps & 3);
 		if (timer_rem_ms != 0 &&
 		    !(ictx->ctx.flags & SCREEN_WRITE_HEADLESS)) {
 			struct timeval	tv;

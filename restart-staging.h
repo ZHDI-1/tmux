@@ -277,6 +277,14 @@ struct stg_pane {
 	int			 searchregex;
 };
 
+/* Ancillary OSC 7501 pane program status entry. */
+struct stg_program_status {
+	u_int			 pane_id;
+	char			*state;
+	char			*name;
+	char			*message;
+};
+
 /* Ancillary OSC 66 sized text block entry. */
 struct stg_osc66_block {
 	u_int			 term_id;
@@ -409,11 +417,12 @@ struct restart_staging {
 	struct stg_pane			*panes;
 	size_t				 pane_count;
 
-	/* Ancillary: OSC 66 & Images */
+	/* Ancillary: OSC 66, Images & OSC 7501 Program Status */
 	int				 has_os66;
 	int				 has_imgd;
 	int				 has_imgp;
 	int				 has_kity;
+	int				 has_prgs;
 	struct stg_osc66_block		*osc66_blocks;
 	size_t				 osc66_count;
 	struct stg_image_data		*images;
@@ -422,6 +431,8 @@ struct restart_staging {
 	size_t				 img_placement_count;
 	struct stg_kitty_map		*kitty_maps;
 	size_t				 kitty_map_count;
+	struct stg_program_status	*prgs;
+	size_t				 prgs_count;
 };
 
 /* Staging lifecycle & lookup helpers. */
@@ -448,8 +459,10 @@ void	 restart_codec_grid_register(void);
 void	 restart_codec_input_register(void);
 void	 restart_codec_osc66_register(void);
 void	 restart_codec_images_register(void);
+void	 restart_codec_prgs_register(void);
 void	 restart_apply_osc66(struct restart_staging *);
 void	 restart_apply_images(struct restart_staging *);
+void	 restart_apply_program_status(struct restart_staging *);
 
 /* Coordinator API (server-restart.c). */
 int	 server_restart_restore(struct restart_activation *, char **);

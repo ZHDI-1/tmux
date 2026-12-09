@@ -68,6 +68,7 @@ restart_sections_init(void)
 	restart_codec_input_register();
 	restart_codec_osc66_register();
 	restart_codec_images_register();
+	restart_codec_prgs_register();
 	sections_initialized = 1;
 }
 
