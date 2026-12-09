@@ -4389,6 +4389,7 @@ char	*parse_window_name(const char *);
 /* monitor.c */
 struct monitor_set *monitor_create_client(struct client *, monitor_cb, void *);
 struct monitor_set *monitor_create_session(struct session *, monitor_cb, void *);
+struct session *monitor_bound_session(struct monitor_set *);
 void	monitor_destroy(struct monitor_set *);
 int	monitor_parse(const char *, char **, enum monitor_type *, int *,
 	    char **);

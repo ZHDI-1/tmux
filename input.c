@@ -147,6 +147,7 @@ struct input_ctx {
 	int				 since_ground_pending;
 	struct event			 ground_timer;
 	int				 ground_timer_armed;
+	uint64_t			 ground_timer_deadline;
 	int				 worker_prompt_seen;
 #ifdef ENABLE_IMAGES
 	void				*kitty_state;
@@ -848,6 +849,7 @@ input_ground_timer_callback(__unused int fd, __unused short events, void *arg)
 
 	log_debug("%s: %s expired" , __func__, ictx->state->name);
 	ictx->ground_timer_armed = 0;
+	ictx->ground_timer_deadline = 0;
 	input_reset(ictx, 0);
 }
 
@@ -861,6 +863,7 @@ input_start_ground_timer(struct input_ctx *ictx)
 		return;
 	event_add(&ictx->ground_timer, &tv);
 	ictx->ground_timer_armed = 1;
+	ictx->ground_timer_deadline = get_timer() + 5000;
 }
 
 /* Reset cell state to default. */
@@ -2017,6 +2020,7 @@ input_clear(struct input_ctx *ictx)
 	if (ictx->ground_timer_armed) {
 		event_del(&ictx->ground_timer);
 		ictx->ground_timer_armed = 0;
+		ictx->ground_timer_deadline = 0;
 	}
 
 	*ictx->interm_buf = '\0';
@@ -2040,6 +2044,7 @@ input_ground(struct input_ctx *ictx)
 	if (ictx->ground_timer_armed) {
 		event_del(&ictx->ground_timer);
 		ictx->ground_timer_armed = 0;
+		ictx->ground_timer_deadline = 0;
 	}
 	if (ictx->since_ground_pending) {
 		evbuffer_drain(ictx->since_ground,
@@ -4926,6 +4931,24 @@ input_checkpoint_encode(struct input_ctx *ictx, u_char **out, size_t *outlen)
 		inpt_buf_put(&b, EVBUFFER_DATA(ictx->since_ground), sg_len);
 	inpt_put_u8(&b, ictx->since_ground_pending ? 1 : 0);
 	inpt_put_u8(&b, ictx->worker_prompt_seen ? 1 : 0);
+	inpt_put_u32(&b, (uint32_t)(ictx->input_space > CKPT_MAX_BLOB ?
+	    CKPT_MAX_BLOB : ictx->input_space));
+	{
+		uint32_t	rem_ms = 0;
+
+		if (ictx->ground_timer_armed) {
+			uint64_t	now = get_timer();
+
+			if (ictx->ground_timer_deadline > now) {
+				uint64_t	d = ictx->ground_timer_deadline -
+						    now;
+
+				rem_ms = d > 5000 ? 5000 : (uint32_t)d;
+			} else
+				rem_ms = 1;
+		}
+		inpt_put_u32(&b, rem_ms);
+	}
 
 	*out = b.data;
 	*outlen = b.len;
@@ -5064,16 +5087,21 @@ inpt_get_icell(struct inpt_rd *r, struct input_cell *ic, struct hyperlinks *hl)
 
 int
 input_checkpoint_decode(struct input_ctx *ictx, const u_char *buf, size_t len,
-    char **cause)
+    size_t *out_alloc, char **cause)
 {
 	struct inpt_rd		 r;
 	struct hyperlinks	*hl = NULL;
 	uint8_t			 ver, sid, ilen, plen, iend, u8st, sgp, wps;
 	uint32_t		 flags, ch, ocx, ocy, omode, inlen, sglen;
+	uint32_t		 inspace, timer_rem_ms;
+	const u_char		*inbuf_ptr = NULL;
+	const u_char		*sgbuf_ptr = NULL;
 	struct input_cell	 cell, old_cell;
 	u_char			 ibuf[4], pbuf[64];
 	struct utf8_data	 u8d, last;
 
+	if (out_alloc != NULL)
+		*out_alloc = 0;
 	if (len == 0)
 		return (0);
 	if (ictx != NULL && ictx->wp != NULL)
@@ -5115,39 +5143,9 @@ input_checkpoint_decode(struct input_ctx *ictx, const u_char *buf, size_t len,
 		xasprintf(cause, "invalid INPT input_buf len");
 		return (-1);
 	}
-	if (ictx != NULL) {
-		size_t	need = (size_t)inlen + 1;
-		size_t	space = INPUT_BUF_START;
-
-		/*
-		 * Match input_input()'s power-of-two capacity ladder up to
-		 * input_buffer_size so resuming a long partial OSC/DCS/APC in
-		 * the upper half of input_buffer_size does not spuriously trip
-		 * INPUT_DISCARD on the next byte.
-		 */
-		while (space < need && space <= SIZE_MAX / 2) {
-			if (space * 2 > input_buffer_size) {
-				space = need > input_buffer_size ?
-				    need : input_buffer_size;
-				break;
-			}
-			space *= 2;
-		}
-		if (space > ictx->input_space) {
-			ictx->input_space = space;
-			ictx->input_buf = xrealloc(ictx->input_buf,
-			    ictx->input_space);
-		}
-		if (inpt_get_bytes(&r, ictx->input_buf, inlen) != 0) {
-			xasprintf(cause, "truncated INPT input_buf");
-			return (-1);
-		}
-		ictx->input_buf[inlen] = '\0';
-		ictx->input_len = inlen;
-	} else {
-		r.p += inlen;
-		r.left -= inlen;
-	}
+	inbuf_ptr = r.p;
+	r.p += inlen;
+	r.left -= inlen;
 
 	if (inpt_get_u8(&r, &iend) != 0 ||
 	    (iend != INPUT_END_ST && iend != INPUT_END_BEL) ||
@@ -5164,22 +5162,42 @@ input_checkpoint_decode(struct input_ctx *ictx, const u_char *buf, size_t len,
 		xasprintf(cause, "inconsistent INPT utf8 started/have/size");
 		return (-1);
 	}
-	if (ictx != NULL) {
-		evbuffer_drain(ictx->since_ground,
-		    EVBUFFER_LENGTH(ictx->since_ground));
-		if (sglen != 0)
-			evbuffer_add(ictx->since_ground, r.p, sglen);
-	}
+	sgbuf_ptr = r.p;
 	r.p += sglen;
 	r.left -= sglen;
 
 	if (inpt_get_u8(&r, &sgp) != 0 || inpt_get_u8(&r, &wps) != 0 ||
+	    inpt_get_u32(&r, &inspace) != 0 ||
+	    inpt_get_u32(&r, &timer_rem_ms) != 0 ||
 	    r.left != 0) {
 		xasprintf(cause, "trailing/missing bytes in INPT blob");
 		return (-1);
 	}
+	if (inspace < INPUT_BUF_START || inspace <= inlen ||
+	    inspace > CKPT_MAX_BLOB || timer_rem_ms > 5000) {
+		xasprintf(cause, "invalid INPT input_space (%u) or timer (%u)",
+		    inspace, timer_rem_ms);
+		return (-1);
+	}
+	if (out_alloc != NULL)
+		*out_alloc = (size_t)inspace;
 
 	if (ictx != NULL) {
+		if ((size_t)inspace > ictx->input_space) {
+			ictx->input_space = (size_t)inspace;
+			ictx->input_buf = xrealloc(ictx->input_buf,
+			    ictx->input_space);
+		}
+		if (inlen != 0)
+			memcpy(ictx->input_buf, inbuf_ptr, inlen);
+		ictx->input_buf[inlen] = '\0';
+		ictx->input_len = inlen;
+
+		evbuffer_drain(ictx->since_ground,
+		    EVBUFFER_LENGTH(ictx->since_ground));
+		if (sglen != 0)
+			evbuffer_add(ictx->since_ground, sgbuf_ptr, sglen);
+
 		ictx->state = input_ckpt_states[sid];
 		ictx->flags = (int)flags;
 		ictx->ch = (int)ch;
@@ -5200,22 +5218,17 @@ input_checkpoint_decode(struct input_ctx *ictx, const u_char *buf, size_t len,
 		ictx->last = last;
 		ictx->since_ground_pending = sgp ? 1 : 0;
 		ictx->worker_prompt_seen = wps ? 1 : 0;
-		/*
-		 * Only re-arm the 5s ground timeout for string states that
-		 * normally arm it (DCS/OSC/APC/rename/consume_st), never for
-		 * ESC or CSI states.
-		 */
-		if (ictx->state == &input_state_dcs_enter ||
-		    ictx->state == &input_state_dcs_parameter ||
-		    ictx->state == &input_state_dcs_intermediate ||
-		    ictx->state == &input_state_dcs_handler ||
-		    ictx->state == &input_state_dcs_escape ||
-		    ictx->state == &input_state_dcs_ignore ||
-		    ictx->state == &input_state_osc_string ||
-		    ictx->state == &input_state_apc_string ||
-		    ictx->state == &input_state_rename_string ||
-		    ictx->state == &input_state_consume_st)
-			input_start_ground_timer(ictx);
+		if (timer_rem_ms != 0 &&
+		    !(ictx->ctx.flags & SCREEN_WRITE_HEADLESS)) {
+			struct timeval	tv;
+
+			tv.tv_sec = (time_t)(timer_rem_ms / 1000);
+			tv.tv_usec = (suseconds_t)((timer_rem_ms % 1000) * 1000);
+			event_add(&ictx->ground_timer, &tv);
+			ictx->ground_timer_armed = 1;
+			ictx->ground_timer_deadline = get_timer() +
+			    timer_rem_ms;
+		}
 	}
 	return (0);
 }

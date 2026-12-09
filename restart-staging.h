@@ -560,7 +560,7 @@ int	 hyperlinks_get_entry(struct hyperlinks *, u_int, const char **,
 	     const char **);
 int	 input_checkpoint_encode(struct input_ctx *, u_char **, size_t *);
 int	 input_checkpoint_decode(struct input_ctx *, const u_char *, size_t,
-	     char **);
+	     size_t *, char **);
 void	 input_export_queued_replies(struct input_ctx *, u_char **, size_t *);
 size_t	 text_sizing_checkpoint_count(const struct grid *);
 int	 text_sizing_checkpoint_encode_grid(struct ckpt_writer *, u_int,

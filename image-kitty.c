@@ -1338,8 +1338,7 @@ kitty_checkpoint_encode(struct ckpt_writer *w, u_int term_id, void *state,
 			continue;
 		pcount = 0;
 		TAILQ_FOREACH(kpl, &map->placements, entry) {
-			if (kpl->kitty_id != 0 &&
-			    image_find(kpl->image_id) != NULL)
+			if (image_find(kpl->image_id) != NULL)
 				pcount++;
 		}
 		if (ckpt_put_u32(w, term_id, cause) != 0 ||
@@ -1348,8 +1347,7 @@ kitty_checkpoint_encode(struct ckpt_writer *w, u_int term_id, void *state,
 		    ckpt_put_varint(w, pcount, cause) != 0)
 			return (-1);
 		TAILQ_FOREACH(kpl, &map->placements, entry) {
-			if (kpl->kitty_id == 0 ||
-			    image_find(kpl->image_id) == NULL)
+			if (image_find(kpl->image_id) == NULL)
 				continue;
 			if (ckpt_put_u32(w, kpl->kitty_id, cause) != 0 ||
 			    ckpt_put_u32(w, kpl->image_id, cause) != 0)

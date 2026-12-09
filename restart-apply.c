@@ -186,7 +186,7 @@ apply_stg_environ(struct environ *env, const struct stg_environ *src)
 static int
 validate_layout_node(const struct stg_layout_node *node, u_int win_id,
     const struct restart_staging *st, const struct u32_idx_map *pane_map,
-    char **cause)
+    struct u32_idx_map *seen_map, char **cause)
 {
 	size_t	i, pidx;
 
@@ -201,12 +201,19 @@ validate_layout_node(const struct stg_layout_node *node, u_int win_id,
 				    "for window @%u", node->pane_id, win_id);
 				return (-1);
 			}
+			if (seen_map != NULL &&
+			    u32_idx_insert(seen_map, node->pane_id, pidx) != 0) {
+				xasprintf(cause,
+				    "layout duplicates pane %%%u for window @%u",
+				    node->pane_id, win_id);
+				return (-1);
+			}
 		}
 		return (0);
 	}
 	for (i = 0; i < node->child_count; i++) {
 		if (validate_layout_node(&node->children[i], win_id, st,
-		    pane_map, cause) != 0)
+		    pane_map, seen_map, cause) != 0)
 			return (-1);
 	}
 	return (0);
@@ -613,11 +620,76 @@ restart_staging_validate(struct restart_staging *st,
 			    sw->id, sw->was_zoomed_id);
 			goto out;
 		}
-		if (validate_layout_node(sw->layout_root, sw->id, st,
-		    &pane_map, cause) != 0 ||
-		    validate_layout_node(sw->saved_layout_root, sw->id, st,
-		    &pane_map, cause) != 0)
-			goto out;
+		{
+			struct u32_idx_map	lr_map, slr_map;
+
+			memset(&lr_map, 0, sizeof lr_map);
+			memset(&slr_map, 0, sizeof slr_map);
+			if (sw->pane_order_count != 0 &&
+			    sw->layout_root == NULL) {
+				xasprintf(cause,
+				    "window @%u with panes is missing "
+				    "layout_root", sw->id);
+				goto out;
+			}
+			if ((sw->flags & WINDOW_ZOOMED) &&
+			    sw->saved_layout_root == NULL) {
+				xasprintf(cause,
+				    "zoomed window @%u is missing "
+				    "saved_layout_root", sw->id);
+				goto out;
+			}
+			u32_idx_init(&lr_map, sw->pane_order_count);
+			u32_idx_init(&slr_map, sw->pane_order_count);
+			if (validate_layout_node(sw->layout_root, sw->id, st,
+			    &pane_map, &lr_map, cause) != 0 ||
+			    validate_layout_node(sw->saved_layout_root, sw->id,
+			    st, &pane_map, &slr_map, cause) != 0) {
+				u32_idx_free(&lr_map);
+				u32_idx_free(&slr_map);
+				goto out;
+			}
+			if (sw->flags & WINDOW_ZOOMED) {
+				for (j = 0; j < sw->pane_order_count; j++) {
+					if (!u32_idx_find(&slr_map,
+					    sw->pane_order[j], NULL)) {
+						u32_idx_free(&lr_map);
+						u32_idx_free(&slr_map);
+						xasprintf(cause,
+						    "zoomed window @%u pane "
+						    "%%%u missing from "
+						    "saved_layout_root",
+						    sw->id, sw->pane_order[j]);
+						goto out;
+					}
+				}
+				if (sw->has_active && !u32_idx_find(&lr_map,
+				    sw->active_pane_id, NULL)) {
+					u32_idx_free(&lr_map);
+					u32_idx_free(&slr_map);
+					xasprintf(cause,
+					    "zoomed window @%u active pane "
+					    "%%%u missing from layout_root",
+					    sw->id, sw->active_pane_id);
+					goto out;
+				}
+			} else {
+				for (j = 0; j < sw->pane_order_count; j++) {
+					if (!u32_idx_find(&lr_map,
+					    sw->pane_order[j], NULL)) {
+						u32_idx_free(&lr_map);
+						u32_idx_free(&slr_map);
+						xasprintf(cause,
+						    "window @%u pane %%%u "
+						    "missing from layout_root",
+						    sw->id, sw->pane_order[j]);
+						goto out;
+					}
+				}
+			}
+			u32_idx_free(&lr_map);
+			u32_idx_free(&slr_map);
+		}
 	}
 
 	/* 7. Exact 1:1 (term_id, pid) + unique valid FD check for FDMN. */
@@ -693,6 +765,16 @@ restart_staging_validate(struct restart_staging *st,
 		const struct stg_hook_monitor	*hm = &st->hook_monitors[i];
 
 		switch (hm->scope) {
+		case RESTART_HOOK_SCOPE_GLOBAL:
+		case RESTART_HOOK_SCOPE_GLOBAL_S:
+		case RESTART_HOOK_SCOPE_GLOBAL_W:
+			if (hm->has_target_session) {
+				xasprintf(cause,
+				    "global HOOK monitor must not bind target "
+				    "session $%u", hm->target_session_id);
+				goto out;
+			}
+			break;
 		case RESTART_HOOK_SCOPE_SESSION:
 			if (!u32_idx_find(&sess_map, hm->owner_id, NULL)) {
 				xasprintf(cause,
@@ -833,11 +915,7 @@ restart_staging_validate(struct restart_staging *st,
 			}
 		}
 		for (j = 0; j < km->placement_count; j++) {
-			if (km->placements[j].kitty_id == 0) {
-				xasprintf(cause,
-				    "KITY placement has invalid id 0");
-				goto out;
-			}
+			/* Note: placement kitty_id == 0 is valid (anonymous). */
 			if (!u32_idx_find(&img_map, km->placements[j].image_id,
 			    NULL)) {
 				xasprintf(cause,
@@ -1234,7 +1312,8 @@ restart_staging_publish(struct restart_staging *st,
 			wp->ictx = input_init(wp, &wp->palette);
 			if (t->input_blob != NULL &&
 			    input_checkpoint_decode(wp->ictx,
-			    t->input_blob, t->input_blob_len, cause) != 0)
+			    t->input_blob, t->input_blob_len, NULL,
+			    cause) != 0)
 				return (-1);
 
 			/* Attach pre-claimed inherited PTY fd for live terminals. */

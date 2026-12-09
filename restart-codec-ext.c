@@ -82,6 +82,7 @@ decode_inpt(struct ckpt_reader *r, __unused uint16_t ver,
 	}
 	for (i = 0; i < count; i++) {
 		struct stg_term	*t;
+		size_t		 in_alloc = 0;
 
 		if (ckpt_get_u32(r, &tid, cause) != 0 ||
 		    ckpt_get_blob(r, &blob, &blen, 0, cause) != 0)
@@ -98,7 +99,13 @@ decode_inpt(struct ckpt_reader *r, __unused uint16_t ver,
 			xasprintf(cause, "duplicate INPT for term %u", tid);
 			return (-1);
 		}
-		if (input_checkpoint_decode(NULL, blob, blen, cause) != 0) {
+		if (input_checkpoint_decode(NULL, blob, blen, &in_alloc,
+		    cause) != 0) {
+			free(blob);
+			return (-1);
+		}
+		if (in_alloc != 0 &&
+		    ckpt_reader_charge_alloc(r, in_alloc, cause) != 0) {
 			free(blob);
 			return (-1);
 		}
@@ -428,6 +435,9 @@ decode_imgp(struct ckpt_reader *r, __unused uint16_t ver,
 			xasprintf(cause, "too many spans in IMGP");
 			return (-1);
 		}
+		if (scount != 0 && ckpt_reader_charge_alloc(r,
+		    (size_t)scount * sizeof *p->spans, cause) != 0)
+			return (-1);
 		if (!validate_only && scount != 0) {
 			p->spans = xcalloc((size_t)scount, sizeof *p->spans);
 			p->span_count = (size_t)scount;

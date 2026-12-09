@@ -16,6 +16,7 @@
  */
 
 #include <sys/types.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -294,6 +295,26 @@ restart_open_verified_binary(const char *target_path, int *out_fd,
 		close(fd);
 		return (-1);
 	}
+#ifdef __linux__
+	{
+		unsigned char	magic[2];
+
+		/*
+		 * Linux fexecve() on an O_CLOEXEC FD fails with ENOENT for #!
+		 * scripts (fs/binfmt_script.c), whereas probe dup2(bin_fd, 3)
+		 * clears CLOEXEC. Reject scripts upfront so probe and handoff
+		 * agree identically.
+		 */
+		if (pread(fd, magic, sizeof magic, 0) == sizeof magic &&
+		    magic[0] == '#' && magic[1] == '!') {
+			xasprintf(cause,
+			    "restart target %s is a script; native executable "
+			    "required", resolved);
+			close(fd);
+			return (-1);
+		}
+	}
+#endif
 	if ((sb.st_mode & (S_IXUSR|S_IXGRP|S_IXOTH)) == 0 ||
 	    access(resolved, X_OK) != 0) {
 		xasprintf(cause, "restart target %s is not executable: %s",
@@ -876,6 +897,28 @@ restart_exec_disarm(void)
 }
 
 static int
+restart_is_pty_master(int fd)
+{
+	struct stat	sb;
+#ifdef TIOCGPTN
+	unsigned int	ptn = 0;
+#endif
+
+	if (fcntl(fd, F_GETFD) == -1 || fstat(fd, &sb) != 0 ||
+	    !S_ISCHR(sb.st_mode) || !isatty(fd))
+		return (0);
+#ifdef TIOCGPTN
+	/*
+	 * On Linux, TIOCGPTN succeeds only on PTY master (/dev/ptmx) FDs and
+	 * returns ENOTTY/EINVAL on PTY slaves (/dev/pts/N) or other TTYs.
+	 */
+	if (ioctl(fd, TIOCGPTN, &ptn) != 0)
+		return (0);
+#endif
+	return (1);
+}
+
+static int
 restart_exec_arm(const char *target_path, int listen_fd, int checkpoint_fd,
     const struct restart_fd_entry *fds, size_t count, uint32_t generation,
     char **cause)
@@ -947,11 +990,9 @@ restart_exec_arm(const char *target_path, int listen_fd, int checkpoint_fd,
 		fd_sorted = xcalloc(count, sizeof *fd_sorted);
 	for (i = 0; i < count; i++) {
 		if (fds[i].fd < 3 || fds[i].fd == dupfd ||
-		    fds[i].fd == use_lfd || fcntl(fds[i].fd, F_GETFD) == -1 ||
-		    fstat(fds[i].fd, &sb) != 0 || !S_ISCHR(sb.st_mode) ||
-		    !isatty(fds[i].fd)) {
-			xasprintf(cause, "invalid pane TTY fd %d for term %%%u",
-			    fds[i].fd, fds[i].term_id);
+		    fds[i].fd == use_lfd || !restart_is_pty_master(fds[i].fd)) {
+			xasprintf(cause, "invalid pane PTY master fd %d for "
+			    "term %%%u", fds[i].fd, fds[i].term_id);
 			goto fail;
 		}
 		fd_sorted[i] = fds[i].fd;
@@ -1035,21 +1076,6 @@ restart_exec_handoff(int listen_fd, char **cause)
 		return (-1);
 	}
 
-	/*
-	 * Verify the pinned target binary was NOT modified in place between
-	 * preflight probe and final exec.
-	 */
-	if (restart_armed_bin_fd != -1) {
-		if (fstat(restart_armed_bin_fd, &cur_sb) != 0 ||
-		    !restart_stat_unchanged(&cur_sb, &restart_armed_sb)) {
-			xasprintf(cause,
-			    "restart target %s changed between probe and exec",
-			    restart_armed_path != NULL ? restart_armed_path : "");
-			restart_exec_disarm();
-			return (-1);
-		}
-	}
-
 	if (use_lfd < 3 || use_lfd == restart_armed_ckpt_fd) {
 		xasprintf(cause, "invalid normalized listen fd %d", use_lfd);
 		restart_exec_disarm();
@@ -1107,15 +1133,24 @@ restart_exec_handoff(int listen_fd, char **cause)
 	    __func__, restart_armed_path, use_lfd, restart_armed_ckpt_fd,
 	    restart_armed_fd_count, restart_armed_generation);
 
+	/*
+	 * Re-verify right before fexecve() that the pinned target binary was
+	 * not modified in place between preflight probe and final exec. Doing
+	 * this immediately before exec shrinks the TOCTOU window and routes
+	 * mismatch through the full fail_partial FD/env restoration path.
+	 */
+	if (restart_armed_bin_fd != -1 &&
+	    (fstat(restart_armed_bin_fd, &cur_sb) != 0 ||
+	    !restart_stat_unchanged(&cur_sb, &restart_armed_sb))) {
+		saved_errno = ETXTBSY;
+		goto fail_exec_env;
+	}
+
 	log_close();
 #ifdef __linux__
 	if (restart_armed_bin_fd != -1) {
 		fexecve(restart_armed_bin_fd, argv, environ);
 		saved_errno = errno;
-		if (saved_errno == ENOSYS) {
-			execv(restart_armed_path, argv);
-			saved_errno = errno;
-		}
 	} else
 #endif
 	{
@@ -1125,6 +1160,7 @@ restart_exec_handoff(int listen_fd, char **cause)
 
 	/* exec failed: restore old server cleanly! */
 	log_open("server");
+fail_exec_env:
 	log_debug("%s: exec %s failed: %s", __func__, restart_armed_path,
 	    strerror(saved_errno));
 
@@ -1148,9 +1184,8 @@ static int
 restart_exec_claim_fd(struct restart_activation *act, uint32_t term_id,
     pid_t pid, int *out_fd)
 {
-	size_t		i;
-	struct stat	sb;
-	int		fd;
+	size_t	i;
+	int	fd;
 
 	if (act == NULL || out_fd == NULL)
 		return (-1);
@@ -1160,9 +1195,7 @@ restart_exec_claim_fd(struct restart_activation *act, uint32_t term_id,
 			fd = act->fds[i].fd;
 			if (fd < 3 || fd == act->listen_fd ||
 			    fd == act->state_fd ||
-			    fcntl(fd, F_GETFD) == -1 ||
-			    fstat(fd, &sb) != 0 || !S_ISCHR(sb.st_mode) ||
-			    !isatty(fd) ||
+			    !restart_is_pty_master(fd) ||
 			    fcntl(fd, F_SETFD, FD_CLOEXEC) == -1)
 				return (-1);
 			act->fds[i].claimed = 1;

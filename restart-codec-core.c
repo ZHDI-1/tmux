@@ -1808,6 +1808,9 @@ decode_layout_node(struct ckpt_reader *r, struct stg_layout_node *n,
 		return (-1);
 	}
 	if (ccount != 0) {
+		if (ckpt_reader_charge_alloc(r,
+		    (size_t)ccount * sizeof *n->children, cause) != 0)
+			return (-1);
 		n->children = xcalloc((size_t)ccount, sizeof *n->children);
 		n->child_count = (size_t)ccount;
 		for (i = 0; i < ccount; i++) {

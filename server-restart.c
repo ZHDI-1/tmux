@@ -438,10 +438,17 @@ server_restart_start(struct client *initiator, const char *target_arg,
 	/* Arm bounded drain timer and wake event loop once to flush exits. */
 	timerclear(&tv);
 	tv.tv_sec = RESTART_DRAIN_SECONDS;
-	evtimer_set(&restart_state.drain_timer, restart_drain_timeout_cb, NULL);
+	if (!event_initialized(&restart_state.drain_timer))
+		evtimer_set(&restart_state.drain_timer,
+		    restart_drain_timeout_cb, NULL);
+	else
+		evtimer_del(&restart_state.drain_timer);
 	evtimer_add(&restart_state.drain_timer, &tv);
 
-	evtimer_set(&restart_state.wake_ev, restart_wake_cb, NULL);
+	if (!event_initialized(&restart_state.wake_ev))
+		evtimer_set(&restart_state.wake_ev, restart_wake_cb, NULL);
+	else
+		event_del(&restart_state.wake_ev);
 	event_active(&restart_state.wake_ev, EV_TIMEOUT, 1);
 	return (0);
 
@@ -480,12 +487,26 @@ server_restart_exec_finish(int listen_fd, char **cause)
 	return (tr->exec_handoff(listen_fd, cause));
 }
 
+static void
+restart_arm_grace_timer(void)
+{
+	struct timeval	tv;
+
+	restart_state.in_grace = 1;
+	timerclear(&tv);
+	tv.tv_sec = RESTART_GRACE_SECONDS;
+	if (!event_initialized(&restart_state.grace_timer))
+		evtimer_set(&restart_state.grace_timer, restart_grace_cb, NULL);
+	else
+		evtimer_del(&restart_state.grace_timer);
+	evtimer_add(&restart_state.grace_timer, &tv);
+}
+
 void
 server_restart_resume_after_exec_fail(void)
 {
 	const struct restart_transport_ops	*tr = restart_exec_get_ops();
 	const struct pane_runtime_ops		*rt = pane_runtime_get_ops();
-	struct timeval				 tv;
 
 	if (event_initialized(&restart_state.drain_timer))
 		evtimer_del(&restart_state.drain_timer);
@@ -507,14 +528,11 @@ server_restart_resume_after_exec_fail(void)
 
 	/*
 	 * Clients were drained at commit (decrementing session->attached);
-	 * arm the full 5s grace window identically to post-restore so multiple
-	 * destroy-unattached sessions survive staggered client reconnects!
+	 * arm (or safely reschedule) the full 5s grace window identically to
+	 * post-restore so multiple destroy-unattached sessions survive
+	 * staggered client reconnects!
 	 */
-	restart_state.in_grace = 1;
-	timerclear(&tv);
-	tv.tv_sec = RESTART_GRACE_SECONDS;
-	evtimer_set(&restart_state.grace_timer, restart_grace_cb, NULL);
-	evtimer_add(&restart_state.grace_timer, &tv);
+	restart_arm_grace_timer();
 
 	server_add_accept(0);
 }
@@ -524,7 +542,6 @@ server_restart_restore(struct restart_activation *act, char **cause)
 {
 	const struct restart_transport_ops	*tr = restart_exec_get_ops();
 	struct restart_staging			*st = NULL;
-	struct timeval				 tv;
 	uint32_t				 gen = 0;
 	uint64_t				 t0, t1, t2;
 
@@ -557,11 +574,7 @@ server_restart_restore(struct restart_activation *act, char **cause)
 	tr->finish_activation(act);
 
 	/* Arm 5s post-restore grace period so exit-unattached won't kill us. */
-	restart_state.in_grace = 1;
-	timerclear(&tv);
-	tv.tv_sec = RESTART_GRACE_SECONDS;
-	evtimer_set(&restart_state.grace_timer, restart_grace_cb, NULL);
-	evtimer_add(&restart_state.grace_timer, &tv);
+	restart_arm_grace_timer();
 
 	log_debug("%s: live upgrade restore complete (gen=%u decode=%llums publish=%llums)",
 	    __func__, gen, (unsigned long long)(t1 - t0),

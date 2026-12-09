@@ -3064,10 +3064,12 @@ server_client_dispatch_identify(struct client *c, struct imsg *imsg)
 
 		if (datalen != sizeof re)
 			return (-1);
+		if (c->flags & CLIENT_EXIT)
+			break;
 		memcpy(&re, data, sizeof re);
 		cur_inst = server_restart_instance_id();
 		cur_gen = server_restart_generation();
-		if (re.instance_id != cur_inst) {
+		if (re.instance_id != 0 && re.instance_id != cur_inst) {
 			free(c->exit_message);
 			c->exit_message = xstrdup(
 			    "server instance mismatch during reattach");

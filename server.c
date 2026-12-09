@@ -635,6 +635,7 @@ server_accept(int fd, short events, __unused void *data)
 		close(newfd);
 		return;
 	}
+	fcntl(newfd, F_SETFD, FD_CLOEXEC);
 	c = server_client_create(newfd);
 	if (!server_acl_join(c)) {
 		c->exit_message = xstrdup("access not allowed");

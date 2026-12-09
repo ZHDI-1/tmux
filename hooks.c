@@ -543,6 +543,7 @@ hooks_monitor_get_full(struct options_entry *o, enum monitor_type *type,
     u_int *session_id)
 {
 	struct hooks_monitor	*hm = options_get_monitor_data(o);
+	struct session		*ms_sess;
 
 	if (hm == NULL)
 		return (0);
@@ -558,11 +559,17 @@ hooks_monitor_get_full(struct options_entry *o, enum monitor_type *type,
 		*has_session = 0;
 	if (session_id != NULL)
 		*session_id = 0;
-	if (hm->fs.s != NULL && session_find_by_id(hm->fs.s->id) == hm->fs.s) {
+	/*
+	 * Use the monitor_set's ref-counted session (NULL for global monitors)
+	 * rather than hm->fs.s, which is an unreferenced creation-time snapshot
+	 * pointer that may dangle after its session is destroyed.
+	 */
+	ms_sess = monitor_bound_session(hm->set);
+	if (ms_sess != NULL && session_find_by_id(ms_sess->id) == ms_sess) {
 		if (has_session != NULL)
 			*has_session = 1;
 		if (session_id != NULL)
-			*session_id = hm->fs.s->id;
+			*session_id = ms_sess->id;
 	}
 	return (1);
 }
