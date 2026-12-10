@@ -771,7 +771,7 @@ file_read_open(struct client_files *files, struct tmuxpeer *peer,
 	size_t			 msglen = imsg->hdr.len - IMSG_HEADER_SIZE;
 	const char		*path;
 	struct msg_read_done	 reply;
-	struct client_file	 find, *cf;
+	struct client_file	 find, *cf = NULL;
 	const int		 flags = O_NONBLOCK|O_RDONLY;
 	int			 error;
 
@@ -822,6 +822,8 @@ file_read_open(struct client_files *files, struct tmuxpeer *peer,
 	return;
 
 reply:
+	if (cf != NULL)
+		file_free(cf);
 	reply.stream = msg->stream;
 	reply.error = error;
 	proc_send(peer, MSG_READ_DONE, -1, &reply, sizeof reply);

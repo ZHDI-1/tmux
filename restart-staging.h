@@ -582,7 +582,6 @@ int	 input_checkpoint_decode(struct input_ctx *, const u_char *, size_t,
 void	 input_checkpoint_links(const struct input_ctx *, u_int *, u_int *);
 void	 input_checkpoint_visit_blob_links(const u_char *, size_t,
 	     void (*)(const char *, const char *, void *), void *);
-u_int	 style_hyperlinks_count(void);
 void	 style_visit_links(const char *, void (*)(const char *, void *),
 	     void *);
 void	 input_export_queued_replies(struct input_ctx *, u_char **, size_t *);

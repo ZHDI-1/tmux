@@ -330,14 +330,13 @@ hyperlinks_grow_quota_locked(struct hyperlinks *hl,
 		}
 	}
 
-	if (hl->quota == 0)
-		want = (fair > 0 && fair < HYPERLINKS_QUOTA_CHUNK) ?
-		    fair : (fair > 0 ? HYPERLINKS_QUOTA_CHUNK : 1U);
-	else if (give == 0 && reclaimed == 0 && hl->quota < fair) {
-		want = fair - hl->quota;
-		if (want > HYPERLINKS_QUOTA_CHUNK)
-			want = HYPERLINKS_QUOTA_CHUNK;
-	}
+	/*
+	 * Pass 2 (all MAX_HYPERLINKS slots are live across active sets):
+	 * transfer ONLY 1 slot for the pending insertion so 1 new hyperlink
+	 * evicts at most 1 live entry (preserving full 5,000 live capacity).
+	 */
+	if (give == 0 && reclaimed == 0 && (hl->quota == 0 || hl->quota < fair))
+		want = 1U;
 
 	if (want > 0) {
 		u_int floor = fair > 0 ? fair : 1U;
@@ -351,6 +350,8 @@ hyperlinks_grow_quota_locked(struct hyperlinks *hl,
 			if (take > want)
 				take = want;
 			hyperlinks_trim_donor_locked(donor, take, doomed);
+			TAILQ_REMOVE(&global_sets, donor, global_entry);
+			TAILQ_INSERT_TAIL(&global_sets, donor, global_entry);
 			stolen += take;
 			want -= take;
 			if (want == 0)
@@ -555,19 +556,6 @@ hyperlinks_put(struct hyperlinks *hl, const char *uri_in,
 
 	hyperlinks_free_list(&doomed);
 	return (inner);
-}
-
-u_int
-hyperlinks_count(struct hyperlinks *hl)
-{
-	u_int n;
-
-	if (hl == NULL)
-		return (0);
-	pthread_mutex_lock(&hl->lock);
-	n = hl->count;
-	pthread_mutex_unlock(&hl->lock);
-	return (n);
 }
 
 int

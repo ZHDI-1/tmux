@@ -302,12 +302,6 @@ error:
 }
 
 /* Convert style to a string. */
-u_int
-style_hyperlinks_count(void)
-{
-	return (hyperlinks_count(style_hyperlinks));
-}
-
 void
 style_visit_links(const char *in, void (*cb)(const char *, void *), void *arg)
 {

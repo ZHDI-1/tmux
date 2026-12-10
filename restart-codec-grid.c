@@ -712,6 +712,22 @@ grid_str_set_insert_cb(const char *s, void *arg)
 }
 
 static void
+grid_visit_style_value(const char *val, struct grid_str_set *ss)
+{
+	char *expanded;
+
+	if (val == NULL || *val == '\0')
+		return;
+	if (strstr(val, "#{") != NULL) {
+		expanded = format_single(NULL, val, NULL, NULL, NULL, NULL);
+		style_visit_links(expanded, grid_str_set_insert_cb, ss);
+		free(expanded);
+	} else {
+		style_visit_links(val, grid_str_set_insert_cb, ss);
+	}
+}
+
+static void
 grid_collect_option_style_links(struct options *oo, struct grid_str_set *ss)
 {
 	struct options_entry		*o;
@@ -730,13 +746,12 @@ grid_collect_option_style_links(struct options *oo, struct grid_str_set *ss)
 			    a = options_array_next(a)) {
 				val = options_to_string(o,
 				    options_array_item_key(a), 0);
-				style_visit_links(val, grid_str_set_insert_cb,
-				    ss);
+				grid_visit_style_value(val, ss);
 				free(val);
 			}
 		} else {
 			val = options_to_string(o, NULL, 0);
-			style_visit_links(val, grid_str_set_insert_cb, ss);
+			grid_visit_style_value(val, ss);
 			free(val);
 		}
 	}
@@ -818,8 +833,6 @@ encode_grid_section(struct ckpt_writer *w,
 			    &style_links);
 	}
 	style_demand = style_links.count;
-	if (style_hyperlinks_count() > style_demand)
-		style_demand = style_hyperlinks_count();
 	grid_str_set_free(&style_links);
 	replay_links += style_demand;
 	if (replay_links > 5000) {

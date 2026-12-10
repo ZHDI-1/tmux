@@ -175,6 +175,22 @@ probe_style_link_cb(const char *uri, void *arg)
 }
 
 static void
+probe_style_value(const char *val, struct str_set *ss)
+{
+	char *expanded;
+
+	if (val == NULL || *val == '\0')
+		return;
+	if (strstr(val, "#{") != NULL) {
+		expanded = format_single(NULL, val, NULL, NULL, NULL, NULL);
+		style_visit_links(expanded, probe_style_link_cb, ss);
+		free(expanded);
+	} else {
+		style_visit_links(val, probe_style_link_cb, ss);
+	}
+}
+
+static void
 probe_option_list_style_links(const struct stg_options *ol, struct str_set *ss)
 {
 	size_t i, j;
@@ -190,10 +206,9 @@ probe_option_list_style_links(const struct stg_options *ol, struct str_set *ss)
 			continue;
 		if (opt->is_array) {
 			for (j = 0; j < opt->item_count; j++)
-				style_visit_links(opt->items[j].value,
-				    probe_style_link_cb, ss);
+				probe_style_value(opt->items[j].value, ss);
 		} else {
-			style_visit_links(opt->value, probe_style_link_cb, ss);
+			probe_style_value(opt->value, ss);
 		}
 	}
 }
@@ -1097,9 +1112,42 @@ restart_staging_validate(struct restart_staging *st,
 	}
 	/* 11. Validate incoming hyperlink replay demand during preflight probe. */
 	if (validate_only) {
-		struct str_set style_links;
+		struct str_set			 style_links;
+		struct options			*saved_go = global_options;
+		struct options			*saved_gso = global_s_options;
+		struct options			*saved_gwo = global_w_options;
+		struct environ			*saved_ge = global_environ;
+		const struct options_table_entry *oe;
+		int				 created_opts = 0;
 
 		memset(&style_links, 0, sizeof style_links);
+		/*
+		 * Populate temporary global option/environ trees in the
+		 * ephemeral preflight child (where tmux.c has not initialized
+		 * globals yet) so format-expanded styles expand in the exact
+		 * restore context.
+		 */
+		if (global_options == NULL) {
+			global_options = options_create(NULL);
+			global_s_options = options_create(NULL);
+			global_w_options = options_create(NULL);
+			global_environ = environ_create();
+			for (oe = options_table; oe->name != NULL; oe++) {
+				if (oe->scope & OPTIONS_TABLE_SERVER)
+					options_default(global_options, oe);
+				if (oe->scope & OPTIONS_TABLE_SESSION)
+					options_default(global_s_options, oe);
+				if (oe->scope & OPTIONS_TABLE_WINDOW)
+					options_default(global_w_options, oe);
+			}
+			apply_stg_options(global_options, &st->global_options);
+			apply_stg_options(global_s_options,
+			    &st->global_s_options);
+			apply_stg_options(global_w_options,
+			    &st->global_w_options);
+			apply_stg_environ(global_environ, &st->global_environ);
+			created_opts = 1;
+		}
 		for (i = 0; i < st->term_count; i++) {
 			struct stg_term *t = &st->terms[i];
 
@@ -1132,6 +1180,16 @@ restart_staging_validate(struct restart_staging *st,
 		for (i = 0; i < st->pane_count; i++)
 			probe_option_list_style_links(&st->panes[i].options,
 			    &style_links);
+		if (created_opts) {
+			options_free(global_options);
+			options_free(global_s_options);
+			options_free(global_w_options);
+			environ_free(global_environ);
+			global_options = saved_go;
+			global_s_options = saved_gso;
+			global_w_options = saved_gwo;
+			global_environ = saved_ge;
+		}
 		if (st->replay_link_demand + style_links.count > 5000) {
 			uint64_t demand = st->replay_link_demand +
 			    style_links.count;

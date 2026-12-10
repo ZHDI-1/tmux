@@ -2839,8 +2839,12 @@ input_csi_dispatch_rm_private_from(struct input_ctx *ictx, u_int start_i)
 			break;
 		case 2026:
 			if (ictx->actor != NULL) {
-				screen_write_mode_clear(sctx, MODE_SYNC);
-				pane_actor_note_sync_mode(ictx->actor, 0);
+				if (sctx->s->mode & MODE_SYNC) {
+					screen_write_mode_clear(sctx,
+					    MODE_SYNC);
+					pane_actor_note_sync_mode(ictx->actor,
+					    0);
+				}
 			} else
 				screen_write_end_sync(sctx);
 			break;
