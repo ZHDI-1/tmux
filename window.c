@@ -2839,6 +2839,8 @@ window_pane_cancel_input(struct window_pane *wp)
 		if (cdata->wp != wp->id)
 			continue;
 		if (cdata->c != NULL) {
+			if (cdata->c->flags & CLIENT_DEAD)
+				continue;
 			cdata->c->retval = 1;
 			cdata->c->flags |= CLIENT_EXIT;
 		}

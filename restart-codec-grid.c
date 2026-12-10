@@ -647,13 +647,112 @@ fail:
 	return (-1);
 }
 
+struct grid_str_set {
+	char	**slots;
+	size_t	  cap;
+	size_t	  count;
+};
+
+static uint64_t
+grid_str_hash(const char *s)
+{
+	uint64_t h = 1469598103934665603ULL;
+
+	while (*s != '\0') {
+		h ^= (u_char)*s++;
+		h *= 1099511628211ULL;
+	}
+	return (h);
+}
+
+static void
+grid_str_set_free(struct grid_str_set *ss)
+{
+	size_t i;
+
+	for (i = 0; i < ss->cap; i++)
+		free(ss->slots[i]);
+	free(ss->slots);
+	ss->slots = NULL;
+	ss->cap = ss->count = 0;
+}
+
+static void
+grid_str_set_insert_cb(const char *s, void *arg)
+{
+	struct grid_str_set	*ss = arg;
+	size_t			 idx, ncap, i;
+	char			**nslots;
+
+	if (s == NULL || *s == '\0')
+		return;
+	if (ss->cap == 0 || (ss->count + 1) * 2 >= ss->cap) {
+		ncap = ss->cap == 0 ? 32 : ss->cap * 2;
+		nslots = xcalloc(ncap, sizeof *nslots);
+		for (i = 0; i < ss->cap; i++) {
+			if (ss->slots[i] == NULL)
+				continue;
+			idx = (size_t)(grid_str_hash(ss->slots[i]) & (ncap - 1));
+			while (nslots[idx] != NULL)
+				idx = (idx + 1) & (ncap - 1);
+			nslots[idx] = ss->slots[i];
+		}
+		free(ss->slots);
+		ss->slots = nslots;
+		ss->cap = ncap;
+	}
+	idx = (size_t)(grid_str_hash(s) & (ss->cap - 1));
+	while (ss->slots[idx] != NULL) {
+		if (strcmp(ss->slots[idx], s) == 0)
+			return;
+		idx = (idx + 1) & (ss->cap - 1);
+	}
+	ss->slots[idx] = xstrdup(s);
+	ss->count++;
+}
+
+static void
+grid_collect_option_style_links(struct options *oo, struct grid_str_set *ss)
+{
+	struct options_entry		*o;
+	struct options_array_item	*a;
+	const struct options_table_entry *oe;
+	char				*val;
+
+	if (oo == NULL)
+		return;
+	for (o = options_first(oo); o != NULL; o = options_next(o)) {
+		oe = options_table_entry(o);
+		if (oe == NULL || !(oe->flags & OPTIONS_TABLE_IS_STYLE))
+			continue;
+		if (options_is_array(o)) {
+			for (a = options_array_first(o); a != NULL;
+			    a = options_array_next(a)) {
+				val = options_to_string(o,
+				    options_array_item_key(a), 0);
+				style_visit_links(val, grid_str_set_insert_cb,
+				    ss);
+				free(val);
+			}
+		} else {
+			val = options_to_string(o, NULL, 0);
+			style_visit_links(val, grid_str_set_insert_cb, ss);
+			free(val);
+		}
+	}
+}
+
 static int
 encode_grid_section(struct ckpt_writer *w,
     __unused const struct restart_encode_ctx *ctx, char **cause)
 {
+	struct session		*s;
 	struct window		*win;
 	struct window_pane	*wp;
-	uint64_t		 count = 0, replay_links = 0;
+	struct grid_str_set	 style_links;
+	uint64_t		 count = 0, replay_links = 0, style_demand;
+
+	memset(&style_links, 0, sizeof style_links);
 
 	RB_FOREACH(win, windows, &windows) {
 		TAILQ_FOREACH(wp, &win->panes, entry) {
@@ -707,6 +806,22 @@ encode_grid_section(struct ckpt_writer *w,
 			u32_map_free(&pane_named);
 		}
 	}
+	grid_collect_option_style_links(global_options, &style_links);
+	grid_collect_option_style_links(global_s_options, &style_links);
+	grid_collect_option_style_links(global_w_options, &style_links);
+	RB_FOREACH(s, sessions, &sessions)
+		grid_collect_option_style_links(s->options, &style_links);
+	RB_FOREACH(win, windows, &windows) {
+		grid_collect_option_style_links(win->options, &style_links);
+		TAILQ_FOREACH(wp, &win->panes, entry)
+			grid_collect_option_style_links(wp->options,
+			    &style_links);
+	}
+	style_demand = style_links.count;
+	if (style_hyperlinks_count() > style_demand)
+		style_demand = style_hyperlinks_count();
+	grid_str_set_free(&style_links);
+	replay_links += style_demand;
 	if (replay_links > 5000) {
 		xasprintf(cause, "checkpoint hyperlink replay demand (%llu) "
 		    "exceeds 5000 compatibility limit",
@@ -927,6 +1042,7 @@ grid_dec_ensure_link(struct grid_dec_state *ds, size_t idx)
 
 static int
 decode_one_row(struct grid_in *gin, struct grid_dec_state *ds,
+    struct restart_staging *stg, struct stg_term *term,
     struct grid *gd, struct hyperlinks *hl, int is_history, u_int vp_y,
     int validate_only, char **cause)
 {
@@ -1034,6 +1150,9 @@ decode_one_row(struct grid_in *gin, struct grid_dec_state *ds,
 				grid_dec_ensure_link(ds, (size_t)id);
 				ds->link_tab[id] = hyperlinks_put(hl, uri_str,
 				    id_str);
+			} else if (validate_only && stg != NULL && term != NULL) {
+				restart_staging_account_link(stg, term, id_str,
+				    uri_str);
 			}
 			free(id_str);
 			free(uri_str);
@@ -1315,8 +1434,8 @@ decode_one_grid(struct ckpt_reader *r, struct restart_staging *st,
 			int	is_hist = (y < hsize);
 			u_int	vp_y = is_hist ? 0 : (y - hsize);
 
-			if (decode_one_row(&gin, &ds, gd, hl, is_hist, vp_y,
-			    validate_only, cause) != 0)
+			if (decode_one_row(&gin, &ds, st, t, gd, hl, is_hist,
+			    vp_y, validate_only, cause) != 0)
 				goto fail;
 		}
 	}

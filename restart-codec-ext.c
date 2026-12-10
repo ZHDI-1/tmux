@@ -61,6 +61,19 @@ encode_inpt(struct ckpt_writer *w, __unused const struct restart_encode_ctx *ctx
 	return (0);
 }
 
+struct inpt_link_probe_ctx {
+	struct restart_staging	*st;
+	struct stg_term		*term;
+};
+
+static void
+decode_inpt_link_cb(const char *id, const char *uri, void *arg)
+{
+	struct inpt_link_probe_ctx *pc = arg;
+
+	restart_staging_account_link(pc->st, pc->term, id, uri);
+}
+
 static int
 decode_inpt(struct ckpt_reader *r, __unused uint16_t ver,
     struct restart_staging *st, int validate_only, char **cause)
@@ -111,6 +124,10 @@ decode_inpt(struct ckpt_reader *r, __unused uint16_t ver,
 		}
 		t->has_inpt = 1;
 		if (validate_only) {
+			struct inpt_link_probe_ctx pc = { st, t };
+
+			input_checkpoint_visit_blob_links(blob, blen,
+			    decode_inpt_link_cb, &pc);
 			free(blob);
 		} else {
 			free(t->input_blob);
@@ -207,8 +224,7 @@ decode_os66(struct ckpt_reader *r, __unused uint16_t ver,
 		    ckpt_get_u8(r, &b->meta.v, cause) != 0 ||
 		    ckpt_get_u8(r, &b->meta.h, cause) != 0 ||
 		    restart_get_grid_cell(r, &b->style,
-		    validate_only ? NULL : &b->style_link_id,
-		    validate_only ? NULL : &b->style_link_uri, cause) != 0)
+		    &b->style_link_id, &b->style_link_uri, cause) != 0)
 			return (-1);
 		if (validate_only) {
 			if (ckpt_skip_blob(r, &tlen, 65536, cause) != 0)

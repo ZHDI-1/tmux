@@ -24,6 +24,7 @@
 #include <string.h>
 
 #include "tmux.h"
+#include "restart-staging.h"
 
 /* Mask for bits not included in style. */
 #define STYLE_ATTR_MASK (~0)
@@ -301,6 +302,36 @@ error:
 }
 
 /* Convert style to a string. */
+u_int
+style_hyperlinks_count(void)
+{
+	return (hyperlinks_count(style_hyperlinks));
+}
+
+void
+style_visit_links(const char *in, void (*cb)(const char *, void *), void *arg)
+{
+	const char	*delimiters = " ,\n";
+	size_t		 end;
+	char		*tmp;
+
+	if (in == NULL || *in == '\0' || cb == NULL)
+		return;
+	do {
+		while (*in != '\0' && strchr(delimiters, *in) != NULL)
+			in++;
+		if (*in == '\0')
+			break;
+		end = strcspn(in, delimiters);
+		if (end > 5 && strncasecmp(in, "link=", 5) == 0) {
+			tmp = xstrndup(in + 5, end - 5);
+			cb(tmp, arg);
+			free(tmp);
+		}
+		in += end;
+	} while (*in != '\0');
+}
+
 const char *
 style_tostring(struct style *sy)
 {

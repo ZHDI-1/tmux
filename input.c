@@ -5681,6 +5681,65 @@ inpt_get_icell(struct inpt_rd *r, struct input_cell *ic, struct hyperlinks *hl)
 }
 
 static int
+inpt_visit_icell_link(struct inpt_rd *r,
+    void (*cb)(const char *, const char *, void *), void *arg)
+{
+	struct utf8_data	 ud;
+	uint16_t		 attr;
+	uint8_t			 flags, has_link;
+	uint32_t		 fg, bg, us, set, g0, g1;
+	char			*id = NULL, *uri = NULL;
+
+	if (inpt_get_utf8(r, &ud) != 0 ||
+	    inpt_get_u16(r, &attr) != 0 ||
+	    inpt_get_u8(r, &flags) != 0 ||
+	    inpt_get_u32(r, &fg) != 0 ||
+	    inpt_get_u32(r, &bg) != 0 ||
+	    inpt_get_u32(r, &us) != 0 ||
+	    inpt_get_u8(r, &has_link) != 0)
+		return (-1);
+	if (has_link == 1) {
+		if (inpt_get_str(r, &id) != 0 || inpt_get_str(r, &uri) != 0) {
+			free(id);
+			free(uri);
+			return (-1);
+		}
+		if (cb != NULL)
+			cb(id, uri, arg);
+		free(id);
+		free(uri);
+	} else if (has_link != 0)
+		return (-1);
+	if (inpt_get_u32(r, &set) != 0 ||
+	    inpt_get_u32(r, &g0) != 0 ||
+	    inpt_get_u32(r, &g1) != 0)
+		return (-1);
+	return (0);
+}
+
+void
+input_checkpoint_visit_blob_links(const u_char *buf, size_t len,
+    void (*cb)(const char *, const char *, void *), void *arg)
+{
+	struct inpt_rd	 r;
+	uint8_t		 ver, sid;
+	uint32_t	 flags, ch;
+
+	if (buf == NULL || len == 0 || cb == NULL)
+		return;
+	r.p = buf;
+	r.left = len;
+	if (inpt_get_u8(&r, &ver) != 0 || ver != 1 ||
+	    inpt_get_u8(&r, &sid) != 0 ||
+	    inpt_get_u32(&r, &flags) != 0 ||
+	    inpt_get_u32(&r, &ch) != 0)
+		return;
+	if (inpt_visit_icell_link(&r, cb, arg) != 0)
+		return;
+	(void)inpt_visit_icell_link(&r, cb, arg);
+}
+
+static int
 input_state_uses_ground_timer(const struct input_state *s)
 {
 	return (s == &input_state_dcs_enter ||

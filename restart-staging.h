@@ -433,6 +433,9 @@ struct restart_staging {
 	size_t				 kitty_map_count;
 	struct stg_program_status	*prgs;
 	size_t				 prgs_count;
+
+	/* Cumulative hyperlink replay demand checked during preflight validation. */
+	uint64_t			 replay_link_demand;
 };
 
 /* Staging lifecycle & lookup helpers. */
@@ -442,6 +445,8 @@ struct stg_term		*restart_staging_find_term(struct restart_staging *,
 			     u_int);
 struct stg_window	*restart_staging_find_window(struct restart_staging *,
 			     u_int);
+void			 restart_staging_account_link(struct restart_staging *,
+			     struct stg_term *, const char *, const char *);
 int			 restart_staging_validate(struct restart_staging *,
 			     struct restart_activation *, int, char **);
 int			 restart_staging_publish(struct restart_staging *,
@@ -575,6 +580,11 @@ int	 input_checkpoint_encode(struct input_ctx *, u_char **, size_t *);
 int	 input_checkpoint_decode(struct input_ctx *, const u_char *, size_t,
 	     size_t *, char **);
 void	 input_checkpoint_links(const struct input_ctx *, u_int *, u_int *);
+void	 input_checkpoint_visit_blob_links(const u_char *, size_t,
+	     void (*)(const char *, const char *, void *), void *);
+u_int	 style_hyperlinks_count(void);
+void	 style_visit_links(const char *, void (*)(const char *, void *),
+	     void *);
 void	 input_export_queued_replies(struct input_ctx *, u_char **, size_t *);
 size_t	 text_sizing_checkpoint_count(const struct grid *);
 void	 text_sizing_checkpoint_visit_links(const struct grid *,

@@ -104,6 +104,120 @@ str_ptr_cmp(const void *a, const void *b)
 	return (strcmp(*sa, *sb));
 }
 
+/* Open-addressed string set for validate-only style-link accounting. */
+struct str_set {
+	char	**slots;
+	size_t	  cap;
+	size_t	  count;
+};
+
+static uint64_t
+str_set_hash(const char *s)
+{
+	uint64_t h = 1469598103934665603ULL;
+
+	while (*s != '\0') {
+		h ^= (u_char)*s++;
+		h *= 1099511628211ULL;
+	}
+	return (h);
+}
+
+static void
+str_set_free(struct str_set *ss)
+{
+	size_t i;
+
+	for (i = 0; i < ss->cap; i++)
+		free(ss->slots[i]);
+	free(ss->slots);
+	ss->slots = NULL;
+	ss->cap = ss->count = 0;
+}
+
+static void
+str_set_insert(struct str_set *ss, const char *s)
+{
+	size_t	idx, ncap, i;
+	char	**nslots;
+
+	if (s == NULL || *s == '\0')
+		return;
+	if (ss->cap == 0 || (ss->count + 1) * 2 >= ss->cap) {
+		ncap = ss->cap == 0 ? 32 : ss->cap * 2;
+		nslots = xcalloc(ncap, sizeof *nslots);
+		for (i = 0; i < ss->cap; i++) {
+			if (ss->slots[i] == NULL)
+				continue;
+			idx = (size_t)(str_set_hash(ss->slots[i]) & (ncap - 1));
+			while (nslots[idx] != NULL)
+				idx = (idx + 1) & (ncap - 1);
+			nslots[idx] = ss->slots[i];
+		}
+		free(ss->slots);
+		ss->slots = nslots;
+		ss->cap = ncap;
+	}
+	idx = (size_t)(str_set_hash(s) & (ss->cap - 1));
+	while (ss->slots[idx] != NULL) {
+		if (strcmp(ss->slots[idx], s) == 0)
+			return;
+		idx = (idx + 1) & (ss->cap - 1);
+	}
+	ss->slots[idx] = xstrdup(s);
+	ss->count++;
+}
+
+static void
+probe_style_link_cb(const char *uri, void *arg)
+{
+	str_set_insert(arg, uri);
+}
+
+static void
+probe_option_list_style_links(const struct stg_options *ol, struct str_set *ss)
+{
+	size_t i, j;
+
+	for (i = 0; i < ol->count; i++) {
+		const struct stg_option		*opt = &ol->entries[i];
+		const struct options_table_entry *oe;
+
+		if (opt->name == NULL || opt->name[0] == '@')
+			continue;
+		oe = options_search(opt->name);
+		if (oe == NULL || !(oe->flags & OPTIONS_TABLE_IS_STYLE))
+			continue;
+		if (opt->is_array) {
+			for (j = 0; j < opt->item_count; j++)
+				style_visit_links(opt->items[j].value,
+				    probe_style_link_cb, ss);
+		} else {
+			style_visit_links(opt->value, probe_style_link_cb, ss);
+		}
+	}
+}
+
+/* Account for one incoming hyperlink insertion during validate_only preflight. */
+void
+restart_staging_account_link(struct restart_staging *st, struct stg_term *t,
+    const char *id_str, const char *uri_str)
+{
+	if (st == NULL || t == NULL || uri_str == NULL || *uri_str == '\0')
+		return;
+	if (id_str != NULL && *id_str != '\0') {
+		if (t->hyperlinks == NULL)
+			t->hyperlinks = hyperlinks_init();
+		if (hyperlinks_has_named(t->hyperlinks, uri_str, id_str))
+			return;
+		st->replay_link_demand++;
+		if (st->replay_link_demand <= 5000)
+			(void)hyperlinks_put(t->hyperlinks, uri_str, id_str);
+	} else {
+		st->replay_link_demand++;
+	}
+}
+
 /* Apply serialized name-addressed options onto a target struct options. */
 static void
 apply_stg_options(struct options *oo, const struct stg_options *src)
@@ -981,6 +1095,56 @@ restart_staging_validate(struct restart_staging *st,
 		memcpy(copy, st->fds, st->fd_count * sizeof *copy);
 		restart_activation_set_fds(act, copy, st->fd_count);
 	}
+	/* 11. Validate incoming hyperlink replay demand during preflight probe. */
+	if (validate_only) {
+		struct str_set style_links;
+
+		memset(&style_links, 0, sizeof style_links);
+		for (i = 0; i < st->term_count; i++) {
+			struct stg_term *t = &st->terms[i];
+
+			if (t->saved_cell_link_uri != NULL)
+				restart_staging_account_link(st, t,
+				    t->saved_cell_link_id,
+				    t->saved_cell_link_uri);
+		}
+		for (i = 0; i < st->osc66_count; i++) {
+			const struct stg_osc66_block *b = &st->osc66_blocks[i];
+
+			if (b->style_link_uri != NULL &&
+			    u32_idx_find(&term_map, b->term_id, &idx))
+				restart_staging_account_link(st,
+				    &st->terms[idx], b->style_link_id,
+				    b->style_link_uri);
+		}
+		probe_option_list_style_links(&st->global_options,
+		    &style_links);
+		probe_option_list_style_links(&st->global_s_options,
+		    &style_links);
+		probe_option_list_style_links(&st->global_w_options,
+		    &style_links);
+		for (i = 0; i < st->session_count; i++)
+			probe_option_list_style_links(&st->sessions[i].options,
+			    &style_links);
+		for (i = 0; i < st->window_count; i++)
+			probe_option_list_style_links(&st->windows[i].options,
+			    &style_links);
+		for (i = 0; i < st->pane_count; i++)
+			probe_option_list_style_links(&st->panes[i].options,
+			    &style_links);
+		if (st->replay_link_demand + style_links.count > 5000) {
+			uint64_t demand = st->replay_link_demand +
+			    style_links.count;
+
+			str_set_free(&style_links);
+			xasprintf(cause, "checkpoint hyperlink replay demand "
+			    "(%llu) exceeds 5000 compatibility limit",
+			    (unsigned long long)demand);
+			goto out;
+		}
+		str_set_free(&style_links);
+	}
+
 	rc = 0;
 
 out:

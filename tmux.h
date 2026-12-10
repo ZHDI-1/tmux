@@ -4638,6 +4638,9 @@ struct hyperlinks	*hyperlinks_copy(struct hyperlinks *);
 void			 hyperlinks_reset(struct hyperlinks *);
 void			 hyperlinks_free(struct hyperlinks *);
 void			 hyperlinks_gc(void);
+u_int			 hyperlinks_count(struct hyperlinks *);
+int			 hyperlinks_has_named(struct hyperlinks *, const char *,
+			     const char *);
 
 /* json.c */
 struct json_node	*json_parse(const char *, char **);

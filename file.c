@@ -452,9 +452,12 @@ file_cancel(struct client_file *cf)
 
 	log_debug("read cancel file %d", cf->stream);
 
-	if (cf->closed)
+	if (cf->closed || cf->done)
 		return;
 	cf->closed = 1;
+	if (cf->c != NULL &&
+	    ((cf->c->flags & CLIENT_DEAD) || cf->c->peer == NULL))
+		return;
 
 	msg.stream = cf->stream;
 	proc_send(cf->peer, MSG_READ_CANCEL, -1, &msg, sizeof msg);
@@ -836,7 +839,7 @@ file_read_cancel(struct client_files *files, struct imsg *imsg)
 		fatalx("bad MSG_READ_CANCEL size");
 	find.stream = msg->stream;
 	if ((cf = RB_FIND(client_files, files, &find)) == NULL)
-		fatalx("unknown stream number");
+		return;
 	log_debug("cancel file %d", cf->stream);
 
 	file_read_error_callback(NULL, 0, cf);

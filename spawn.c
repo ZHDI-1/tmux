@@ -335,11 +335,11 @@ spawn_pane(struct spawn_context *sc, char **cause)
 		}
 		window_pane_reset_mode_all(sc->wp0);
 		window_pane_clear_program_status(sc->wp0, 1);
-		screen_reinit(&sc->wp0->base);
 		if (screen_size_x(&sc->wp0->base) != sc->wp0->sx ||
 		    screen_size_y(&sc->wp0->base) != sc->wp0->sy)
 			screen_resize(&sc->wp0->base, sc->wp0->sx, sc->wp0->sy,
 			    0);
+		screen_reinit(&sc->wp0->base);
 		window_pane_clear_resizes(sc->wp0, NULL);
 		if (sc->wp0->ictx != NULL) {
 			input_free(sc->wp0->ictx);

@@ -268,14 +268,12 @@ hyperlinks_trim_donor_locked(struct hyperlinks *donor, u_int take,
  * sets are at their fair share.
  */
 static void
-hyperlinks_grow_quota(struct hyperlinks *hl)
+hyperlinks_grow_quota_locked(struct hyperlinks *hl,
+    struct hyperlinks_list *doomed)
 {
-	struct hyperlinks_list	 doomed = TAILQ_HEAD_INITIALIZER(doomed);
 	struct hyperlinks	*donor, *next;
 	u_int			 active, fair, give = 0, reclaimed = 0;
 	u_int			 want = 0, stolen = 0;
-
-	pthread_mutex_lock(&global_sets_lock);
 
 	active = global_active_sets + (hl->quota == 0 ? 1U : 0U);
 	fair = active > 0 ? (MAX_HYPERLINKS / active) : MAX_HYPERLINKS;
@@ -352,7 +350,7 @@ hyperlinks_grow_quota(struct hyperlinks *hl)
 			take = donor->quota - floor;
 			if (take > want)
 				take = want;
-			hyperlinks_trim_donor_locked(donor, take, &doomed);
+			hyperlinks_trim_donor_locked(donor, take, doomed);
 			stolen += take;
 			want -= take;
 			if (want == 0)
@@ -365,7 +363,7 @@ hyperlinks_grow_quota(struct hyperlinks *hl)
 				if (donor == hl || donor->quota == 0)
 					continue;
 				hyperlinks_trim_donor_locked(donor, 1U,
-				    &doomed);
+				    doomed);
 				TAILQ_REMOVE(&global_sets, donor, global_entry);
 				TAILQ_INSERT_TAIL(&global_sets, donor,
 				    global_entry);
@@ -387,9 +385,6 @@ hyperlinks_grow_quota(struct hyperlinks *hl)
 	    __ATOMIC_RELEASE);
 	__atomic_store_n(&global_active_atomic, global_active_sets,
 	    __ATOMIC_RELEASE);
-	pthread_mutex_unlock(&global_sets_lock);
-
-	hyperlinks_free_list(&doomed);
 }
 
 /* Store a new hyperlink or return if it already exists. */
@@ -403,8 +398,8 @@ hyperlinks_put(struct hyperlinks *hl, const char *uri_in,
 	const char		*internal_id;
 	long long		 ext_id;
 	uint64_t		 cur_epoch;
-	u_int			 inner, active, fair, retries = 0;
-	int			 can_free_now;
+	u_int			 inner, active, fair;
+	int			 can_free_now, held_global = 0;
 
 	if (hl == NULL)
 		return (0);
@@ -437,7 +432,6 @@ hyperlinks_put(struct hyperlinks *hl, const char *uri_in,
 	}
 
 	pthread_mutex_lock(&hl->lock);
-retry_quota:
 	cur_epoch = __atomic_load_n(&hyperlinks_main_epoch, __ATOMIC_ACQUIRE);
 	if (*internal_id != '\0') {
 		find.uri = uri;
@@ -456,26 +450,53 @@ retry_quota:
 		}
 	}
 
+	/*
+	 * Slow path: if quota growth or rebalancing is needed, complete both
+	 * quota acquisition and insertion under global_sets_lock -> hl->lock
+	 * so concurrent writers can never steal a granted slot before insert.
+	 */
 	active = __atomic_load_n(&global_active_atomic, __ATOMIC_RELAXED);
 	fair = active > 0 ? (MAX_HYPERLINKS / active) : MAX_HYPERLINKS;
-	if (retries < 2 &&
-	    (hl->quota == 0 ||
+	if (hl->quota == 0 ||
 	    (hl->count >= hl->quota &&
 	    (__atomic_load_n(&global_reserved_atomic, __ATOMIC_RELAXED) <
 	    MAX_HYPERLINKS ||
 	    __atomic_load_n(&global_count_atomic, __ATOMIC_RELAXED) <
-	    MAX_HYPERLINKS || hl->quota < fair)))) {
-		retries++;
+	    MAX_HYPERLINKS || hl->quota < fair))) {
 		pthread_mutex_unlock(&hl->lock);
-		hyperlinks_grow_quota(hl);
+		pthread_mutex_lock(&global_sets_lock);
+		held_global = 1;
+		hyperlinks_grow_quota_locked(hl, &doomed);
 		pthread_mutex_lock(&hl->lock);
-		goto retry_quota;
+		cur_epoch = __atomic_load_n(&hyperlinks_main_epoch,
+		    __ATOMIC_ACQUIRE);
+		if (*internal_id != '\0') {
+			find.uri = uri;
+			find.internal_id = internal_id;
+			evict = RB_FIND(hyperlinks_by_uri_tree, &hl->by_uri,
+			    &find);
+			if (evict != NULL) {
+				inner = evict->inner;
+				hyperlinks_drain_retired_locked(hl, &doomed,
+				    cur_epoch);
+				pthread_mutex_unlock(&hl->lock);
+				pthread_mutex_unlock(&global_sets_lock);
+				free(uri);
+				if (internal_id != hyperlinks_empty_id)
+					free((void *)internal_id);
+				hyperlinks_free_list(&doomed);
+				return (inner);
+			}
+		}
 	}
 	if (hl->quota == 0) {
 		pthread_mutex_unlock(&hl->lock);
+		if (held_global)
+			pthread_mutex_unlock(&global_sets_lock);
 		free(uri);
 		if (internal_id != hyperlinks_empty_id)
 			free((void *)internal_id);
+		hyperlinks_free_list(&doomed);
 		return (0);
 	}
 
@@ -529,9 +550,56 @@ retry_quota:
 	}
 	inner = hlu->inner;
 	pthread_mutex_unlock(&hl->lock);
+	if (held_global)
+		pthread_mutex_unlock(&global_sets_lock);
 
 	hyperlinks_free_list(&doomed);
 	return (inner);
+}
+
+u_int
+hyperlinks_count(struct hyperlinks *hl)
+{
+	u_int n;
+
+	if (hl == NULL)
+		return (0);
+	pthread_mutex_lock(&hl->lock);
+	n = hl->count;
+	pthread_mutex_unlock(&hl->lock);
+	return (n);
+}
+
+int
+hyperlinks_has_named(struct hyperlinks *hl, const char *uri_in,
+    const char *internal_id_in)
+{
+	struct hyperlinks_uri	 find;
+	char			*uri, *tmp_id;
+	int			 found;
+
+	if (hl == NULL || uri_in == NULL || internal_id_in == NULL ||
+	    *internal_id_in == '\0')
+		return (0);
+	utf8_stravis(&uri, uri_in, VIS_OCTAL|VIS_CSTYLE);
+	if (strlen(uri) > MAX_HYPERLINK_URI) {
+		free(uri);
+		return (0);
+	}
+	utf8_stravis(&tmp_id, internal_id_in, VIS_OCTAL|VIS_CSTYLE);
+	if (*tmp_id == '\0') {
+		free(tmp_id);
+		free(uri);
+		return (0);
+	}
+	find.uri = uri;
+	find.internal_id = tmp_id;
+	pthread_mutex_lock(&hl->lock);
+	found = RB_FIND(hyperlinks_by_uri_tree, &hl->by_uri, &find) != NULL;
+	pthread_mutex_unlock(&hl->lock);
+	free(tmp_id);
+	free(uri);
+	return (found);
 }
 
 /*
