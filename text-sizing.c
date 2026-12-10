@@ -560,8 +560,7 @@ text_sizing_grapheme(const char *text, size_t len, u_int *width)
 #endif
 		}
 		prev_wc = wc;
-		if (wc == 0xfe0f && options_get_number(global_options,
-		    "variation-selector-always-wide"))
+		if (wc == 0xfe0f && utf8_variation_selector_always_wide())
 			*width = 2;
 		previous = ud;
 	}

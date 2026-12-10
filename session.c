@@ -850,6 +850,7 @@ session_update_history(struct session *s)
 	limit = options_get_number(s->options, "history-limit");
 	RB_FOREACH(wl, winlinks, &s->windows) {
 		TAILQ_FOREACH(wp, &wl->window->panes, entry) {
+			pane_actor_acquire_main(wp);
 			gd = wp->base.grid;
 
 			osize = gd->hsize;
@@ -860,6 +861,7 @@ session_update_history(struct session *s)
 				log_debug("%s: %%%u %u -> %u", __func__, wp->id,
 				    osize, gd->hsize);
 			}
+			pane_actor_release_main(wp);
 		}
 	}
 }

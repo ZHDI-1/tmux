@@ -397,6 +397,8 @@ input_key_build(void)
 int
 input_key_pane(struct window_pane *wp, key_code key, struct mouse_event *m)
 {
+	if (wp->screen == &wp->base)
+		wp->base.mode = pane_actor_screen_mode(wp);
 	if (log_get_level() != 0) {
 		log_debug("writing key 0x%llx (%s) to %%%u", key,
 		    key_string_lookup_key(key, 1), wp->id);

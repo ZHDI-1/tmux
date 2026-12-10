@@ -454,21 +454,31 @@ cmd_capture_pane_exec(struct cmd *self, struct cmdq_item *item)
 
 	if (cmd_get_entry(self) == &cmd_clear_history_entry) {
 		window_pane_reset_mode_all(wp);
-		pane_io_invalidate(wp);
+		pane_actor_invalidate(wp);
 		grid_clear_history(wp->base.grid);
 		if (args_has(args, 'H'))
 			screen_reset_hyperlinks(wp->screen);
+		pane_actor_release_main(wp);
 		server_redraw_window(wp->window);
 		return (CMD_RETURN_NORMAL);
 	}
 
 	len = 0;
-	if (args_has(args, 'R'))
+	if (args_has(args, 'R')) {
+		pane_actor_sync_screen(wp, 1);
 		buf = cmd_capture_pane_grid(wp, &len);
-	else if (args_has(args, 'P') && !args_has(args, 'H'))
+	} else if (args_has(args, 'P') && !args_has(args, 'H')) {
+		pane_actor_acquire_main(wp);
 		buf = cmd_capture_pane_pending(args, wp, &len);
-	else
+		pane_actor_release_main(wp);
+	} else if (args_has(args, 'a')) {
+		pane_actor_acquire_main(wp);
 		buf = cmd_capture_pane_history(args, item, wp, &len);
+		pane_actor_release_main(wp);
+	} else {
+		pane_actor_sync_screen(wp, 1);
+		buf = cmd_capture_pane_history(args, item, wp, &len);
+	}
 	if (buf == NULL)
 		return (CMD_RETURN_ERROR);
 

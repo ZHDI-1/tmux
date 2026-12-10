@@ -363,7 +363,7 @@ server_destroy_pane(struct window_pane *wp, int notify)
 	u_int			 sx = screen_size_x(&wp->base);
 	u_int			 sy = screen_size_y(&wp->base);
 
-	pane_io_destroy(wp);
+	pane_actor_destroy(wp);
 	if (wp->fd != -1) {
 		window_pane_utmp_remove(wp);
 		bufferevent_free(wp->event);

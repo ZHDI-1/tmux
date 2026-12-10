@@ -555,6 +555,7 @@ window_copy_init(struct window_mode_entry *wme,
 	struct screen_write_ctx		 ctx;
 	u_int				 i, cx, cy;
 
+	pane_actor_sync_screen(wp, 1);
 	data = window_copy_common_init(wme);
 	data->backing = window_copy_clone_screen(base, &data->screen, &cx, &cy,
 	    wme->swp != wme->wp);
@@ -1258,13 +1259,13 @@ window_copy_resize(struct window_mode_entry *wme, u_int sx, u_int sy)
 		return;
 	}
 	if (grid_worker_eligible(gd) && gd->hsize >= 4096 && gd->sx != sx &&
-	    pane_io_resize_copy(wme->wp))
+	    pane_actor_resize_copy(wme->wp))
 		return;
 	window_copy_resize_now(wme, sx, sy);
 }
 
 int
-window_copy_worker_submit(struct window_pane *wp, struct pane_worker *worker)
+window_copy_actor_submit(struct window_pane *wp, struct pane_actor *actor)
 {
 	struct window_mode_entry *wme = TAILQ_FIRST(&wp->modes);
 	struct window_copy_mode_data *data;
@@ -1280,7 +1281,7 @@ window_copy_worker_submit(struct window_pane *wp, struct pane_worker *worker)
 	if (++window_copy_resize_token == 0)
 		window_copy_resize_token++;
 	data->resize_token = window_copy_resize_token;
-	if (pane_worker_submit_copy(worker, data->backing, wp->sx, wp->sy,
+	if (pane_actor_submit_copy_job(actor, data->backing, wp->sx, wp->sy,
 	    cx, cy, data->resize_token))
 		return (1);
 	window_copy_resize_now(wme, wp->sx, wp->sy);
@@ -1288,7 +1289,7 @@ window_copy_worker_submit(struct window_pane *wp, struct pane_worker *worker)
 }
 
 int
-window_copy_worker_finish(struct window_pane *wp, struct pane_work *work)
+window_copy_actor_finish(struct window_pane *wp, struct pane_copy_job *job)
 {
 	struct window_mode_entry *wme = TAILQ_FIRST(&wp->modes);
 	struct window_copy_mode_data *data;
@@ -1297,11 +1298,11 @@ window_copy_worker_finish(struct window_pane *wp, struct pane_work *work)
 	if (wme == NULL || wme->mode->resize != window_copy_resize)
 		goto discard;
 	data = wme->data;
-	if (data->resize_token != pane_worker_copy_token(work))
+	if (data->resize_token != pane_actor_copy_job_token(job))
 		goto discard;
 	data->resize_token = 0;
 	window_copy_resize_position(data, &cx, &cy);
-	pane_worker_apply_copy(work, data->backing, &cx, &cy,
+	pane_actor_apply_copy_job(job, data->backing, &cx, &cy,
 	    &data->mx, &data->my);
 	screen_resize(&data->screen, screen_size_x(data->backing),
 	    screen_size_y(data->backing), 0);
@@ -1311,7 +1312,7 @@ window_copy_worker_finish(struct window_pane *wp, struct pane_work *work)
 	return (1);
 
 discard:
-	pane_worker_discard(work);
+	pane_actor_copy_job_free(job);
 	return (0);
 }
 

@@ -1487,8 +1487,19 @@ options_push_changes(struct options *oo, const char *name)
 	}
 	if (strcmp(name, "codepoint-widths") == 0)
 		utf8_update_width_cache();
+	if (strcmp(name, "variation-selector-always-wide") == 0)
+		utf8_set_variation_selector_always_wide(
+		    options_get_number(global_options, name) != 0);
 	if (strcmp(name, "input-buffer-size") == 0)
 		input_set_buffer_size(options_get_number(global_options, name));
+	if (strcmp(name, "scroll-on-clear") == 0 ||
+	    strcmp(name, "extended-keys") == 0 ||
+	    strcmp(name, "set-clipboard") == 0 ||
+	    strcmp(name, "cursor-style") == 0 ||
+	    strcmp(name, "allow-set-title") == 0 ||
+	    strcmp(name, "allow-rename") == 0 ||
+	    strcmp(name, "allow-passthrough") == 0)
+		pane_actor_refresh_all_configs();
 	if (strcmp(name, "history-limit") == 0) {
 		RB_FOREACH(s, sessions, &sessions)
 			session_update_history(s);

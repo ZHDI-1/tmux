@@ -1558,7 +1558,7 @@ redraw_draw_scrollbar_span(struct redraw_draw_ctx *dctx,
 	int			 cm_y, cm_size;
 
 	if (window_pane_mode(wp) == WINDOW_PANE_NO_MODE) {
-		total_height = screen_size_y(s) + screen_hsize(s);
+		total_height = screen_size_y(s) + pane_actor_history_size(wp);
 		if (total_height == 0)
 			return;
 		pct_view = (double)sb_h / total_height;

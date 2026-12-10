@@ -1097,6 +1097,7 @@ format_cb_history_bytes(struct format_tree *ft)
 
 	if (wp == NULL)
 		return (NULL);
+	pane_actor_sync_screen(wp, 1);
 	gd = wp->base.grid;
 
 	for (i = 0; i < gd->hsize + gd->sy; i++) {
@@ -1124,6 +1125,7 @@ format_cb_history_all_bytes(struct format_tree *ft)
 
 	if (wp == NULL)
 		return (NULL);
+	pane_actor_sync_screen(wp, 1);
 	gd = wp->base.grid;
 
 	lines = gd->hsize + gd->sy;
@@ -1152,6 +1154,9 @@ format_cb_pane_tabs(struct format_tree *ft)
 	char			*value = NULL;
 
 	if (wp == NULL)
+		return (NULL);
+	pane_actor_sync_screen(wp, 0);
+	if (wp->base.tabs == NULL)
 		return (NULL);
 
 	buffer = evbuffer_new();
@@ -1383,6 +1388,7 @@ format_cb_cursor_character(struct format_tree *ft)
 
 	if (wp == NULL)
 		return (NULL);
+	pane_actor_sync_screen(wp, 0);
 
 	grid_view_get_cell(wp->base.grid, wp->base.cx, wp->base.cy, &gc);
 	if (~gc.flags & GRID_FLAG_PADDING)
@@ -1396,11 +1402,14 @@ format_cb_cursor_colour(struct format_tree *ft)
 {
 	struct window_pane	*wp = ft->wp;
 
+	int			 ccolour;
+
 	if (wp == NULL || wp->screen == NULL)
 		return (NULL);
 
-	if (wp->screen->ccolour != -1)
-		return (xstrdup(colour_tostring(wp->screen->ccolour)));
+	ccolour = pane_actor_cursor_colour(wp);
+	if (ccolour != -1)
+		return (xstrdup(colour_tostring(ccolour)));
 	return (xstrdup(colour_tostring(wp->screen->default_ccolour)));
 }
 
@@ -1425,6 +1434,7 @@ format_cb_mouse_word(struct format_tree *ft)
 			return (window_copy_get_word(wp, x, y));
 		return (NULL);
 	}
+	pane_actor_sync_screen(wp, 0);
 	gd = wp->base.grid;
 	return (format_grid_word(gd, x, gd->hsize + y));
 }
@@ -1450,6 +1460,7 @@ format_cb_mouse_hyperlink(struct format_tree *ft)
 			return (window_copy_get_hyperlink(wp, x, y));
 		return (NULL);
 	}
+	pane_actor_sync_screen(wp, 0);
 	gd = wp->base.grid;
 	return (format_grid_hyperlink(gd, x, gd->hsize + y, wp->screen));
 }
@@ -1475,6 +1486,7 @@ format_cb_mouse_line(struct format_tree *ft)
 			return (window_copy_get_line(wp, y));
 		return (NULL);
 	}
+	pane_actor_sync_screen(wp, 0);
 	gd = wp->base.grid;
 	return (format_grid_line(gd, gd->hsize + y));
 }
@@ -1563,7 +1575,7 @@ static void *
 format_cb_alternate_on(struct format_tree *ft)
 {
 	if (ft->wp != NULL) {
-		if (ft->wp->base.saved_grid != NULL)
+		if (pane_actor_is_alternate(ft->wp))
 			return (xstrdup("1"));
 		return (xstrdup("0"));
 	}
@@ -1574,8 +1586,12 @@ format_cb_alternate_on(struct format_tree *ft)
 static void *
 format_cb_alternate_saved_x(struct format_tree *ft)
 {
-	if (ft->wp != NULL)
-		return (format_printf("%u", ft->wp->base.saved_cx));
+	u_int	sx;
+
+	if (ft->wp != NULL) {
+		pane_actor_saved_cursor(ft->wp, &sx, NULL);
+		return (format_printf("%u", sx));
+	}
 	return (NULL);
 }
 
@@ -1583,8 +1599,12 @@ format_cb_alternate_saved_x(struct format_tree *ft)
 static void *
 format_cb_alternate_saved_y(struct format_tree *ft)
 {
-	if (ft->wp != NULL)
-		return (format_printf("%u", ft->wp->base.saved_cy));
+	u_int	sy;
+
+	if (ft->wp != NULL) {
+		pane_actor_saved_cursor(ft->wp, NULL, &sy);
+		return (format_printf("%u", sy));
+	}
 	return (NULL);
 }
 
@@ -1593,7 +1613,7 @@ static void *
 format_cb_bracket_paste_flag(struct format_tree *ft)
 {
 	if (ft->wp != NULL && ft->wp->screen != NULL) {
-		if (ft->wp->screen->mode & MODE_BRACKETPASTE)
+		if (pane_actor_screen_mode(ft->wp) & MODE_BRACKETPASTE)
 			return (xstrdup("1"));
 		return (xstrdup("0"));
 	}
@@ -1965,7 +1985,7 @@ static void *
 format_cb_cursor_flag(struct format_tree *ft)
 {
 	if (ft->wp != NULL) {
-		if (ft->wp->base.mode & MODE_CURSOR)
+		if (pane_actor_base_mode(ft->wp) & MODE_CURSOR)
 			return (xstrdup("1"));
 		return (xstrdup("0"));
 	}
@@ -1977,7 +1997,7 @@ static void *
 format_cb_cursor_shape(struct format_tree *ft)
 {
 	if (ft->wp != NULL && ft->wp->screen != NULL) {
-		switch (ft->wp->screen->cstyle) {
+		switch (pane_actor_cursor_style(ft->wp)) {
 		case SCREEN_CURSOR_BLOCK:
 			return (xstrdup("block"));
 		case SCREEN_CURSOR_UNDERLINE:
@@ -1996,7 +2016,7 @@ static void *
 format_cb_cursor_very_visible(struct format_tree *ft)
 {
 	if (ft->wp != NULL && ft->wp->screen != NULL) {
-		if (ft->wp->screen->mode & MODE_CURSOR_VERY_VISIBLE)
+		if (pane_actor_screen_mode(ft->wp) & MODE_CURSOR_VERY_VISIBLE)
 			return (xstrdup("1"));
 		return (xstrdup("0"));
 	}
@@ -2007,8 +2027,12 @@ format_cb_cursor_very_visible(struct format_tree *ft)
 static void *
 format_cb_cursor_x(struct format_tree *ft)
 {
-	if (ft->wp != NULL)
-		return (format_printf("%u", ft->wp->base.cx));
+	u_int	cx;
+
+	if (ft->wp != NULL) {
+		pane_actor_base_cursor_pos(ft->wp, &cx, NULL);
+		return (format_printf("%u", cx));
+	}
 	return (NULL);
 }
 
@@ -2016,8 +2040,12 @@ format_cb_cursor_x(struct format_tree *ft)
 static void *
 format_cb_cursor_y(struct format_tree *ft)
 {
-	if (ft->wp != NULL)
-		return (format_printf("%u", ft->wp->base.cy));
+	u_int	cy;
+
+	if (ft->wp != NULL) {
+		pane_actor_base_cursor_pos(ft->wp, NULL, &cy);
+		return (format_printf("%u", cy));
+	}
 	return (NULL);
 }
 
@@ -2026,7 +2054,7 @@ static void *
 format_cb_cursor_blinking(struct format_tree *ft)
 {
 	if (ft->wp != NULL && ft->wp->screen != NULL) {
-		if (ft->wp->screen->mode & MODE_CURSOR_BLINKING)
+		if (pane_actor_screen_mode(ft->wp) & MODE_CURSOR_BLINKING)
 			return (xstrdup("1"));
 		return (xstrdup("0"));
 	}
@@ -2037,8 +2065,12 @@ format_cb_cursor_blinking(struct format_tree *ft)
 static void *
 format_cb_history_added(struct format_tree *ft)
 {
-	if (ft->wp != NULL)
-		return (format_printf("%u", ft->wp->base.grid->scroll_added));
+	u_int	added;
+
+	if (ft->wp != NULL) {
+		pane_actor_scroll_stats(ft->wp, &added, NULL, NULL);
+		return (format_printf("%u", added));
+	}
 	return (NULL);
 }
 
@@ -2047,9 +2079,12 @@ static void *
 format_cb_history_collected(struct format_tree *ft)
 {
 	struct window_pane	*wp = ft->wp;
+	u_int			 collected;
 
-	if (wp != NULL)
-		return (format_printf("%u", wp->base.grid->scroll_collected));
+	if (wp != NULL) {
+		pane_actor_scroll_stats(wp, NULL, &collected, NULL);
+		return (format_printf("%u", collected));
+	}
 	return (NULL);
 }
 
@@ -2058,9 +2093,12 @@ static void *
 format_cb_history_generation(struct format_tree *ft)
 {
 	struct window_pane	*wp = ft->wp;
+	u_int			 gen;
 
-	if (wp != NULL)
-		return (format_printf("%u", wp->base.grid->scroll_generation));
+	if (wp != NULL) {
+		pane_actor_scroll_stats(wp, NULL, NULL, &gen);
+		return (format_printf("%u", gen));
+	}
 	return (NULL);
 }
 
@@ -2078,7 +2116,7 @@ static void *
 format_cb_history_size(struct format_tree *ft)
 {
 	if (ft->wp != NULL)
-		return (format_printf("%u", ft->wp->base.grid->hsize));
+		return (format_printf("%u", pane_actor_history_size(ft->wp)));
 	return (NULL);
 }
 
@@ -2087,7 +2125,7 @@ static void *
 format_cb_insert_flag(struct format_tree *ft)
 {
 	if (ft->wp != NULL) {
-		if (ft->wp->base.mode & MODE_INSERT)
+		if (pane_actor_base_mode(ft->wp) & MODE_INSERT)
 			return (xstrdup("1"));
 		return (xstrdup("0"));
 	}
@@ -2099,7 +2137,7 @@ static void *
 format_cb_keypad_cursor_flag(struct format_tree *ft)
 {
 	if (ft->wp != NULL) {
-		if (ft->wp->base.mode & MODE_KCURSOR)
+		if (pane_actor_base_mode(ft->wp) & MODE_KCURSOR)
 			return (xstrdup("1"));
 		return (xstrdup("0"));
 	}
@@ -2111,7 +2149,7 @@ static void *
 format_cb_keypad_flag(struct format_tree *ft)
 {
 	if (ft->wp != NULL) {
-		if (ft->wp->base.mode & MODE_KKEYPAD)
+		if (pane_actor_base_mode(ft->wp) & MODE_KKEYPAD)
 			return (xstrdup("1"));
 		return (xstrdup("0"));
 	}
@@ -2123,7 +2161,7 @@ static void *
 format_cb_mouse_all_flag(struct format_tree *ft)
 {
 	if (ft->wp != NULL) {
-		if (ft->wp->base.mode & MODE_MOUSE_ALL)
+		if (pane_actor_base_mode(ft->wp) & MODE_MOUSE_ALL)
 			return (xstrdup("1"));
 		return (xstrdup("0"));
 	}
@@ -2135,7 +2173,7 @@ static void *
 format_cb_mouse_any_flag(struct format_tree *ft)
 {
 	if (ft->wp != NULL) {
-		if (ft->wp->base.mode & ALL_MOUSE_MODES)
+		if (pane_actor_base_mode(ft->wp) & ALL_MOUSE_MODES)
 			return (xstrdup("1"));
 		return (xstrdup("0"));
 	}
@@ -2147,7 +2185,7 @@ static void *
 format_cb_mouse_button_flag(struct format_tree *ft)
 {
 	if (ft->wp != NULL) {
-		if (ft->wp->base.mode & MODE_MOUSE_BUTTON)
+		if (pane_actor_base_mode(ft->wp) & MODE_MOUSE_BUTTON)
 			return (xstrdup("1"));
 		return (xstrdup("0"));
 	}
@@ -2174,7 +2212,7 @@ static void *
 format_cb_mouse_sgr_flag(struct format_tree *ft)
 {
 	if (ft->wp != NULL) {
-		if (ft->wp->base.mode & MODE_MOUSE_SGR)
+		if (pane_actor_base_mode(ft->wp) & MODE_MOUSE_SGR)
 			return (xstrdup("1"));
 		return (xstrdup("0"));
 	}
@@ -2186,7 +2224,7 @@ static void *
 format_cb_mouse_standard_flag(struct format_tree *ft)
 {
 	if (ft->wp != NULL) {
-		if (ft->wp->base.mode & MODE_MOUSE_STANDARD)
+		if (pane_actor_base_mode(ft->wp) & MODE_MOUSE_STANDARD)
 			return (xstrdup("1"));
 		return (xstrdup("0"));
 	}
@@ -2198,7 +2236,7 @@ static void *
 format_cb_mouse_utf8_flag(struct format_tree *ft)
 {
 	if (ft->wp != NULL) {
-		if (ft->wp->base.mode & MODE_MOUSE_UTF8)
+		if (pane_actor_base_mode(ft->wp) & MODE_MOUSE_UTF8)
 			return (xstrdup("1"));
 		return (xstrdup("0"));
 	}
@@ -2269,7 +2307,7 @@ static void *
 format_cb_origin_flag(struct format_tree *ft)
 {
 	if (ft->wp != NULL) {
-		if (ft->wp->base.mode & MODE_ORIGIN)
+		if (pane_actor_base_mode(ft->wp) & MODE_ORIGIN)
 			return (xstrdup("1"));
 		return (xstrdup("0"));
 	}
@@ -2281,7 +2319,7 @@ static void *
 format_cb_synchronized_output_flag(struct format_tree *ft)
 {
 	if (ft->wp != NULL) {
-		if (ft->wp->base.mode & MODE_SYNC)
+		if (pane_actor_base_mode(ft->wp) & MODE_SYNC)
 			return (xstrdup("1"));
 		return (xstrdup("0"));
 	}
@@ -2317,7 +2355,7 @@ format_cb_pane_private_modes(struct format_tree *ft)
 
 	if (ft->wp == NULL)
 		return (NULL);
-	mode = ft->wp->base.mode;
+	mode = pane_actor_base_mode(ft->wp);
 
 	for (i = 0; i < nitems(table); i++) {
 		if (~mode & table[i].mode)
@@ -2946,7 +2984,7 @@ format_cb_pane_unzoomed_width(struct format_tree *ft)
 		return (NULL);
 	sx = lc->g.sx;
 
-	if ((saved && !SCREEN_IS_ALTERNATE(&wp->base) &&
+	if ((saved && !pane_actor_is_alternate(wp) &&
 	    wp->window->sb == PANE_SCROLLBARS_ALWAYS) ||
 	    (!saved && window_pane_scrollbar_reserve(wp))) {
 		sb_w = wp->scrollbar_style.width;
@@ -3020,8 +3058,12 @@ format_cb_pane_zoomed_flag(struct format_tree *ft)
 static void *
 format_cb_scroll_region_lower(struct format_tree *ft)
 {
-	if (ft->wp != NULL)
-		return (format_printf("%u", ft->wp->base.rlower));
+	u_int	rlower;
+
+	if (ft->wp != NULL) {
+		pane_actor_scroll_region(ft->wp, NULL, &rlower);
+		return (format_printf("%u", rlower));
+	}
 	return (NULL);
 }
 
@@ -3029,8 +3071,12 @@ format_cb_scroll_region_lower(struct format_tree *ft)
 static void *
 format_cb_scroll_region_upper(struct format_tree *ft)
 {
-	if (ft->wp != NULL)
-		return (format_printf("%u", ft->wp->base.rupper));
+	u_int	rupper;
+
+	if (ft->wp != NULL) {
+		pane_actor_scroll_region(ft->wp, &rupper, NULL);
+		return (format_printf("%u", rupper));
+	}
 	return (NULL);
 }
 
@@ -3636,7 +3682,7 @@ static void *
 format_cb_wrap_flag(struct format_tree *ft)
 {
 	if (ft->wp != NULL) {
-		if (ft->wp->base.mode & MODE_WRAP)
+		if (pane_actor_base_mode(ft->wp) & MODE_WRAP)
 			return (xstrdup("1"));
 		return (xstrdup("0"));
 	}

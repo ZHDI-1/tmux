@@ -82,19 +82,7 @@ struct pane_runtime_ops {
 const struct pane_runtime_ops	*pane_runtime_get_ops(void);
 void				 pane_pending_io_free(struct pane_pending_io *);
 
-/* Internal hooks implemented by pane-io.c, pane-worker.c, server.c, window.c */
-struct pane_work	*pane_worker_wait_complete(struct pane_worker *);
-void			 pane_worker_quiesce_join(struct pane_worker *);
-void			 pane_worker_wait_all_zero(void);
-u_int			 pane_worker_active_threads(void);
-
-void			 pane_io_quiesce_pane(struct window_pane *);
-void			 pane_io_export_pending(struct window_pane *,
-			     struct pane_pending_io *);
-void			 pane_io_resume_pane(struct window_pane *);
-void			 pane_io_verify_cloexec(struct window_pane *);
-u_int			 pane_io_active_threads(void);
-
+/* Internal hooks implemented by server.c and window.c (pane-actor hooks live in pane-actor.h). */
 void			 server_reclaim_quiesce(void);
 void			 server_reclaim_resume(void);
 u_int			 server_reclaim_active_threads(void);

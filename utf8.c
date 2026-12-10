@@ -584,6 +584,20 @@ utf8_to_data(utf8_char uc, struct utf8_data *ud)
 	    (int)ud->size, ud->data);
 }
 
+static int global_vs_always_wide;
+
+int
+utf8_variation_selector_always_wide(void)
+{
+	return (__atomic_load_n(&global_vs_always_wide, __ATOMIC_RELAXED));
+}
+
+void
+utf8_set_variation_selector_always_wide(int on)
+{
+	__atomic_store_n(&global_vs_always_wide, on ? 1 : 0, __ATOMIC_RELAXED);
+}
+
 /* Get UTF-8 character from a single ASCII character. */
 u_int
 utf8_build_one(u_char ch)

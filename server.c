@@ -226,8 +226,11 @@ server_start(struct tmuxproc *client, uint64_t flags, struct event_base *base,
 		fatal("pledge failed");
 
 	input_key_build();
-	pane_workers_init();
+	pane_actors_init();
 	utf8_update_width_cache();
+	utf8_set_variation_selector_always_wide(
+	    options_get_number(global_options,
+	    "variation-selector-always-wide") != 0);
 	RB_INIT(&windows);
 	RB_INIT(&all_window_panes);
 	TAILQ_INIT(&clients);
@@ -318,6 +321,8 @@ server_start(struct tmuxproc *client, uint64_t flags, struct event_base *base,
 
 	job_kill_all();
 	prompt_save_history();
+	pane_actor_quiesce_pool();
+	server_reclaim_quiesce();
 
 	exit(0);
 }
@@ -482,6 +487,7 @@ server_loop(void)
 	u_int		 items;
 
 	current_time = time(NULL);
+	pane_actors_set_time(current_time);
 
 	if (server_restart_is_committed()) {
 		server_client_exit_loop();
@@ -512,6 +518,7 @@ server_loop(void)
 	} while (items != 0);
 
 	server_client_loop();
+	hyperlinks_gc();
 	if (!event_initialized(&server_row_reclaim_timer))
 		evtimer_set(&server_row_reclaim_timer, server_row_reclaim, NULL);
 	if (!evtimer_pending(&server_row_reclaim_timer, NULL))

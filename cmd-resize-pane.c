@@ -72,12 +72,14 @@ cmd_resize_pane_exec(struct cmd *self, struct cmdq_item *item)
 	if (args_has(args, 'T')) {
 		if (!TAILQ_EMPTY(&wp->modes))
 			return (CMD_RETURN_NORMAL);
+		pane_actor_invalidate(wp);
+		gd = wp->base.grid;
 		adjust = screen_size_y(&wp->base) - 1 - wp->base.cy;
 		if (adjust > (int)gd->hsize)
 			adjust = gd->hsize;
-		pane_io_invalidate(wp);
 		grid_remove_history(gd, adjust);
 		wp->base.cy += adjust;
+		pane_actor_release_main(wp);
 		wp->flags |= PANE_REDRAW;
 		return (CMD_RETURN_NORMAL);
 	}

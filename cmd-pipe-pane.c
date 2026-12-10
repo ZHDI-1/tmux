@@ -173,6 +173,7 @@ cmd_pipe_pane_exec(struct cmd *self, struct cmdq_item *item)
 		close(pipe_fd[1]);
 
 		wp->pipe_fd = pipe_fd[0];
+		pane_actor_acquire_main(wp);
 		memcpy(wpo, &wp->offset, sizeof *wpo);
 
 		setblocking(wp->pipe_fd, 0);
@@ -187,6 +188,7 @@ cmd_pipe_pane_exec(struct cmd *self, struct cmdq_item *item)
 			bufferevent_enable(wp->pipe_event, EV_WRITE);
 		if (in)
 			bufferevent_enable(wp->pipe_event, EV_READ);
+		pane_actor_release_main(wp);
 
 		free(cmd);
 		return (CMD_RETURN_NORMAL);

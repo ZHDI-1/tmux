@@ -134,10 +134,15 @@ static void
 window_panes_set_preview(struct window_panes_modedata *data)
 {
 	struct window_pane	*wp = data->wp;
-	struct screen		*src = wp->screen, *dst;
+	struct screen		*src, *dst;
 	struct screen_write_ctx	 ctx;
-	u_int			 sx = screen_size_x(src);
-	u_int			 sy = screen_size_y(src);
+	u_int			 sx, sy;
+
+	if (wp->screen == &wp->base)
+		pane_actor_sync_screen(wp, 0);
+	src = wp->screen;
+	sx = screen_size_x(src);
+	sy = screen_size_y(src);
 
 	data->preview = dst = xmalloc(sizeof *data->preview);
 	screen_init(dst, sx, sy, 0);
@@ -845,6 +850,8 @@ window_panes_draw_pane(struct window_panes_modedata *data,
 	    sx <= screen_size_x(data->preview) &&
 	    sy <= screen_size_y(data->preview))
 		s = data->preview;
+	else if (s == &wp->base)
+		pane_actor_sync_screen(wp, 0);
 	if (osx <= dsx && osy <= dsy)
 		window_panes_copy_screen(ctx, s, sx, sy);
 	else

@@ -501,7 +501,7 @@ window_pane_destroy_ready(struct window_pane *wp)
 {
 	int	n;
 
-	if (!pane_io_finished(wp))
+	if (!pane_actor_finished(wp))
 		return (0);
 	if (wp->pipe_fd != -1 && EVBUFFER_LENGTH(wp->pipe_event->output) != 0)
 		return (0);
@@ -742,13 +742,13 @@ window_pane_update_focus(struct window_pane *wp)
 		}
 		if (!focused && (wp->flags & PANE_FOCUSED)) {
 			log_debug("%s: %%%u focus out", __func__, wp->id);
-			if (wp->base.mode & MODE_FOCUSON)
+			if (pane_actor_screen_mode(wp) & MODE_FOCUSON)
 				bufferevent_write(wp->event, "\033[O", 3);
 			events_fire_pane("pane-focus-out", wp);
 			wp->flags &= ~PANE_FOCUSED;
 		} else if (focused && (~wp->flags & PANE_FOCUSED)) {
 			log_debug("%s: %%%u focus in", __func__, wp->id);
-			if (wp->base.mode & MODE_FOCUSON)
+			if (pane_actor_screen_mode(wp) & MODE_FOCUSON)
 				bufferevent_write(wp->event, "\033[I", 3);
 			events_fire_pane("pane-focus-in", wp);
 			wp->flags |= PANE_FOCUSED;
@@ -1640,7 +1640,7 @@ window_pane_utmp_remove(__unused struct window_pane *wp)
 static void
 window_pane_destroy(struct window_pane *wp)
 {
-	pane_io_destroy(wp);
+	pane_actor_destroy(wp);
 	window_pane_wait_finish(wp);
 	spawn_editor_finish(wp);
 
@@ -1722,7 +1722,6 @@ window_pane_read_callback(struct bufferevent *bufev, void *data)
 	int				 nread, controls = 0;
 	u_int				 reads;
 	size_t				 budget = 64 * 1024;
-	size_t				 incoming = EVBUFFER_LENGTH(bufev->input);
 
 	/* Do not read ahead while control clients can retain output. */
 	TAILQ_FOREACH(loop, &clients, entry) {
@@ -1735,7 +1734,7 @@ window_pane_read_callback(struct bufferevent *bufev, void *data)
 	/* Drain the libevent-owned input; append only to our own buffer. */
 	if (evbuffer_add_buffer(evb, bufev->input) != 0)
 		fatalx("cannot move pane input");
-	if (!controls && wp->fd != -1 && incoming < 65536) {
+	if (!controls && wp->fd != -1 && budget != 0) {
 		for (reads = 0; reads < 16 && budget != 0; reads++) {
 			nread = evbuffer_read(evb, wp->fd, budget);
 			if (nread <= 0)
@@ -1744,6 +1743,14 @@ window_pane_read_callback(struct bufferevent *bufev, void *data)
 		}
 	}
 	size = EVBUFFER_LENGTH(evb);
+
+	/*
+	 * Adaptive Visible Fast-Lane: promote bulk visible bursts (>= 4 KiB)
+	 * straight to the dedicated V pool before parsing on Main.
+	 */
+	if (!controls && wp->pipe_fd == -1 && size >= 4096 &&
+	    pane_actor_maybe_promote_visible(wp, evb))
+		return;
 
 	if (wp->pipe_fd != -1) {
 		new_data = window_pane_get_new_data(wp, wpo, &new_size);
@@ -1875,7 +1882,7 @@ window_pane_set_event(struct window_pane *wp)
 		fatalx("out of memory");
 	wp->ictx = input_init(wp, &wp->palette);
 
-	if (pane_io_start(wp))
+	if (pane_actor_start(wp))
 		bufferevent_enable(wp->event, EV_WRITE);
 	else
 		bufferevent_enable(wp->event, EV_READ|EV_WRITE);
@@ -1902,30 +1909,44 @@ window_pane_resize(struct window_pane *wp, u_int sx, u_int sy)
 	struct window_pane_resize	*r;
 	struct event_payload		*ep;
 	struct cmd_find_state		 fs;
+	u_int				 osx, osy;
 
 	if (sx == wp->sx && sy == wp->sy)
 		return;
 
 	screen_write_stop_sync(wp);
 
-	r = xmalloc(sizeof *r);
-	r->sx = sx;
-	r->sy = sy;
-	r->osx = wp->sx;
-	r->osy = wp->sy;
-	TAILQ_INSERT_TAIL (&wp->resize_queue, r, entry);
-
+	osx = wp->sx;
+	osy = wp->sy;
 	wp->sx = sx;
 	wp->sy = sy;
 
 	log_debug("%s: %%%u resize %ux%u", __func__, wp->id, sx, sy);
-	if (!pane_io_resize(wp)) {
-		pane_io_invalidate(wp);
+	if (pane_actor_resize(wp)) {
+		r = xmalloc(sizeof *r);
+		r->sx = sx;
+		r->sy = sy;
+		r->osx = osx;
+		r->osy = osy;
+		TAILQ_INSERT_TAIL(&wp->resize_queue, r, entry);
+	} else {
+		/*
+		 * Invalidate before queuing r so any deferred barrier (e.g.
+		 * CSI ?1049h calling window_pane_clear_resizes) cannot free r.
+		 */
+		pane_actor_invalidate(wp);
+		r = xmalloc(sizeof *r);
+		r->sx = sx;
+		r->sy = sy;
+		r->osx = osx;
+		r->osy = osy;
+		TAILQ_INSERT_TAIL(&wp->resize_queue, r, entry);
 		screen_resize(&wp->base, sx, sy, wp->base.saved_grid == NULL);
 #ifdef ENABLE_IMAGES
-		if (sx > r->osx)
+		if (sx > osx)
 			image_grid_resize_width(wp->base.grid, sx);
 #endif
+		pane_actor_release_main(wp);
 	}
 
 	wme = TAILQ_FIRST(&wp->modes);
@@ -1939,8 +1960,8 @@ window_pane_resize(struct window_pane *wp, u_int sx, u_int sy)
 	event_payload_set_window(ep, "window", wp->window);
 	event_payload_set_uint(ep, "width", sx);
 	event_payload_set_uint(ep, "height", sy);
-	event_payload_set_uint(ep, "old_width", r->osx);
-	event_payload_set_uint(ep, "old_height", r->osy);
+	event_payload_set_uint(ep, "old_width", osx);
+	event_payload_set_uint(ep, "old_height", osy);
 	events_fire("pane-resized", ep);
 }
 
@@ -2293,7 +2314,7 @@ window_pane_paste(struct window_pane *wp, key_code key, char *buf, size_t len)
 	if (wp->fd == -1 || wp->flags & PANE_INPUTOFF)
 		return;
 
-	if (KEYC_IS_PASTE(key) && (~wp->screen->mode & MODE_BRACKETPASTE))
+	if (KEYC_IS_PASTE(key) && (~pane_actor_screen_mode(wp) & MODE_BRACKETPASTE))
 		return;
 
 	log_debug("%s: %.*s", __func__, (int)len, buf);
@@ -2364,6 +2385,8 @@ window_pane_search(struct window_pane *wp, const char *term, int regex,
 	u_int		 i;
 	int		 flags = 0, found;
 	size_t		 n;
+
+	pane_actor_sync_screen(wp, 0);
 
 	if (!regex) {
 		if (ignore)
@@ -2846,7 +2869,7 @@ window_pane_show_scrollbar(struct window_pane *wp)
 	struct window			*w = wp->window;
 	struct window_mode_entry	*wme;
 
-	if (SCREEN_IS_ALTERNATE(&wp->base))
+	if (pane_actor_is_alternate(wp))
 		return (0);
 	if ((w->flags & WINDOW_ZOOMED) && w->active != NULL) {
 		wme = TAILQ_FIRST(&w->active->modes);
@@ -3084,7 +3107,7 @@ window_pane_send_theme_update(struct window_pane *wp)
 		return;
 	if (~wp->flags & PANE_THEMECHANGED)
 		return;
-	if (~wp->screen->mode & MODE_THEME_UPDATES)
+	if (~pane_actor_screen_mode(wp) & MODE_THEME_UPDATES)
 		return;
 
 	theme = window_pane_get_theme(wp);

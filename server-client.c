@@ -2037,6 +2037,9 @@ server_client_loop(void)
 	RB_FOREACH(w, windows, &windows)
 		server_client_check_window_resize(w);
 
+	/* Update pane actor QoS tiers & pull fresh frame for newly visible panes. */
+	pane_actor_refresh_visibility();
+
 	/* Notify modes that pane styles may have changed. */
 	RB_FOREACH(w, windows, &windows) {
 		TAILQ_FOREACH(wp, &w->panes, entry) {
@@ -2121,7 +2124,7 @@ server_client_check_pane_resize(struct window_pane *wp)
 	struct window_pane_resize	*r, *first, *last;
 	struct timeval			 tv = { .tv_usec = 250000 };
 
-	if (TAILQ_EMPTY(&wp->resize_queue) || pane_io_resize_pending(wp))
+	if (TAILQ_EMPTY(&wp->resize_queue) || pane_actor_resize_pending(wp))
 		return;
 
 	if (!event_initialized(&wp->resize_timer))
@@ -2258,7 +2261,7 @@ out:
 	 * accept any more data.
 	 */
 	log_debug("%s: pane %%%u is %s", __func__, wp->id, off ? "off" : "on");
-	pane_io_set_read(wp, !off);
+	pane_actor_set_read(wp, !off);
 }
 
 /* Move cursor for pane prompt. */
@@ -2434,7 +2437,7 @@ server_client_reset_state(struct client *c)
 		if (w->menu == NULL) {
 			mode &= ~ALL_MOUSE_MODES;
 			TAILQ_FOREACH(loop, &w->panes, entry) {
-				if (loop->screen->mode & MODE_MOUSE_ALL)
+				if (pane_actor_screen_mode(loop) & MODE_MOUSE_ALL)
 					mode |= MODE_MOUSE_ALL;
 			}
 		}

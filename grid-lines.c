@@ -31,16 +31,49 @@ struct grid_row_leaf {
 
 /* Each thread drains the nodes whose final reference it releases. */
 static __thread struct grid_row_node *retired_rows;
+static __thread int64_t tls_live_nodes, tls_live_bytes, tls_queued_delta;
+static __thread u_int tls_row_ops;
 
-static uint64_t live_nodes, live_node_bytes, queued_nodes;
+static uint64_t live_nodes __attribute__((aligned(64)));
+static uint64_t live_node_bytes __attribute__((aligned(64)));
+static uint64_t queued_nodes __attribute__((aligned(64)));
+
+static void
+row_flush_stats(void)
+{
+	if (tls_live_nodes != 0) {
+		__atomic_add_fetch(&live_nodes, (uint64_t)tls_live_nodes,
+		    __ATOMIC_RELAXED);
+		tls_live_nodes = 0;
+	}
+	if (tls_live_bytes != 0) {
+		__atomic_add_fetch(&live_node_bytes, (uint64_t)tls_live_bytes,
+		    __ATOMIC_RELAXED);
+		tls_live_bytes = 0;
+	}
+	if (tls_queued_delta != 0) {
+		__atomic_add_fetch(&queued_nodes, (uint64_t)tls_queued_delta,
+		    __ATOMIC_RELEASE);
+		tls_queued_delta = 0;
+	}
+	tls_row_ops = 0;
+}
 
 static void
 row_account_alloc(size_t size)
 {
 	if (grid_memory_enabled) {
-		__atomic_add_fetch(&live_nodes, 1, __ATOMIC_RELAXED);
-		__atomic_add_fetch(&live_node_bytes, size, __ATOMIC_RELAXED);
+		tls_live_nodes++;
+		tls_live_bytes += (int64_t)size;
+		if (++tls_row_ops >= 64)
+			row_flush_stats();
 	}
+}
+
+uint64_t
+grid_rows_retired_count(void)
+{
+	return (__atomic_load_n(&queued_nodes, __ATOMIC_RELAXED));
 }
 
 void
@@ -66,8 +99,9 @@ row_unref(struct grid_row_node *node)
 		return;
 	node->next = retired_rows;
 	retired_rows = node;
-	if (grid_memory_enabled)
-		__atomic_add_fetch(&queued_nodes, 1, __ATOMIC_RELAXED);
+	tls_queued_delta++;
+	if (++tls_row_ops >= 64)
+		row_flush_stats();
 }
 
 int
@@ -96,13 +130,15 @@ grid_rows_reclaim(u_int budget)
 			}
 		}
 		if (grid_memory_enabled) {
-			__atomic_sub_fetch(&live_nodes, 1, __ATOMIC_RELAXED);
-			__atomic_sub_fetch(&live_node_bytes, node->level ?
-			    sizeof *branch : sizeof *leaf, __ATOMIC_RELAXED);
-			__atomic_sub_fetch(&queued_nodes, 1, __ATOMIC_RELEASE);
+			tls_live_nodes--;
+			tls_live_bytes -= (int64_t)(node->level ?
+			    sizeof *branch : sizeof *leaf);
 		}
+		tls_queued_delta--;
 		free(node);
 	}
+	if (retired_rows == NULL || tls_row_ops >= 64)
+		row_flush_stats();
 	return (retired_rows != NULL);
 }
 

@@ -805,6 +805,7 @@ window_tree_draw_window(struct window_tree_modedata *data, struct session *s,
 		else
 			width = each - 1;
 
+		pane_actor_sync_screen(wp, 0);
 		screen_write_cursormove(ctx, cx + offset, cy, 0);
 		screen_write_preview(ctx, &wp->base, width, sy);
 
@@ -934,8 +935,10 @@ window_tree_draw(void *modedata, void *itemdata, struct screen_write_ctx *ctx,
 		window_tree_draw_window(modedata, sp, wl, ctx, sx, sy);
 		break;
 	case WINDOW_TREE_PANE:
-		if (!data->hide_preview_this_pane || wp != data->wp)
+		if (!data->hide_preview_this_pane || wp != data->wp) {
+			pane_actor_sync_screen(wp, 0);
 			screen_write_preview(ctx, &wp->base, sx, sy);
+		}
 		break;
 	}
 }

@@ -72,9 +72,6 @@ struct options_array_item;
 struct options_entry;
 struct prompt;
 struct window_pane_prompt;
-struct pane_io;
-struct pane_worker;
-struct pane_work;
 struct redraw_damage;
 struct redraw_scene;
 struct redraw_span;
@@ -1094,8 +1091,6 @@ struct grid {
 static inline int
 grid_worker_eligible(const struct grid *gd)
 {
-	if (gd->sized_text != NULL || (gd->flags & GRID_TEXTSIZING_REDRAW))
-		return (0);
 #ifdef ENABLE_IMAGES
 	return (gd->images == NULL);
 #else
@@ -1109,6 +1104,7 @@ struct grid_memory {
 	uint64_t nodes, node_bytes, retired;
 	uint64_t slab_bytes, cached_bytes, slot_bytes, live_slots, large_bytes;
 };
+uint64_t grid_rows_retired_count(void);
 void grid_rows_memory(struct grid_memory *);
 void xpool_memory(struct grid_memory *);
 #ifdef HAVE_MALLOC_TRIM
@@ -1559,7 +1555,7 @@ struct window_pane {
 
 	int		 fd;
 	struct bufferevent *event;
-	struct pane_io	*io;
+	struct pane_actor *actor;
 	struct evbuffer *input; /* Pane output retained for all consumers. */
 
 	struct window_pane_offset offset;
@@ -3925,6 +3921,7 @@ void	 screen_write_worker_cleanup(void);
 void	 screen_write_start_pane(struct screen_write_ctx *,
 	     struct window_pane *, struct screen *);
 void	 screen_write_start(struct screen_write_ctx *, struct screen *);
+void	 screen_write_start_headless(struct screen_write_ctx *, struct screen *);
 void	 screen_write_start_callback(struct screen_write_ctx *, struct screen *,
 	     screen_write_init_ctx_cb, void *);
 void	 screen_write_stop(struct screen_write_ctx *);
@@ -4086,15 +4083,6 @@ void		 window_pane_set_event(struct window_pane *);
 void		 window_pane_io_data(struct window_pane *, const u_char *, size_t,
 		     const u_char *, size_t);
 void		 window_pane_io_eof(struct window_pane *);
-int		 pane_io_start(struct window_pane *);
-void		 pane_io_destroy(struct window_pane *);
-void		 pane_io_set_read(struct window_pane *, int);
-int		 pane_io_finished(struct window_pane *);
-void		 pane_io_worker_ready(struct window_pane *);
-void		 pane_io_invalidate(struct window_pane *);
-int		 pane_io_resize(struct window_pane *);
-int		 pane_io_resize_pending(struct window_pane *);
-int		 pane_io_resize_copy(struct window_pane *);
 int		 window_pane_io_direct(struct window_pane *);
 void		 window_pane_io_advance(struct window_pane *, size_t);
 
@@ -4106,33 +4094,7 @@ void		*xpool_reallocarray_private(void *, size_t, size_t);
 void		xpool_worker_drain(void);
 void		xpool_worker_cleanup(void);
 
-extern __thread int pane_worker_thread;
-extern __thread time_t pane_worker_time;
-void		 pane_workers_init(void);
-struct pane_worker *pane_worker_create(struct window_pane *);
-void		 pane_worker_destroy(struct pane_worker *, void *);
-int		 pane_worker_busy(struct pane_worker *);
-void		 pane_worker_cancel_resize(struct pane_worker *);
-int		 pane_worker_cancelled(const struct pane_work *);
-int		 pane_worker_submit(struct pane_worker *, struct window_pane *,
-		     const u_char *, size_t, u_int, u_int, int);
-int		 pane_worker_submit_copy(struct pane_worker *, struct screen *,
-		     u_int, u_int, u_int, u_int, uint64_t);
-uint64_t	 pane_worker_copy_token(const struct pane_work *);
-void		 pane_worker_apply_copy(struct pane_work *, struct screen *,
-		     u_int *, u_int *, u_int *, u_int *);
-int		 window_copy_worker_submit(struct window_pane *, struct pane_worker *);
-int		 window_copy_worker_finish(struct window_pane *, struct pane_work *);
-struct pane_work *pane_worker_take(struct pane_worker *);
-size_t		 pane_worker_apply(struct pane_work *, struct window_pane *, FILE *);
-void		 pane_worker_reject(struct pane_work *, struct window_pane *, FILE *);
-void		 pane_worker_discard(struct pane_work *);
-int		 input_worker_ready(const struct input_ctx *);
-struct input_ctx *input_worker_clone(const struct input_ctx *);
-size_t		 input_worker_parse(struct input_ctx *, struct screen *,
-		     const u_char *, size_t, int);
-void		 input_worker_commit(struct window_pane *, const struct input_ctx *);
-void		 input_worker_free(struct input_ctx *);
+#include "pane-actor.h"
 void		 window_pane_utmp_add(struct window_pane *);
 void		 window_pane_utmp_remove(struct window_pane *);
 void		 window_pane_wait_finish(struct window_pane *);
@@ -4542,6 +4504,8 @@ enum utf8_state	 utf8_towc (const struct utf8_data *, wchar_t *);
 enum utf8_state	 utf8_fromwc(wchar_t wc, struct utf8_data *);
 int		 utf8_has_whitespace(const struct utf8_data *);
 void		 utf8_update_width_cache(void);
+int		 utf8_variation_selector_always_wide(void);
+void		 utf8_set_variation_selector_always_wide(int);
 utf8_char	 utf8_build_one(u_char);
 enum utf8_state	 utf8_from_data(const struct utf8_data *, utf8_char *);
 void		 utf8_to_data(utf8_char, struct utf8_data *);
