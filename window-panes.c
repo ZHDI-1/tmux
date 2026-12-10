@@ -1,4 +1,4 @@
-/* $OpenBSD: window-panes.c,v 1.7 2026/10/29 09:45:10 nicm Exp $ */
+/* $OpenBSD: window-panes.c,v 1.9 2026/11/25 11:21:08 nicm Exp $ */
 
 /*
  * Copyright (c) 2026 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -134,10 +134,15 @@ static void
 window_panes_set_preview(struct window_panes_modedata *data)
 {
 	struct window_pane	*wp = data->wp;
-	struct screen		*src = wp->screen, *dst;
+	struct screen		*src, *dst;
 	struct screen_write_ctx	 ctx;
-	u_int			 sx = screen_size_x(src);
-	u_int			 sy = screen_size_y(src);
+	u_int			 sx, sy;
+
+	if (wp->screen == &wp->base)
+		pane_actor_sync_screen(wp, 0);
+	src = wp->screen;
+	sx = screen_size_x(src);
+	sy = screen_size_y(src);
 
 	data->preview = dst = xmalloc(sizeof *data->preview);
 	screen_init(dst, sx, sy, 0);
@@ -845,6 +850,8 @@ window_panes_draw_pane(struct window_panes_modedata *data,
 	    sx <= screen_size_x(data->preview) &&
 	    sy <= screen_size_y(data->preview))
 		s = data->preview;
+	else if (s == &wp->base)
+		pane_actor_sync_screen(wp, 0);
 	if (osx <= dsx && osy <= dsy)
 		window_panes_copy_screen(ctx, s, sx, sy);
 	else
@@ -863,6 +870,8 @@ window_panes_draw_screen(struct window_mode_entry *wme)
 	struct grid_cell		 border_gc;
 	u_int				 osx, osy, sx, sy;
 
+	if (data->session->curw == NULL)
+		return;
 	if (!window_panes_get_source(data, NULL, NULL, &w))
 		return;
 	root = w->saved_layout_root;
@@ -950,6 +959,7 @@ window_panes_init(struct window_mode_entry *wme, struct cmdq_item *item,
 	wme->data = data = xcalloc(1, sizeof *data);
 	data->wp = wp;
 	data->session = s;
+	session_add_ref(s, __func__);
 
 	screen_init(&data->screen, sx, sy, 0);
 	data->screen.mode &= ~MODE_CURSOR;
@@ -1023,6 +1033,7 @@ window_panes_free(struct window_mode_entry *wme)
 		cmdq_continue(data->item);
 	if (data->client != NULL)
 		server_client_unref(data->client);
+	session_remove_ref(data->session, __func__);
 	free(data);
 }
 
@@ -1125,7 +1136,7 @@ window_panes_get_target(struct window_mode_entry *wme, key_code key,
 	struct window_panes_modedata	*data = wme->data;
 	u_int				 x, y;
 
-	if (data->ignore_keys)
+	if (data->ignore_keys || data->session->curw == NULL)
 		return (NULL);
 
 	if (KEYC_IS_MOUSE(key)) {

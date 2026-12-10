@@ -1,4 +1,4 @@
-/* $OpenBSD: spawn.c,v 1.59 2026/10/23 06:33:22 nicm Exp $ */
+/* $OpenBSD: spawn.c,v 1.60 2026/11/12 09:39:30 nicm Exp $ */
 
 /*
  * Copyright (c) 2019 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -319,7 +319,7 @@ spawn_pane(struct spawn_context *sc, char **cause)
 			free(cwd);
 			return (NULL);
 		}
-		pane_io_destroy(sc->wp0);
+		pane_actor_destroy(sc->wp0);
 		if (sc->wp0->event != NULL) {
 			bufferevent_free(sc->wp0->event);
 			sc->wp0->event = NULL;
@@ -334,7 +334,13 @@ spawn_pane(struct spawn_context *sc, char **cause)
 			sc->wp0->fd = -1;
 		}
 		window_pane_reset_mode_all(sc->wp0);
+		window_pane_clear_program_status(sc->wp0, 1);
+		if (screen_size_x(&sc->wp0->base) != sc->wp0->sx ||
+		    screen_size_y(&sc->wp0->base) != sc->wp0->sy)
+			screen_resize(&sc->wp0->base, sc->wp0->sx, sc->wp0->sy,
+			    0);
 		screen_reinit(&sc->wp0->base);
+		window_pane_clear_resizes(sc->wp0, NULL);
 		if (sc->wp0->ictx != NULL) {
 			input_free(sc->wp0->ictx);
 			sc->wp0->ictx = NULL;
@@ -354,6 +360,8 @@ spawn_pane(struct spawn_context *sc, char **cause)
 		}
 
 		new_wp = sc->wp0;
+		new_wp->spawn_gen++;
+		window_pane_cancel_input(new_wp);
 		new_wp->flags &= ~(PANE_STATUSREADY|PANE_STATUSDRAWN);
 	} else {
 		if (sc->lc == NULL) {

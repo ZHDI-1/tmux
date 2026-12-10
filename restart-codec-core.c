@@ -213,6 +213,13 @@ restart_staging_free(struct restart_staging *st)
 		free(st->kitty_maps[i].placements);
 	free(st->kitty_maps);
 
+	for (i = 0; i < st->prgs_count; i++) {
+		free(st->prgs[i].state);
+		free(st->prgs[i].name);
+		free(st->prgs[i].message);
+	}
+	free(st->prgs);
+
 	free(st);
 }
 

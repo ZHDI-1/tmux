@@ -1,4 +1,4 @@
-/* $OpenBSD: options.c,v 1.94 2026/10/22 07:51:38 nicm Exp $ */
+/* $OpenBSD: options.c,v 1.96 2026/11/26 08:00:21 nicm Exp $ */
 
 /*
  * Copyright (c) 2008 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -825,13 +825,13 @@ options_match(const char *s, char **key, int *ambiguous)
 	const char				*name;
 	size_t					 namelen;
 
+	*ambiguous = 0;
+
 	parsed = options_parse(s, key);
 	if (parsed == NULL)
 		return (NULL);
-	if (*parsed == '@') {
-		*ambiguous = 0;
+	if (*parsed == '@')
 		return (parsed);
-	}
 
 	name = options_map_name(parsed);
 	namelen = strlen(name);
@@ -855,7 +855,6 @@ options_match(const char *s, char **key, int *ambiguous)
 	}
 	free(parsed);
 	if (found == NULL) {
-		*ambiguous = 0;
 		free(*key);
 		*key = NULL;
 		return (NULL);
@@ -1356,7 +1355,7 @@ options_from_string(struct options *oo, const struct options_table_entry *oe,
 }
 
 void
-options_push_changes(const char *name)
+options_push_changes(struct options *oo, const char *name)
 {
 	struct client		*loop;
 	struct session		*s;
@@ -1384,11 +1383,13 @@ options_push_changes(const char *name)
 				w->active->flags |= PANE_CHANGED;
 		}
 	}
-	if (strcmp(name, "cursor-colour") == 0) {
+	if (strcmp(name, "cursor-colour") == 0 ||
+	    strcmp(name, "copy-mode-cursor-colour") == 0) {
 		RB_FOREACH(wp, window_pane_tree, &all_window_panes)
 			window_pane_default_cursor(wp);
 	}
-	if (strcmp(name, "cursor-style") == 0) {
+	if (strcmp(name, "cursor-style") == 0 ||
+	    strcmp(name, "copy-mode-cursor-style") == 0) {
 		RB_FOREACH(wp, window_pane_tree, &all_window_panes)
 			window_pane_default_cursor(wp);
 	}
@@ -1430,8 +1431,21 @@ options_push_changes(const char *name)
 	    strcmp(name, "pane-scrollbars-position") == 0 ||
 	    strcmp(name, "pane-scrollbars-style") == 0)
 		redraw_invalidate_all_scenes();
-	if (strcmp(name, "monitor-silence") == 0)
-		alerts_reset_all();
+	if (strcmp(name, "monitor-silence") == 0) {
+		if (oo == global_w_options) {
+			RB_FOREACH(w, windows, &windows) {
+				if (options_get_only(w->options, name) == NULL)
+					alerts_reset(w);
+			}
+		} else {
+			RB_FOREACH(w, windows, &windows) {
+				if (w->options == oo) {
+					alerts_reset(w);
+					break;
+				}
+			}
+		}
+	}
 	if (strcmp(name, "window-style") == 0 ||
 	    strcmp(name, "window-active-style") == 0) {
 		RB_FOREACH(wp, window_pane_tree, &all_window_panes)
@@ -1473,8 +1487,19 @@ options_push_changes(const char *name)
 	}
 	if (strcmp(name, "codepoint-widths") == 0)
 		utf8_update_width_cache();
+	if (strcmp(name, "variation-selector-always-wide") == 0)
+		utf8_set_variation_selector_always_wide(
+		    options_get_number(global_options, name) != 0);
 	if (strcmp(name, "input-buffer-size") == 0)
 		input_set_buffer_size(options_get_number(global_options, name));
+	if (strcmp(name, "scroll-on-clear") == 0 ||
+	    strcmp(name, "extended-keys") == 0 ||
+	    strcmp(name, "set-clipboard") == 0 ||
+	    strcmp(name, "cursor-style") == 0 ||
+	    strcmp(name, "allow-set-title") == 0 ||
+	    strcmp(name, "allow-rename") == 0 ||
+	    strcmp(name, "allow-passthrough") == 0)
+		pane_actor_refresh_all_configs();
 	if (strcmp(name, "history-limit") == 0) {
 		RB_FOREACH(s, sessions, &sessions)
 			session_update_history(s);

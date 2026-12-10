@@ -113,6 +113,20 @@ events_fire(const char *name, struct event_payload *ep)
 	event_payload_free(ep);
 }
 
+static int
+events_has_sink(const char *name)
+{
+	struct events_sink	*es;
+
+	if (log_get_level() != 0)
+		return (1);
+	TAILQ_FOREACH(es, &events_sinks, entry) {
+		if (!es->dead && strcmp(es->name, name) == 0)
+			return (1);
+	}
+	return (0);
+}
+
 /* Fire a client event. */
 void
 events_fire_client(const char *name, struct client *c)
@@ -120,6 +134,8 @@ events_fire_client(const char *name, struct client *c)
 	struct event_payload	*ep;
 	struct cmd_find_state	 fs;
 
+	if (!events_has_sink(name))
+		return;
 	ep = event_payload_create();
 	cmd_find_from_client(&fs, c, 0);
 	event_payload_set_target(ep, &fs);
@@ -144,6 +160,8 @@ events_fire_session(const char *name, struct session *s)
 	struct event_payload	*ep;
 	struct cmd_find_state	 fs;
 
+	if (!events_has_sink(name))
+		return;
 	ep = event_payload_create();
 	if (session_alive(s)) {
 		cmd_find_from_session(&fs, s, 0);
@@ -160,6 +178,8 @@ events_fire_window(const char *name, struct window *w)
 	struct event_payload	*ep;
 	struct cmd_find_state	 fs;
 
+	if (!events_has_sink(name))
+		return;
 	ep = event_payload_create();
 	cmd_find_from_window(&fs, w, 0);
 	event_payload_set_target(ep, &fs);
@@ -174,6 +194,8 @@ events_fire_pane(const char *name, struct window_pane *wp)
 	struct event_payload	*ep;
 	struct cmd_find_state	 fs;
 
+	if (!events_has_sink(name))
+		return;
 	ep = event_payload_create();
 	cmd_find_from_pane(&fs, wp, 0);
 	event_payload_set_target(ep, &fs);
@@ -189,6 +211,8 @@ events_fire_winlink(const char *name, struct winlink *wl)
 	struct event_payload	*ep;
 	struct cmd_find_state	 fs;
 
+	if (!events_has_sink(name))
+		return;
 	ep = event_payload_create();
 	cmd_find_from_winlink(&fs, wl, 0);
 	event_payload_set_target(ep, &fs);

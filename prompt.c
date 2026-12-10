@@ -1,4 +1,4 @@
-/* $OpenBSD: prompt.c,v 1.8 2026/10/13 07:56:00 nicm Exp $ */
+/* $OpenBSD: prompt.c,v 1.11 2026/11/30 07:35:19 nicm Exp $ */
 
 /*
  * Copyright (c) 2026 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -297,6 +297,8 @@ prompt_update(struct prompt *pr, const char *msg, const char *input)
 		tmp = format_expand_time(ft, input);
 	pr->buffer = utf8_fromcstr(tmp);
 	pr->index = utf8_strlen(pr->buffer);
+	if (pr->flags & PROMPT_COMMANDMODE && pr->index != 0)
+		pr->index--;
 	free(tmp);
 
 	memset(pr->hindex, 0, sizeof pr->hindex);
@@ -311,6 +313,17 @@ int
 prompt_closed(struct prompt *pr)
 {
 	return (pr->closed);
+}
+
+/* Write a space with its foreground for cursors that use the cell colour. */
+static void
+prompt_draw_space(struct screen_write_ctx *ctx, const struct grid_cell *base)
+{
+	struct grid_cell	gc;
+
+	memcpy(&gc, base, sizeof gc);
+	gc.flags |= GRID_FLAG_NOERASE;
+	screen_write_putc(ctx, &gc, ' ');
 }
 
 /* Redraw character. Return 1 if can continue redrawing, 0 otherwise. */
@@ -332,6 +345,10 @@ prompt_redraw_character(struct screen_write_ctx *ctx, u_int offset,
 		return (0);
 
 	ch = *ud->data;
+	if (ud->size == 1 && ch == ' ') {
+		prompt_draw_space(ctx, gc);
+		return (1);
+	}
 	if (ud->size == 1 && (ch <= 0x1f || ch == 0x7f)) {
 		gc->data.data[0] = '^';
 		gc->data.data[1] = (ch == 0x7f) ? '?' : ch|0x40;
@@ -519,6 +536,10 @@ prompt_layout(struct prompt *pr, u_int ax, u_int aw, struct prompt_layout *pl,
 	}
 
 	pl->content_width = pl->label_width + pl->input_width;
+	if (pr->buffer[pr->index].size == 0 &&
+	    pl->cursor_x == pl->content_width &&
+	    pl->content_width < aw)
+		pl->content_width++;
 	if (pr->complete_display != NULL &&
 	    pr->index == utf8_strlen(pr->buffer) &&
 	    pl->cursor_x < aw) {
@@ -596,20 +617,10 @@ prompt_mouse_complete(struct prompt *pr, u_int x, u_int cx, u_int ax, u_int aw,
 	return (PROMPT_KEY_HANDLED);
 }
 
-/* Draw prompt. */
+/* Set screen cursor defaults for a prompt. */
 void
-prompt_draw(struct prompt *pr, struct prompt_draw_data *pd)
+prompt_set_cursor(struct prompt *pr, struct screen *s)
 {
-	struct screen_write_ctx	*ctx = pd->ctx;
-	struct screen		*s = ctx->s;
-	u_int			 ax = pd->area_x, py = pd->prompt_line, *cx;
-	u_int			 aw = pd->area_width;
-	struct grid_cell	 gc;
-	struct prompt_layout	 pl;
-	struct style		 sy;
-	u_int			 i, width, pcursor;
-	char			*expanded;
-
 	if (pr->flags & PROMPT_COMMANDMODE) {
 		s->default_cstyle = pr->command_cstyle;
 		s->default_mode = pr->command_cmode;
@@ -619,7 +630,22 @@ prompt_draw(struct prompt *pr, struct prompt_draw_data *pd)
 		s->default_mode = pr->cmode;
 		s->default_ccolour = pr->ccolour;
 	}
+}
 
+/* Draw prompt. */
+void
+prompt_draw(struct prompt *pr, struct prompt_draw_data *pd)
+{
+	struct screen_write_ctx	*ctx = pd->ctx;
+	u_int			 ax = pd->area_x, py = pd->prompt_line, *cx;
+	u_int			 aw = pd->area_width;
+	struct grid_cell	 gc;
+	struct prompt_layout	 pl;
+	struct style		 sy;
+	u_int			 i, width, pcursor;
+	char			*expanded;
+
+	prompt_set_cursor(pr, ctx->s);
 	prompt_layout(pr, ax, aw, &pl, &expanded, &sy);
 	memcpy(&gc, &sy.gc, sizeof gc);
 	cx = pd->cursor_x;
@@ -630,6 +656,11 @@ prompt_draw(struct prompt *pr, struct prompt_draw_data *pd)
 		screen_write_clearcharacter(ctx, aw, sy.fill);
 
 	pcursor = utf8_strwidth(pr->buffer, pr->index);
+
+	if (pr->buffer[pr->index].size == 0 && pl.cursor_x - ax < aw) {
+		screen_write_cursormove(ctx, pl.cursor_x, py, 0);
+		prompt_draw_space(ctx, &gc);
+	}
 
 	if (pl.content_width != 0) {
 		screen_write_cursormove(ctx, pl.content_x, py, 0);
@@ -701,6 +732,10 @@ prompt_mouse(struct prompt *pr, u_int x, u_int ax, u_int aw, int *redraw)
 			break;
 		width += ud->width;
 	}
+	if (pr->flags & PROMPT_COMMANDMODE &&
+	    idx != 0 &&
+	    pr->buffer[idx].size == 0)
+		idx--;
 	if (idx == pr->index)
 		return (PROMPT_KEY_HANDLED);
 
@@ -1485,6 +1520,10 @@ process_key:
 		goto append_key;
 	}
 
+	if (pr->flags & PROMPT_COMMANDMODE &&
+	    pr->index != 0 &&
+	    pr->buffer[pr->index].size == 0)
+		pr->index--;
 	*redraw = 1;
 	return (PROMPT_KEY_HANDLED);
 
@@ -1528,6 +1567,10 @@ append_key:
 	}
 
 changed:
+	if (pr->flags & PROMPT_COMMANDMODE &&
+	    pr->index != 0 &&
+	    pr->buffer[pr->index].size == 0)
+		pr->index--;
 	*redraw = 1;
 	if (pr->flags & PROMPT_INCREMENTAL) {
 		s = utf8_tocstr(pr->buffer);

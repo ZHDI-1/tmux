@@ -277,6 +277,14 @@ struct stg_pane {
 	int			 searchregex;
 };
 
+/* Ancillary OSC 7501 pane program status entry. */
+struct stg_program_status {
+	u_int			 pane_id;
+	char			*state;
+	char			*name;
+	char			*message;
+};
+
 /* Ancillary OSC 66 sized text block entry. */
 struct stg_osc66_block {
 	u_int			 term_id;
@@ -409,11 +417,12 @@ struct restart_staging {
 	struct stg_pane			*panes;
 	size_t				 pane_count;
 
-	/* Ancillary: OSC 66 & Images */
+	/* Ancillary: OSC 66, Images & OSC 7501 Program Status */
 	int				 has_os66;
 	int				 has_imgd;
 	int				 has_imgp;
 	int				 has_kity;
+	int				 has_prgs;
 	struct stg_osc66_block		*osc66_blocks;
 	size_t				 osc66_count;
 	struct stg_image_data		*images;
@@ -422,6 +431,11 @@ struct restart_staging {
 	size_t				 img_placement_count;
 	struct stg_kitty_map		*kitty_maps;
 	size_t				 kitty_map_count;
+	struct stg_program_status	*prgs;
+	size_t				 prgs_count;
+
+	/* Cumulative hyperlink replay demand checked during preflight validation. */
+	uint64_t			 replay_link_demand;
 };
 
 /* Staging lifecycle & lookup helpers. */
@@ -431,6 +445,8 @@ struct stg_term		*restart_staging_find_term(struct restart_staging *,
 			     u_int);
 struct stg_window	*restart_staging_find_window(struct restart_staging *,
 			     u_int);
+void			 restart_staging_account_link(struct restart_staging *,
+			     struct stg_term *, const char *, const char *);
 int			 restart_staging_validate(struct restart_staging *,
 			     struct restart_activation *, int, char **);
 int			 restart_staging_publish(struct restart_staging *,
@@ -448,8 +464,10 @@ void	 restart_codec_grid_register(void);
 void	 restart_codec_input_register(void);
 void	 restart_codec_osc66_register(void);
 void	 restart_codec_images_register(void);
+void	 restart_codec_prgs_register(void);
 void	 restart_apply_osc66(struct restart_staging *);
 void	 restart_apply_images(struct restart_staging *);
+void	 restart_apply_program_status(struct restart_staging *);
 
 /* Coordinator API (server-restart.c). */
 int	 server_restart_restore(struct restart_activation *, char **);
@@ -561,8 +579,15 @@ int	 hyperlinks_get_entry(struct hyperlinks *, u_int, const char **,
 int	 input_checkpoint_encode(struct input_ctx *, u_char **, size_t *);
 int	 input_checkpoint_decode(struct input_ctx *, const u_char *, size_t,
 	     size_t *, char **);
+void	 input_checkpoint_links(const struct input_ctx *, u_int *, u_int *);
+void	 input_checkpoint_visit_blob_links(const u_char *, size_t,
+	     void (*)(const char *, const char *, void *), void *);
+void	 style_visit_links(const char *, void (*)(const char *, void *),
+	     void *);
 void	 input_export_queued_replies(struct input_ctx *, u_char **, size_t *);
 size_t	 text_sizing_checkpoint_count(const struct grid *);
+void	 text_sizing_checkpoint_visit_links(const struct grid *,
+	     void (*)(u_int, void *), void *);
 int	 text_sizing_checkpoint_encode_grid(struct ckpt_writer *, u_int,
 	     uint8_t, const struct grid *, struct hyperlinks *, char **);
 void	 text_sizing_checkpoint_restore_block(struct grid *, u_int, u_int,

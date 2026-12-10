@@ -1,4 +1,4 @@
-/* $OpenBSD: layout-set.c,v 1.40 2026/07/13 09:42:12 nicm Exp $ */
+/* $OpenBSD: layout-set.c,v 1.43 2026/11/24 22:05:40 nicm Exp $ */
 
 /*
  * Copyright (c) 2009 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -618,7 +618,7 @@ layout_set_tiled(struct window *w)
 	struct window_pane	*wp;
 	struct layout_cell	*lcroot, *lcrow, *lcchild;
 	u_int			 n, width, height, used, sx, sy;
-	u_int			 i, j, columns, rows, max_columns;
+	u_int			 i, j, columns, rows, min_columns, max_columns;
 
 	layout_print_cell(w->layout_root, __func__, 1);
 
@@ -627,13 +627,20 @@ layout_set_tiled(struct window *w)
 	if (n <= 1)
 		return;
 
-	/* Get maximum columns from window option. */
+	/* Get column limits from window option. */
+	min_columns = options_get_number(oo, "tiled-layout-min-columns");
 	max_columns = options_get_number(oo, "tiled-layout-max-columns");
+
+	/* Ensure that min-columns =< max-columns */
+	if (max_columns > 0 && min_columns > max_columns)
+		min_columns = max_columns;
 
 	/* How many rows and columns are wanted? */
 	rows = columns = 1;
 	while (rows * columns < n) {
-		rows++;
+		if (columns >= min_columns)
+			rows++;
+
 		if (rows * columns < n &&
 		    (max_columns == 0 || columns < max_columns))
 			columns++;

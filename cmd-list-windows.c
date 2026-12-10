@@ -1,4 +1,4 @@
-/* $OpenBSD: cmd-list-windows.c,v 1.52 2026/10/09 13:12:14 nicm Exp $ */
+/* $OpenBSD: cmd-list-windows.c,v 1.54 2026/11/21 12:52:38 nicm Exp $ */
 
 /*
  * Copyright (c) 2007 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -112,6 +112,7 @@ cmd_list_windows_exec(struct cmd *self, struct cmdq_item *item)
 
 		format_free(ft);
 	}
+	free(l);
 
 	return (CMD_RETURN_NORMAL);
 }

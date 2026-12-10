@@ -61,6 +61,19 @@ encode_inpt(struct ckpt_writer *w, __unused const struct restart_encode_ctx *ctx
 	return (0);
 }
 
+struct inpt_link_probe_ctx {
+	struct restart_staging	*st;
+	struct stg_term		*term;
+};
+
+static void
+decode_inpt_link_cb(const char *id, const char *uri, void *arg)
+{
+	struct inpt_link_probe_ctx *pc = arg;
+
+	restart_staging_account_link(pc->st, pc->term, id, uri);
+}
+
 static int
 decode_inpt(struct ckpt_reader *r, __unused uint16_t ver,
     struct restart_staging *st, int validate_only, char **cause)
@@ -111,6 +124,10 @@ decode_inpt(struct ckpt_reader *r, __unused uint16_t ver,
 		}
 		t->has_inpt = 1;
 		if (validate_only) {
+			struct inpt_link_probe_ctx pc = { st, t };
+
+			input_checkpoint_visit_blob_links(blob, blen,
+			    decode_inpt_link_cb, &pc);
 			free(blob);
 		} else {
 			free(t->input_blob);
@@ -207,8 +224,7 @@ decode_os66(struct ckpt_reader *r, __unused uint16_t ver,
 		    ckpt_get_u8(r, &b->meta.v, cause) != 0 ||
 		    ckpt_get_u8(r, &b->meta.h, cause) != 0 ||
 		    restart_get_grid_cell(r, &b->style,
-		    validate_only ? NULL : &b->style_link_id,
-		    validate_only ? NULL : &b->style_link_uri, cause) != 0)
+		    &b->style_link_id, &b->style_link_uri, cause) != 0)
 			return (-1);
 		if (validate_only) {
 			if (ckpt_skip_blob(r, &tlen, 65536, cause) != 0)
@@ -677,6 +693,111 @@ restart_apply_images(__unused struct restart_staging *st)
 }
 #endif
 
+/* ---- PRGS (ANCILLARY): OSC 7501 pane program status ---- */
+
+static int
+prgs_valid_state(const char *s)
+{
+	return (s != NULL && (strcmp(s, "idle") == 0 ||
+	    strcmp(s, "working") == 0 || strcmp(s, "done") == 0 ||
+	    strcmp(s, "blocked") == 0 || strcmp(s, "error") == 0));
+}
+
+static int
+encode_prgs(struct ckpt_writer *w,
+    __unused const struct restart_encode_ctx *ectx, char **cause)
+{
+	struct window		*wptr;
+	struct window_pane	*wp;
+	uint32_t		 count = 0;
+
+	RB_FOREACH(wptr, windows, &windows) {
+		TAILQ_FOREACH(wp, &wptr->panes, entry) {
+			if (wp->program_state != NULL)
+				count++;
+		}
+	}
+	if (ckpt_put_u32(w, count, cause) != 0)
+		return (-1);
+	RB_FOREACH(wptr, windows, &windows) {
+		TAILQ_FOREACH(wp, &wptr->panes, entry) {
+			if (wp->program_state == NULL)
+				continue;
+			if (ckpt_put_u32(w, wp->id, cause) != 0 ||
+			    ckpt_put_str(w, wp->program_state, cause) != 0 ||
+			    ckpt_put_optstr(w, wp->program_name, cause) != 0 ||
+			    ckpt_put_optstr(w, wp->program_message, cause) != 0)
+				return (-1);
+		}
+	}
+	return (0);
+}
+
+static int
+decode_prgs(struct ckpt_reader *r, __unused uint16_t version,
+    struct restart_staging *st, __unused int validate_only, char **cause)
+{
+	uint32_t	count, i;
+
+	if (st->has_prgs) {
+		xasprintf(cause, "duplicate PRGS section");
+		return (-1);
+	}
+	if (ckpt_get_u32(r, &count, cause) != 0)
+		return (-1);
+	if (count > 65536) {
+		xasprintf(cause, "PRGS count %u exceeds limit", count);
+		return (-1);
+	}
+	if (count != 0) {
+		if (ckpt_reader_charge_alloc(r,
+		    (size_t)count * sizeof *st->prgs, cause) != 0)
+			return (-1);
+		st->prgs = xcalloc(count, sizeof *st->prgs);
+	}
+	for (i = 0; i < count; i++) {
+		struct stg_program_status	*ps = &st->prgs[i];
+		uint32_t			 pid;
+
+		if (ckpt_get_u32(r, &pid, cause) != 0 ||
+		    ckpt_get_str(r, &ps->state, 32, cause) != 0 ||
+		    ckpt_get_optstr(r, &ps->name, 256, cause) != 0 ||
+		    ckpt_get_optstr(r, &ps->message, 4096, cause) != 0) {
+			st->prgs_count = i + 1;
+			return (-1);
+		}
+		ps->pane_id = pid;
+		st->prgs_count = i + 1;
+		if (!prgs_valid_state(ps->state)) {
+			xasprintf(cause, "PRGS pane %u has invalid state", pid);
+			return (-1);
+		}
+	}
+	st->has_prgs = 1;
+	return (0);
+}
+
+void
+restart_apply_program_status(struct restart_staging *st)
+{
+	size_t	i;
+
+	for (i = 0; i < st->prgs_count; i++) {
+		struct stg_program_status	*ps = &st->prgs[i];
+		struct window_pane		*wp;
+
+		wp = window_pane_find_by_id(ps->pane_id);
+		if (wp == NULL || !prgs_valid_state(ps->state))
+			continue;
+		window_pane_clear_program_status(wp, 0);
+		wp->program_state = xstrdup(ps->state);
+		if (ps->name != NULL)
+			wp->program_name = xstrdup(ps->name);
+		if (ps->message != NULL)
+			wp->program_message = xstrdup(ps->message);
+	}
+}
+
 static const struct restart_section_ops sec_inpt = {
 	.fourcc = "INPT", .schema_version = 1, .min_version = 1,
 	.flags = CKPT_CHUNK_CRITICAL, .encode_order = 110,
@@ -686,6 +807,11 @@ static const struct restart_section_ops sec_os66 = {
 	.fourcc = "OS66", .schema_version = 1, .min_version = 1,
 	.flags = CKPT_CHUNK_ANCILLARY, .encode_order = 130,
 	.encode = encode_os66, .decode = decode_os66
+};
+static const struct restart_section_ops sec_prgs = {
+	.fourcc = "PRGS", .schema_version = 1, .min_version = 1,
+	.flags = CKPT_CHUNK_ANCILLARY, .encode_order = 170,
+	.encode = encode_prgs, .decode = decode_prgs
 };
 
 void
@@ -708,4 +834,10 @@ restart_codec_images_register(void)
 	restart_register_section(&sec_imgp);
 	restart_register_section(&sec_kity);
 #endif
+}
+
+void
+restart_codec_prgs_register(void)
+{
+	restart_register_section(&sec_prgs);
 }

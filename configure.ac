@@ -1,6 +1,6 @@
 # configure.ac
 
-AC_INIT([tmux], [next-3.9-alpha1-io256])
+AC_INIT([tmux], [next-3.9-alpha1.v5])
 AC_PREREQ([2.60])
 
 AC_CONFIG_AUX_DIR(etc)
@@ -122,6 +122,18 @@ AC_ARG_WITH(
 AM_CONDITIONAL(HAVE_TMUX_SOCK, [test "x$TMUX_SOCK" != x])
 AC_SUBST(TMUX_SOCK)
 
+# Allow overriding the short git commit hash appended to TMUX_VERSION.
+AC_ARG_WITH(
+	build-commit,
+	AS_HELP_STRING(--with-build-commit=HASH, override git commit hash in version),
+	[case "x$withval" in
+		xyes|xno) TMUX_DEFAULT_COMMIT= ;;
+		*) TMUX_DEFAULT_COMMIT=$withval ;;
+	esac],
+	[TMUX_DEFAULT_COMMIT=]
+)
+AC_SUBST(TMUX_DEFAULT_COMMIT)
+
 # Do we need fuzzers?
 AM_CONDITIONAL(NEED_FUZZING, test "x$enable_fuzzing" = xyes)
 
@@ -154,6 +166,8 @@ AC_CHECK_HEADERS([ \
 	pty.h \
 	stdint.h \
 	sys/dir.h \
+	sys/epoll.h \
+	sys/eventfd.h \
 	sys/ndir.h \
 	sys/tree.h \
 	ucred.h \
@@ -175,6 +189,8 @@ AC_CHECK_FUNCS([ \
 	flock \
 	posix_spawn_file_actions_addchdir_np \
 	posix_spawn_file_actions_addclosefrom_np \
+	epoll_create1 \
+	eventfd \
 	prctl \
 	proc_pidinfo \
 	getpeerucred \
@@ -592,8 +608,8 @@ if test "x$enable_images" = xyes; then
 					LIBS="-lz $LIBS"
 					AC_DEFINE(HAVE_LIBZ)
 					libz_version=on
-				])
-			])
+				], [AC_MSG_ERROR("libz not found")])
+			], [AC_MSG_ERROR("zlib.h not found")])
 		]
 	)
 	PKG_CHECK_MODULES(
@@ -1201,6 +1217,25 @@ fi
 AC_MSG_CHECKING(lock-command)
 AC_MSG_RESULT($DEFAULT_LOCK_CMD)
 AC_SUBST(DEFAULT_LOCK_CMD)
+
+# Check for LTO support.
+lto=no
+if test "x$enable_optimizations" = xyes &&
+   test "x$enable_debug" != xyes &&
+   test "x$GCC" = xyes &&
+   test "x$enable_fuzzing" != xyes; then
+	AC_MSG_CHECKING([for LTO support])
+	lto_cflags="$CFLAGS"
+	for lto_flag in -flto=auto -flto; do
+		CFLAGS="$lto_flag -Werror $lto_cflags"
+		AC_LINK_IFELSE([AC_LANG_PROGRAM([], [])], [lto=$lto_flag])
+		test "x$lto" != xno && break
+	done
+	CFLAGS="$lto_cflags"
+	AC_MSG_RESULT([$lto])
+fi
+AM_CONDITIONAL(IS_LTO, test "x$lto" != xno)
+AM_CONDITIONAL(IS_LTO_AUTO, test "x$lto" = x-flto=auto)
 
 # Print a summary.
 AC_MSG_NOTICE([])

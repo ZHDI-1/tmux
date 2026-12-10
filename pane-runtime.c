@@ -1,8 +1,11 @@
 /* $OpenBSD$ */
 
 /*
- * Default v1 Thread Orchestrator adapter implementing struct pane_runtime_ops
- * over pane-io.c + pane-worker.c + server_trim_thread.
+ * M:N PaneActor v2 Thread Orchestrator adapter implementing
+ * struct pane_runtime_ops over pane-actor.c + server_trim_thread.
+ *
+ * Preserves 100% V1 Live Upgrade wire compatibility (bidirectional
+ * pane-io-v1 <-> pane-actor-v2 live upgrade with zero checkpoint format changes).
  */
 
 #include <sys/types.h>
@@ -22,7 +25,7 @@
 struct pane_runtime_saved {
 	struct window_pane	*wp;
 	short			 ev_enabled;
-	int			 had_io;
+	int			 had_actor;
 };
 
 struct pane_runtime_quiesce_ctx {
@@ -53,17 +56,16 @@ pane_pending_io_append(u_char **buf, size_t *len, const void *src, size_t n)
 	*len += n;
 }
 
-static void	 pane_runtime_v1_resume_all(struct pane_runtime_quiesce_ctx *);
+static void	 pane_runtime_v2_resume_all(struct pane_runtime_quiesce_ctx *);
 
 static u_int
-pane_runtime_v1_active_bg_threads(void)
+pane_runtime_v2_active_bg_threads(void)
 {
-	return (pane_io_active_threads() + pane_worker_active_threads() +
-	    server_reclaim_active_threads());
+	return (pane_actor_active_threads() + server_reclaim_active_threads());
 }
 
 static int
-pane_runtime_v1_quiesce_all(struct pane_runtime_quiesce_ctx **out, char **cause)
+pane_runtime_v2_quiesce_all(struct pane_runtime_quiesce_ctx **out, char **cause)
 {
 	struct pane_runtime_quiesce_ctx	*ctx;
 	struct window			*w;
@@ -84,37 +86,38 @@ pane_runtime_v1_quiesce_all(struct pane_runtime_quiesce_ctx **out, char **cause)
 	ctx->count = count;
 
 	/*
-	 * Disable pane bufferevents (both EV_READ and EV_WRITE so queued
-	 * output bytes cannot drain mid-checkpoint) and stop every reader +
-	 * worker thread cleanly.
+	 * 1. Disable pane bufferevents (EV_READ|EV_WRITE so queued outbound
+	 * bytes cannot drain mid-checkpoint) and pull every actor's
+	 * authoritative screen + ictx back to canonical wp->base / wp->ictx.
 	 */
 	RB_FOREACH(w, windows, &windows) {
 		TAILQ_FOREACH(wp, &w->panes, entry) {
 			ctx->panes[idx].wp = wp;
-			ctx->panes[idx].had_io = (wp->io != NULL);
+			ctx->panes[idx].had_actor = (wp->actor != NULL);
 			if (wp->event != NULL) {
 				ctx->panes[idx].ev_enabled =
 				    bufferevent_get_enabled(wp->event);
 				bufferevent_disable(wp->event,
 				    EV_READ|EV_WRITE);
 			}
-			pane_io_quiesce_pane(wp);
+			pane_actor_quiesce_pane(wp);
+			screen_write_stop_sync(wp);
 			idx++;
 		}
 	}
 
 	/*
-	 * Wait for any previously detached workers (from panes closed just
-	 * before restart) and any background trim thread to finish completely.
+	 * 2. Stop & pthread_join epoll + V visible + M background worker
+	 * threads and server_trim_thread, draining all TLS retired rows/xpool.
 	 */
-	pane_worker_wait_all_zero();
+	pane_actor_quiesce_pool();
 	server_reclaim_quiesce();
 
-	bg = pane_runtime_v1_active_bg_threads();
+	bg = pane_runtime_v2_active_bg_threads();
 	if (bg != 0) {
 		xasprintf(cause, "runtime quiesce left %u background thread(s)",
 		    bg);
-		pane_runtime_v1_resume_all(ctx);
+		pane_runtime_v2_resume_all(ctx);
 		return (-1);
 	}
 
@@ -124,8 +127,6 @@ pane_runtime_v1_quiesce_all(struct pane_runtime_quiesce_ctx **out, char **cause)
 
 /*
  * Non-destructively copy all bytes from an evbuffer via evbuffer_peek().
- * Unlike evbuffer_copyout(), evbuffer_peek() succeeds even when libevent has
- * frozen the front of a socket bufferevent's output buffer.
  */
 static int
 evbuffer_copy_all(struct evbuffer *evb, u_char **dst, size_t *dst_len,
@@ -183,7 +184,7 @@ evbuffer_copy_all(struct evbuffer *evb, u_char **dst, size_t *dst_len,
 }
 
 static int
-pane_runtime_v1_export_pending_io(struct window_pane *wp,
+pane_runtime_v2_export_pending_io(struct window_pane *wp,
     struct pane_pending_io *out, char **cause)
 {
 	void	*data;
@@ -199,7 +200,7 @@ pane_runtime_v1_export_pending_io(struct window_pane *wp,
 			    data, n);
 	}
 
-	/* 2. Bufferevent input bytes (when TMUX_IO_MODE=off). */
+	/* 2. Bufferevent input bytes (Main fallback mode). */
 	if (wp->event != NULL &&
 	    evbuffer_copy_all(wp->event->input, &out->in_data, &out->in_len,
 	    cause) != 0) {
@@ -207,9 +208,9 @@ pane_runtime_v1_export_pending_io(struct window_pane *wp,
 		return (-1);
 	}
 
-	/* 3. Unparsed bytes and pending EOF inside pane_io slots/ring. */
-	if (wp->io != NULL)
-		pane_io_export_pending(wp, out);
+	/* 3. Unparsed tail bytes and pending EOF inside pane_actor. */
+	if (wp->actor != NULL)
+		pane_actor_export_pending(wp, out);
 
 	/*
 	 * 4. Pending outbound writes queued toward the PTY master, followed by
@@ -229,12 +230,13 @@ pane_runtime_v1_export_pending_io(struct window_pane *wp,
 }
 
 static void
-pane_runtime_v1_resume_all(struct pane_runtime_quiesce_ctx *ctx)
+pane_runtime_v2_resume_all(struct pane_runtime_quiesce_ctx *ctx)
 {
 	size_t				 i;
 	struct pane_runtime_saved	*sp;
 
 	server_reclaim_resume();
+	pane_actor_resume_pool();
 	if (ctx == NULL)
 		return;
 
@@ -242,27 +244,23 @@ pane_runtime_v1_resume_all(struct pane_runtime_quiesce_ctx *ctx)
 		sp = &ctx->panes[i];
 		if (sp->wp->event != NULL && sp->ev_enabled != 0)
 			bufferevent_enable(sp->wp->event, sp->ev_enabled);
-		if (sp->had_io && sp->wp->io != NULL)
-			pane_io_resume_pane(sp->wp);
+		if (sp->had_actor && sp->wp->actor != NULL)
+			pane_actor_resume_pane(sp->wp);
 	}
+	pane_actor_refresh_visibility();
 
 	free(ctx->panes);
 	free(ctx);
 }
 
 static void
-pane_runtime_v1_prepare_exec_fds(struct pane_runtime_quiesce_ctx *ctx)
+pane_runtime_v2_prepare_exec_fds(__unused struct pane_runtime_quiesce_ctx *ctx)
 {
-	size_t	i;
-
-	if (ctx == NULL)
-		return;
-	for (i = 0; i < ctx->count; i++)
-		pane_io_verify_cloexec(ctx->panes[i].wp);
+	pane_actor_verify_cloexec();
 }
 
 static void
-pane_runtime_v1_quiesce_ctx_free(struct pane_runtime_quiesce_ctx *ctx)
+pane_runtime_v2_quiesce_ctx_free(struct pane_runtime_quiesce_ctx *ctx)
 {
 	if (ctx == NULL)
 		return;
@@ -271,7 +269,7 @@ pane_runtime_v1_quiesce_ctx_free(struct pane_runtime_quiesce_ctx *ctx)
 }
 
 static int
-pane_runtime_v1_attach_restored_pane(struct window_pane *wp,
+pane_runtime_v2_attach_restored_pane(struct window_pane *wp,
     const struct pane_pending_io *pending, char **cause)
 {
 	struct winsize	cur_ws, want_ws;
@@ -281,12 +279,12 @@ pane_runtime_v1_attach_restored_pane(struct window_pane *wp,
 
 	/*
 	 * Build wp->input and wp->event while preserving the already-restored
-	 * wp->ictx. Do not enable EV_READ or start pane_io yet!
+	 * wp->ictx. Do not enable EV_READ or start pane_actor yet!
 	 */
 	window_pane_attach_restored_io(wp);
 
 	/*
-	 * Strict ordering:
+	 * Strict Exact-Once ordering:
 	 * 1. Re-queue older outbound PTY write bytes FIRST so any query reply
 	 *    emitted while replaying pending input queues AFTER prior user I/O.
 	 */
@@ -334,27 +332,27 @@ pane_runtime_v1_attach_restored_pane(struct window_pane *wp,
 		return (0);
 	}
 
-	/* 4. Attach the new binary's reader/worker orchestrator. */
-	if (pane_io_start(wp))
+	/* 4. Attach pane to the pane-actor-v2 dual-pool orchestrator. */
+	if (pane_actor_start(wp))
 		bufferevent_enable(wp->event, EV_WRITE);
 	else
 		bufferevent_enable(wp->event, EV_READ|EV_WRITE);
 	return (0);
 }
 
-static const struct pane_runtime_ops pane_runtime_v1_ops = {
-	.name = "pane-io-v1",
-	.quiesce_all = pane_runtime_v1_quiesce_all,
-	.export_pending_io = pane_runtime_v1_export_pending_io,
-	.resume_all = pane_runtime_v1_resume_all,
-	.prepare_exec_fds = pane_runtime_v1_prepare_exec_fds,
-	.quiesce_ctx_free = pane_runtime_v1_quiesce_ctx_free,
-	.attach_restored_pane = pane_runtime_v1_attach_restored_pane,
-	.active_bg_threads = pane_runtime_v1_active_bg_threads,
+static const struct pane_runtime_ops pane_runtime_v2_ops = {
+	.name = "pane-actor-v2",
+	.quiesce_all = pane_runtime_v2_quiesce_all,
+	.export_pending_io = pane_runtime_v2_export_pending_io,
+	.resume_all = pane_runtime_v2_resume_all,
+	.prepare_exec_fds = pane_runtime_v2_prepare_exec_fds,
+	.quiesce_ctx_free = pane_runtime_v2_quiesce_ctx_free,
+	.attach_restored_pane = pane_runtime_v2_attach_restored_pane,
+	.active_bg_threads = pane_runtime_v2_active_bg_threads,
 };
 
 const struct pane_runtime_ops *
 pane_runtime_get_ops(void)
 {
-	return (&pane_runtime_v1_ops);
+	return (&pane_runtime_v2_ops);
 }

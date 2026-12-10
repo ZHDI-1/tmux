@@ -1,4 +1,4 @@
-/* $OpenBSD: cmd.c,v 1.190 2026/10/16 07:59:06 nicm Exp $ */
+/* $OpenBSD: cmd.c,v 1.191 2026/12/04 10:38:54 nicm Exp $ */
 
 /*
  * Copyright (c) 2007 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -286,6 +286,8 @@ cmd_pack_argv(int argc, char **argv, char *buf, size_t len)
 
 	if (argc == 0)
 		return (0);
+	if (len == 0)
+		return (-1);
 	cmd_log_argv(argc, argv, "%s", __func__);
 
 	*buf = '\0';
@@ -309,7 +311,7 @@ cmd_unpack_argv(char *buf, size_t len, int argc, char ***argv)
 
 	if (argc == 0)
 		return (0);
-	if (argc < 0 || argc > 1000)
+	if (argc < 0 || argc > 1000 || len == 0)
 		return (-1);
 	*argv = xcalloc(argc, sizeof **argv);
 

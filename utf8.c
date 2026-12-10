@@ -1,4 +1,4 @@
-/* $OpenBSD: utf8.c,v 1.77 2026/10/27 15:36:33 nicm Exp $ */
+/* $OpenBSD: utf8.c,v 1.83 2026/12/07 12:05:41 nicm Exp $ */
 
 /*
  * Copyright (c) 2008 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -87,8 +87,6 @@ static struct utf8_width_item utf8_default_width_cache[] = {
 	{ .wc = 0x1F3C4, .width = 2 },
 	{ .wc = 0x1F3C7, .width = 2 },
 	{ .wc = 0x1F3CA, .width = 2 },
-	{ .wc = 0x1F3CB, .width = 2 },
-	{ .wc = 0x1F3CC, .width = 2 },
 	{ .wc = 0x1F3FB, .width = 2 },
 	{ .wc = 0x1F3FC, .width = 2 },
 	{ .wc = 0x1F3FD, .width = 2 },
@@ -111,10 +109,12 @@ static struct utf8_width_item utf8_default_width_cache[] = {
 	{ .wc = 0x1F467, .width = 2 },
 	{ .wc = 0x1F468, .width = 2 },
 	{ .wc = 0x1F469, .width = 2 },
+	{ .wc = 0x1F46A, .width = 2 },
 	{ .wc = 0x1F46B, .width = 2 },
 	{ .wc = 0x1F46C, .width = 2 },
 	{ .wc = 0x1F46D, .width = 2 },
 	{ .wc = 0x1F46E, .width = 2 },
+	{ .wc = 0x1F46F, .width = 2 },
 	{ .wc = 0x1F470, .width = 2 },
 	{ .wc = 0x1F471, .width = 2 },
 	{ .wc = 0x1F472, .width = 2 },
@@ -134,10 +134,7 @@ static struct utf8_width_item utf8_default_width_cache[] = {
 	{ .wc = 0x1F48F, .width = 2 },
 	{ .wc = 0x1F491, .width = 2 },
 	{ .wc = 0x1F4AA, .width = 2 },
-	{ .wc = 0x1F574, .width = 2 },
-	{ .wc = 0x1F575, .width = 2 },
 	{ .wc = 0x1F57A, .width = 2 },
-	{ .wc = 0x1F590, .width = 2 },
 	{ .wc = 0x1F595, .width = 2 },
 	{ .wc = 0x1F596, .width = 2 },
 	{ .wc = 0x1F645, .width = 2 },
@@ -175,6 +172,7 @@ static struct utf8_width_item utf8_default_width_cache[] = {
 	{ .wc = 0x1F937, .width = 2 },
 	{ .wc = 0x1F938, .width = 2 },
 	{ .wc = 0x1F939, .width = 2 },
+	{ .wc = 0x1F93C, .width = 2 },
 	{ .wc = 0x1F93D, .width = 2 },
 	{ .wc = 0x1F93E, .width = 2 },
 	{ .wc = 0x1F977, .width = 2 },
@@ -210,7 +208,9 @@ static struct utf8_width_item utf8_default_width_cache[] = {
 	{ .wc = 0x1FAF5, .width = 2 },
 	{ .wc = 0x1FAF6, .width = 2 },
 	{ .wc = 0x1FAF7, .width = 2 },
-	{ .wc = 0x1FAF8, .width = 2 }
+	{ .wc = 0x1FAF8, .width = 2 },
+	{ .wc = 0x1FAF9, .width = 2 },
+	{ .wc = 0x1FAFA, .width = 2 }
 };
 
 struct utf8_item {
@@ -582,6 +582,20 @@ utf8_to_data(utf8_char uc, struct utf8_data *ud)
 
 	log_debug("%s: %08x -> (%d %d %.*s)", __func__, uc, ud->width, ud->size,
 	    (int)ud->size, ud->data);
+}
+
+static int global_vs_always_wide;
+
+int
+utf8_variation_selector_always_wide(void)
+{
+	return (__atomic_load_n(&global_vs_always_wide, __ATOMIC_RELAXED));
+}
+
+void
+utf8_set_variation_selector_always_wide(int on)
+{
+	__atomic_store_n(&global_vs_always_wide, on ? 1 : 0, __ATOMIC_RELAXED);
 }
 
 /* Get UTF-8 character from a single ASCII character. */
@@ -1119,12 +1133,12 @@ utf8_strwidth(const struct utf8_data *s, ssize_t n)
 struct utf8_data *
 utf8_fromcstr(const char *src)
 {
-	struct utf8_data	*dst = NULL;
+	struct utf8_data	*dst;
 	size_t			 n = 0;
 	enum utf8_state		 more;
 
+	dst = xreallocarray(NULL, strlen(src) + 1, sizeof *dst);
 	while (*src != '\0') {
-		dst = xreallocarray(dst, n + 1, sizeof *dst);
 		if ((more = utf8_open(&dst[n], *src)) == UTF8_MORE) {
 			while (*++src != '\0' && more == UTF8_MORE)
 				more = utf8_append(&dst[n], *src);
@@ -1138,7 +1152,6 @@ utf8_fromcstr(const char *src)
 		n++;
 		src++;
 	}
-	dst = xreallocarray(dst, n + 1, sizeof *dst);
 	dst[n].size = 0;
 	return (dst);
 }

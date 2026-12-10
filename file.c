@@ -1,4 +1,4 @@
-/* $OpenBSD: file.c,v 1.22 2026/08/17 07:56:56 nicm Exp $ */
+/* $OpenBSD: file.c,v 1.24 2026/11/23 11:58:10 nicm Exp $ */
 
 /*
  * Copyright (c) 2019 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -156,11 +156,9 @@ static void
 file_fire_done_cb(__unused int fd, __unused short events, void *arg)
 {
 	struct client_file	*cf = arg;
-	struct client		*c = cf->c;
 
-	if (cf->cb != NULL &&
-	    (cf->closed || c == NULL || (~c->flags & CLIENT_DEAD)))
-		cf->cb(c, cf->path, cf->error, 1, cf->buffer, cf->data);
+	if (cf->cb != NULL)
+		cf->cb(cf->c, cf->path, cf->error, 1, cf->buffer, cf->data);
 	file_free(cf);
 }
 
@@ -168,6 +166,9 @@ file_fire_done_cb(__unused int fd, __unused short events, void *arg)
 void
 file_fire_done(struct client_file *cf)
 {
+	if (cf->done)
+		return;
+	cf->done = 1;
 	event_once(-1, EV_TIMEOUT, file_fire_done_cb, cf, NULL);
 }
 
@@ -451,9 +452,12 @@ file_cancel(struct client_file *cf)
 
 	log_debug("read cancel file %d", cf->stream);
 
-	if (cf->closed)
+	if (cf->closed || cf->done)
 		return;
 	cf->closed = 1;
+	if (cf->c != NULL &&
+	    ((cf->c->flags & CLIENT_DEAD) || cf->c->peer == NULL))
+		return;
 
 	msg.stream = cf->stream;
 	proc_send(cf->peer, MSG_READ_CANCEL, -1, &msg, sizeof msg);
@@ -718,7 +722,10 @@ file_read_error_callback(__unused struct bufferevent *bev, short what,
 
 	bufferevent_free(cf->event);
 	close(cf->fd);
-	RB_REMOVE(client_files, cf->tree, cf);
+	if (cf->tree != NULL) {
+		RB_REMOVE(client_files, cf->tree, cf);
+		cf->tree = NULL;
+	}
 	file_free(cf);
 }
 
@@ -754,6 +761,9 @@ file_read_callback(__unused struct bufferevent *bev, void *arg)
 	free(msg);
 }
 
+/* Has stdin been given to a read and closed? */
+static int file_stdin_closed;
+
 /* Handle a file read open message (client). */
 void
 file_read_open(struct client_files *files, struct tmuxpeer *peer,
@@ -764,7 +774,7 @@ file_read_open(struct client_files *files, struct tmuxpeer *peer,
 	size_t			 msglen = imsg->hdr.len - IMSG_HEADER_SIZE;
 	const char		*path;
 	struct msg_read_done	 reply;
-	struct client_file	 find, *cf;
+	struct client_file	 find, *cf = NULL;
 	const int		 flags = O_NONBLOCK|O_RDONLY;
 	int			 error;
 
@@ -791,12 +801,14 @@ file_read_open(struct client_files *files, struct tmuxpeer *peer,
 	if (msg->fd == -1)
 		cf->fd = open(path, flags);
 	else if (allow_streams) {
-		if (msg->fd != STDIN_FILENO)
+		if (msg->fd != STDIN_FILENO || file_stdin_closed)
 			errno = EBADF;
 		else {
 			cf->fd = dup(msg->fd);
-			if (close_received)
+			if (close_received) {
 				close(msg->fd); /* can only be used once */
+				file_stdin_closed = 1;
+			}
 		}
 	} else
 		errno = EBADF;
@@ -813,6 +825,8 @@ file_read_open(struct client_files *files, struct tmuxpeer *peer,
 	return;
 
 reply:
+	if (cf != NULL)
+		file_free(cf);
 	reply.stream = msg->stream;
 	reply.error = error;
 	proc_send(peer, MSG_READ_DONE, -1, &reply, sizeof reply);
@@ -830,7 +844,7 @@ file_read_cancel(struct client_files *files, struct imsg *imsg)
 		fatalx("bad MSG_READ_CANCEL size");
 	find.stream = msg->stream;
 	if ((cf = RB_FIND(client_files, files, &find)) == NULL)
-		fatalx("unknown stream number");
+		return;
 	log_debug("cancel file %d", cf->stream);
 
 	file_read_error_callback(NULL, 0, cf);
@@ -847,7 +861,8 @@ file_write_ready(struct client_files *files, struct imsg *imsg)
 	if (msglen != sizeof *msg)
 		return (-1);
 	find.stream = msg->stream;
-	if ((cf = RB_FIND(client_files, files, &find)) == NULL)
+	cf = RB_FIND(client_files, files, &find);
+	if (cf == NULL || cf->done)
 		return (0);
 	if (msg->error != 0) {
 		cf->error = msg->error;
@@ -868,7 +883,8 @@ file_write_done(struct client_files *files, struct imsg *imsg)
 	if (msglen != sizeof *msg)
 		return (-1);
 	find.stream = msg->stream;
-	if ((cf = RB_FIND(client_files, files, &find)) == NULL)
+	cf = RB_FIND(client_files, files, &find);
+	if (cf == NULL || cf->done)
 		return (0);
 	if (cf->c == NULL || (~cf->c->flags & CLIENT_WRITE_ACK))
 		return (0);
@@ -892,7 +908,8 @@ file_read_data(struct client_files *files, struct imsg *imsg)
 	if (msglen < sizeof *msg)
 		return (-1);
 	find.stream = msg->stream;
-	if ((cf = RB_FIND(client_files, files, &find)) == NULL)
+	cf = RB_FIND(client_files, files, &find);
+	if (cf == NULL || cf->done)
 		return (0);
 
 	log_debug("file %d read %zu bytes", cf->stream, bsize);
@@ -917,7 +934,8 @@ file_read_done(struct client_files *files, struct imsg *imsg)
 	if (msglen != sizeof *msg)
 		return (-1);
 	find.stream = msg->stream;
-	if ((cf = RB_FIND(client_files, files, &find)) == NULL)
+	cf = RB_FIND(client_files, files, &find);
+	if (cf == NULL || cf->done)
 		return (0);
 
 	log_debug("file %d read done", cf->stream);

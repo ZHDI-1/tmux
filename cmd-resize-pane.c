@@ -1,4 +1,4 @@
-/* $OpenBSD: cmd-resize-pane.c,v 1.72 2026/10/16 07:59:06 nicm Exp $ */
+/* $OpenBSD: cmd-resize-pane.c,v 1.75 2026/12/02 14:34:09 nicm Exp $ */
 
 /*
  * Copyright (c) 2009 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -72,12 +72,14 @@ cmd_resize_pane_exec(struct cmd *self, struct cmdq_item *item)
 	if (args_has(args, 'T')) {
 		if (!TAILQ_EMPTY(&wp->modes))
 			return (CMD_RETURN_NORMAL);
+		pane_actor_invalidate(wp);
+		gd = wp->base.grid;
 		adjust = screen_size_y(&wp->base) - 1 - wp->base.cy;
 		if (adjust > (int)gd->hsize)
 			adjust = gd->hsize;
-		pane_io_invalidate(wp);
 		grid_remove_history(gd, adjust);
 		wp->base.cy += adjust;
+		pane_actor_release_main(wp);
 		wp->flags |= PANE_REDRAW;
 		return (CMD_RETURN_NORMAL);
 	}
@@ -171,8 +173,7 @@ cmd_resize_pane_exec(struct cmd *self, struct cmdq_item *item)
 			type = LAYOUT_LEFTRIGHT;
 
 		if (window_pane_is_floating(wp)) {
-			if (flag == 'L' || flag == 'U')
-				opposite = 1;
+			opposite = (flag == 'L' || flag == 'U');
 
 			if (layout_resize_floating_pane(wp, type, adjust,
 			    opposite, &cause) != 0) {

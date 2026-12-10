@@ -1,4 +1,4 @@
-/* $OpenBSD: style.c,v 1.48 2026/10/16 07:59:06 nicm Exp $ */
+/* $OpenBSD: style.c,v 1.49 2026/11/13 09:58:45 nicm Exp $ */
 
 /*
  * Copyright (c) 2007 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -24,6 +24,7 @@
 #include <string.h>
 
 #include "tmux.h"
+#include "restart-staging.h"
 
 /* Mask for bits not included in style. */
 #define STYLE_ATTR_MASK (~0)
@@ -70,7 +71,7 @@ style_parse(struct style *sy, const struct grid_cell *base, const char *in)
 {
 	struct style	saved;
 	const char	delimiters[] = " ,\n", *errstr;
-	char		tmp[256], *found;
+	char		tmp[MAX_HYPERLINK_URI + 32], *found;
 	int		value;
 	size_t		end;
 	u_int		n;
@@ -301,13 +302,37 @@ error:
 }
 
 /* Convert style to a string. */
+void
+style_visit_links(const char *in, void (*cb)(const char *, void *), void *arg)
+{
+	const char	*delimiters = " ,\n";
+	size_t		 end;
+	char		*tmp;
+
+	if (in == NULL || *in == '\0' || cb == NULL)
+		return;
+	do {
+		while (*in != '\0' && strchr(delimiters, *in) != NULL)
+			in++;
+		if (*in == '\0')
+			break;
+		end = strcspn(in, delimiters);
+		if (end > 5 && strncasecmp(in, "link=", 5) == 0) {
+			tmp = xstrndup(in + 5, end - 5);
+			cb(tmp, arg);
+			free(tmp);
+		}
+		in += end;
+	} while (*in != '\0');
+}
+
 const char *
 style_tostring(struct style *sy)
 {
 	struct grid_cell	*gc = &sy->gc;
 	int			 off = 0;
 	const char		*comma = "", *tmp = "", *uri;
-	static char		 s[2048];
+	static char		 s[MAX_HYPERLINK_URI + 2048];
 	char			 b[21];
 
 	*s = '\0';

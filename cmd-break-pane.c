@@ -161,6 +161,7 @@ cmd_break_pane_exec(struct cmd *self, struct cmdq_item *item)
 	window_add_ref(w, __func__);
 	options_set_parent(wp->options, w->options);
 	wp->flags |= (PANE_STYLECHANGED|PANE_THEMECHANGED);
+	pane_actor_refresh_config(wp);
 	TAILQ_INSERT_HEAD(&w->panes, wp, entry);
 	TAILQ_INSERT_HEAD(&w->z_index, wp, zentry);
 	w->active = wp;

@@ -24,4 +24,5 @@ fuzz/*-fuzzer
 regress/logs/
 tags
 tmux
+tmux-version.h
 tmux.1.*

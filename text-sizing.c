@@ -560,8 +560,7 @@ text_sizing_grapheme(const char *text, size_t len, u_int *width)
 #endif
 		}
 		prev_wc = wc;
-		if (wc == 0xfe0f && options_get_number(global_options,
-		    "variation-selector-always-wide"))
+		if (wc == 0xfe0f && utf8_variation_selector_always_wide())
 			*width = 2;
 		previous = ud;
 	}
@@ -581,6 +580,22 @@ text_sizing_checkpoint_count(const struct grid *gd)
 	TAILQ_FOREACH(block, &gd->sized_text->blocks, entry)
 		count++;
 	return (count);
+}
+
+void
+text_sizing_checkpoint_visit_links(const struct grid *gd,
+    void (*cb)(u_int, void *), void *arg)
+{
+	struct sized_text_block	*block;
+
+	if (gd == NULL || gd->sized_text == NULL || cb == NULL)
+		return;
+	TAILQ_FOREACH(block, &gd->sized_text->blocks, entry) {
+		if (block->origin_key < gd->row_first)
+			continue;
+		if (block->style.link != 0)
+			cb(block->style.link, arg);
+	}
 }
 
 int

@@ -64,7 +64,7 @@ cmd_paste_buffer_exec(struct cmd *self, struct cmdq_item *item)
 	struct paste_buffer	*pb;
 	const char		*sepstr, *bufname, *bufdata, *bufend, *line;
 	size_t			 seplen, bufsize, len;
-	int			 bracket = args_has(args, 'p');
+	int			 bracket = args_has(args, 'p'), bp;
 
 	if (window_pane_exited(wp)) {
 		cmdq_error(item, "target pane has exited");
@@ -95,7 +95,9 @@ cmd_paste_buffer_exec(struct cmd *self, struct cmdq_item *item)
 		}
 		seplen = strlen(sepstr);
 
-		if (bracket && (wp->screen->mode & MODE_BRACKETPASTE))
+		bp = bracket && (pane_actor_base_mode(wp) & MODE_BRACKETPASTE);
+
+		if (bp)
 			bufferevent_write(wp->event, "\033[200~", 6);
 
 		bufdata = paste_buffer_data(pb, &bufsize);
@@ -122,7 +124,7 @@ cmd_paste_buffer_exec(struct cmd *self, struct cmdq_item *item)
 				cmd_paste_buffer_paste(wp, bufdata, len);
 		}
 
-		if (bracket && (wp->screen->mode & MODE_BRACKETPASTE))
+		if (bp)
 			bufferevent_write(wp->event, "\033[201~", 6);
 	}
 

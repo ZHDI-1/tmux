@@ -1,4 +1,4 @@
-/* $OpenBSD: cmd-confirm-before.c,v 1.63 2026/10/27 13:00:14 nicm Exp $ */
+/* $OpenBSD: cmd-confirm-before.c,v 1.65 2026/12/04 13:17:03 nicm Exp $ */
 
 /*
  * Copyright (c) 2009 Tiago Cunha <me@tiagocunha.org>
@@ -71,6 +71,7 @@ cmd_confirm_before_exec(struct cmd *self, struct cmdq_item *item)
 	struct cmd_confirm_before_data	*cdata;
 	struct client			*tc = cmdq_get_target_client(item);
 	struct cmd_find_state		*target = cmdq_get_target(item);
+	struct cmd			*first;
 	char				*new_prompt;
 	const char			*confirm_key, *prompt, *cmd;
 	int				 wait = !args_has(args, 'b');
@@ -87,9 +88,9 @@ cmd_confirm_before_exec(struct cmd *self, struct cmdq_item *item)
 
 	cdata->default_yes = args_has(args, 'y');
 	if ((confirm_key = args_get(args, 'c')) != NULL) {
-		if (confirm_key[1] == '\0' &&
-		    confirm_key[0] > 31 &&
-		    confirm_key[0] < 127)
+		if (confirm_key[0] > 31 &&
+		    confirm_key[0] < 127 &&
+		    confirm_key[1] == '\0')
 			cdata->confirm_key = confirm_key[0];
 		else {
 			cmdq_error(item, "invalid confirm key");
@@ -103,8 +104,10 @@ cmd_confirm_before_exec(struct cmd *self, struct cmdq_item *item)
 
 	if ((prompt = args_get(args, 'p')) != NULL)
 		xasprintf(&new_prompt, "%s ", prompt);
+	else if ((first = cmd_list_first(cdata->cmdlist)) == NULL)
+		xasprintf(&new_prompt, "Confirm? (%c/n) ", cdata->confirm_key);
 	else {
-		cmd = cmd_get_entry(cmd_list_first(cdata->cmdlist))->name;
+		cmd = cmd_get_entry(first)->name;
 		xasprintf(&new_prompt, "Confirm '%s'? (%c/n) ", cmd,
 		    cdata->confirm_key);
 	}
@@ -118,6 +121,22 @@ cmd_confirm_before_exec(struct cmd *self, struct cmdq_item *item)
 		return (CMD_RETURN_NORMAL);
 	cmdq_add_flags(item, CMDQ_PROMPT);
 	return (CMD_RETURN_WAIT);
+}
+
+static void
+cmd_confirm_before_finish(struct cmd_confirm_before_data *cdata, int retcode)
+{
+	struct cmdq_item	*item = cdata->item;
+	struct client		*c;
+
+	if (item == NULL)
+		return;
+	cdata->item = NULL;
+
+	c = cmdq_get_client(item);
+	if (c != NULL && c->session == NULL)
+		c->retval = retcode;
+	cmdq_continue(item);
 }
 
 static enum prompt_result
@@ -147,12 +166,7 @@ cmd_confirm_before_callback(struct client *c, void *data, const char *s,
 	}
 
 out:
-	if (item != NULL) {
-		if (cmdq_get_client(item) != NULL &&
-		    cmdq_get_client(item)->session == NULL)
-			cmdq_get_client(item)->retval = retcode;
-		cmdq_continue(item);
-	}
+	cmd_confirm_before_finish(cdata, retcode);
 	return (PROMPT_CLOSE);
 }
 
@@ -161,6 +175,7 @@ cmd_confirm_before_free(void *data)
 {
 	struct cmd_confirm_before_data	*cdata = data;
 
+	cmd_confirm_before_finish(cdata, 1);
 	cmd_list_free(cdata->cmdlist);
 	free(cdata);
 }

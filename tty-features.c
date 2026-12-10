@@ -1,4 +1,4 @@
-/* $OpenBSD: tty-features.c,v 1.52 2026/10/20 07:04:58 nicm Exp $ */
+/* $OpenBSD: tty-features.c,v 1.53 2026/11/10 10:47:11 nicm Exp $ */
 
 /*
  * Copyright (c) 2020 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -140,6 +140,17 @@ static const struct tty_feature tty_feature_256 = {
 	TERM_256COLOURS
 };
 
+/* Terminal supports the separate resets from ECMA-48 third edition. */
+static const char *const tty_feature_ecmasgr_capabilities[] = {
+	"Esgr",
+	NULL
+};
+static const struct tty_feature tty_feature_ecmasgr = {
+	"ecmasgr",
+	tty_feature_ecmasgr_capabilities,
+	0
+};
+
 /* Terminal supports overline. */
 static const char *const tty_feature_overline_capabilities[] = {
 	"Smol=\\E[53m",
@@ -154,7 +165,7 @@ static const struct tty_feature tty_feature_overline = {
 /* Terminal supports underscore styles. */
 static const char *const tty_feature_usstyle_capabilities[] = {
 	"Smulx=\\E[4::%p1%dm",
-	"Setulc=\\E[58::2::%p1%{65536}%/%d::%p1%{256}%/%{255}%&%d::%p1%{255}%&%d%;m",
+	"Setulc=\\E[58::2::%p1%{65536}%/%d::%p1%{256}%/%{255}%&%d::%p1%{255}%&%dm",
 	"Setulc1=\\E[58::5::%p1%dm",
 	"ol=\\E[59m",
 	NULL
@@ -405,6 +416,13 @@ static const struct tty_feature tty_feature_progressbar = {
 	0
 };
 
+/* Terminal supports OSC 7501 program status. */
+static const struct tty_feature tty_feature_programstatus = {
+	"programstatus",
+	NULL,
+	TERM_PROGRAMSTATUS
+};
+
 /* Terminal supports UTF-8. */
 static const struct tty_feature tty_feature_utf8 = {
 	"utf8",
@@ -419,10 +437,11 @@ static const struct tty_feature *const tty_features[] = {
 	&tty_feature_bpaste,
 	&tty_feature_ccolour,
 	&tty_feature_clipboard,
-	&tty_feature_hyperlinks,
 	&tty_feature_cstyle,
+	&tty_feature_ecmasgr,
 	&tty_feature_extkeys,
 	&tty_feature_focus,
+	&tty_feature_hyperlinks,
 	&tty_feature_ignorefkeys,
 	&tty_feature_imagescroll,
 	&tty_feature_kittygraphics,
@@ -430,6 +449,7 @@ static const struct tty_feature *const tty_features[] = {
 	&tty_feature_mouse,
 	&tty_feature_osc7,
 	&tty_feature_overline,
+	&tty_feature_programstatus,
 	&tty_feature_progressbar,
 	&tty_feature_rectfill,
 	&tty_feature_rgb,
@@ -439,7 +459,8 @@ static const struct tty_feature *const tty_features[] = {
 	&tty_feature_textsizing,
 	&tty_feature_title,
 	&tty_feature_usstyle,
-	&tty_feature_utf8
+	&tty_feature_utf8,
+	&tty_feature_programstatus
 };
 
 /* Parse features for client. */
@@ -587,6 +608,8 @@ tty_apply_features(struct tty_term *term)
 			}
 		}
 		term->flags |= (tf->flags & ~TERM_NOREPLACE);
+		if (tf == &tty_feature_rgb)
+			term->flags |= TERM_DIRECTRGB;
 		if (tf == &tty_feature_utf8)
 			c->flags |= CLIENT_UTF8;
 	}
@@ -606,7 +629,7 @@ tty_default_features(struct client *c, const char *name, u_int version)
 		const char	*features;
 	} table[] = {
 #define TTY_FEATURES_BASE_MODERN_XTERM \
-	"256,RGB,bpaste,clipboard,mouse,strikethrough,title"
+	"256,RGB,bpaste,clipboard,ecmasgr,mouse,strikethrough,title"
 		{ .name = "mintty",
 		  .features = TTY_FEATURES_BASE_MODERN_XTERM ","
 			      "appesc,"
@@ -697,6 +720,7 @@ tty_default_features(struct client *c, const char *name, u_int version)
 			      "hyperlinks,"
 			      "imagescroll,"
 			      "osc7,"
+			      "progressbar,"
 			      "sync,"
 			      "usstyle,"
 			      "kittygraphics,"

@@ -1,6 +1,7 @@
 # Obvious program stuff.
 bin_PROGRAMS = tmux
-CLEANFILES = tmux.1.mdoc tmux.1.man cmd-parse.c
+BUILT_SOURCES = tmux-version.h
+CLEANFILES = tmux.1.mdoc tmux.1.man cmd-parse.c tmux-version.h
 
 # Distribution tarball options.
 EXTRA_DIST = \
@@ -10,7 +11,6 @@ dist_EXTRA_tmux_SOURCES = compat/*.[ch]
 
 # Preprocessor flags.
 AM_CPPFLAGS += @XOPEN_DEFINES@ \
-	-DTMUX_VERSION='"@VERSION@"' \
 	-DTMUX_CONF='"$(sysconfdir)/tmux.conf:~/.tmux.conf:$$XDG_CONFIG_HOME/tmux/tmux.conf:~/.config/tmux/tmux.conf"' \
 	-DTMUX_LOCK_CMD='"@DEFAULT_LOCK_CMD@"' \
 	-DTMUX_TERM='"@DEFAULT_TERM@"' \
@@ -29,6 +29,13 @@ if IS_OPTIMIZED
 AM_CFLAGS += -O2
 else
 AM_CFLAGS += -O0
+endif
+if IS_LTO_AUTO
+AM_CFLAGS += -flto=auto
+else
+if IS_LTO
+AM_CFLAGS += -flto
+endif
 endif
 if IS_DEBUG
 AM_CFLAGS += -g3 -ggdb
@@ -88,10 +95,10 @@ endif
 
 # List of sources.
 dist_tmux_SOURCES = \
-	pane-io.c \
+	pane-actor.c \
+	pane-actor.h \
 	pane-runtime.c \
 	pane-runtime.h \
-	pane-worker.c \
 	alerts.c \
 	arguments.c \
 	attributes.c \
@@ -305,6 +312,49 @@ fuzz_layout_fuzzer_LDADD = $(LDADD) $(tmux_OBJECTS)
 fuzz_json_fuzzer_LDFLAGS = $(FUZZING_LIBS)
 fuzz_json_fuzzer_LDADD = $(LDADD) $(tmux_OBJECTS)
 endif
+
+# Generate version header with base version and short git commit hash.
+tmux.$(OBJEXT): tmux-version.h
+.PHONY: tmux-version-check
+tmux-version.h: tmux-version-check
+	@raw="$(TMUX_BUILD_COMMIT)"; \
+	if test -z "$$raw"; then \
+		raw="@TMUX_DEFAULT_COMMIT@"; \
+	fi; \
+	raw=$$(printf '%s' "$$raw" | tr -d ' \t\r\n'); \
+	hash=""; \
+	case "$$raw" in \
+	*[!0-9a-fA-F]*|"") ;; \
+	???????*) hash=$$raw ;; \
+	esac; \
+	if test -z "$$hash" && test -r "$(srcdir)/.tmux-commit"; then \
+		raw=$$(tr -d ' \t\r\n' < "$(srcdir)/.tmux-commit"); \
+		case "$$raw" in \
+		*[!0-9a-fA-F]*|"") ;; \
+		???????*) hash=$$raw ;; \
+		esac; \
+	fi; \
+	if test -z "$$hash" && test -e "$(srcdir)/.git"; then \
+		raw=$$(cd "$(srcdir)" && git rev-parse HEAD 2>/dev/null || true); \
+		raw=$$(printf '%s' "$$raw" | tr -d ' \t\r\n'); \
+		case "$$raw" in \
+		*[!0-9a-fA-F]*|"") ;; \
+		???????*) hash=$$raw ;; \
+		esac; \
+	fi; \
+	hash=$$(printf '%s' "$$hash" | tr 'A-F' 'a-f' | cut -c1-8); \
+	if test -n "$$hash"; then \
+		line="#define TMUX_VERSION \"@VERSION@+$$hash\""; \
+	else \
+		line="#define TMUX_VERSION \"@VERSION@\""; \
+	fi; \
+	tmp="tmux-version.h.tmp.$$$$"; \
+	printf '%s\n' "$$line" > "$$tmp"; \
+	if cmp -s "$$tmp" tmux-version.h 2>/dev/null; then \
+		rm -f "$$tmp"; \
+	else \
+		mv -f "$$tmp" tmux-version.h; \
+	fi
 
 # Install tmux.1 in the right format.
 install-exec-hook:

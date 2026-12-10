@@ -155,7 +155,8 @@ for name, report in reports:
                     if select.select([fd], [], [], .01)[0]:
                         output += os.read(fd, 65536)
                 if name.startswith("kitty-graphics"):
-                    query = b"\033_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\033\\"
+                    query = (b"\033_Gi=31,s=1,v=1,a=q,t=d,f=24,o=z;"
+                        b"eJxjYGAAAAADAAE=\033\\")
                     if name == "kitty-graphics-no-query":
                         assert query not in output, (context, "unexpected graphics query")
                     else:

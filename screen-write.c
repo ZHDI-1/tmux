@@ -1,4 +1,4 @@
-/* $OpenBSD: screen-write.c,v 1.306 2026/10/20 12:47:57 nicm Exp $ */
+/* $OpenBSD: screen-write.c,v 1.327 2026/12/02 12:09:48 nicm Exp $ */
 
 /*
  * Copyright (c) 2007 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -489,6 +489,8 @@ screen_write_free_list(struct screen *s)
 	struct screen_write_citem	*ci, *ci1;
 	u_int				 y;
 
+	if (s->write_list == NULL)
+		return;
 	for (y = 0; y < screen_size_y(s); y++) {
 		cl = &s->write_list[y];
 		TAILQ_FOREACH_SAFE(ci, &cl->items, entry, ci1) {
@@ -562,14 +564,37 @@ screen_write_start(struct screen_write_ctx *ctx, struct screen *s)
 	}
 }
 
+/* Initialize headless writing (no write_list, no citem churn). */
+void
+screen_write_start_headless(struct screen_write_ctx *ctx, struct screen *s)
+{
+	memset(ctx, 0, sizeof *ctx);
+	ctx->s = s;
+	ctx->flags = SCREEN_WRITE_HEADLESS;
+	ctx->bg = 8;
+}
+
 /* Finish writing. */
 void
 screen_write_stop(struct screen_write_ctx *ctx)
 {
+	if (ctx->flags & SCREEN_WRITE_HEADLESS) {
+		if (ctx->s->grid->flags & GRID_TEXTSIZING_REDRAW)
+			screen_write_text_sizing_redraw(ctx);
+		return;
+	}
 	screen_write_collect_end(ctx);
 	screen_write_collect_flush(ctx, 0, __func__);
 
 	screen_write_free_citem(ctx->item);
+}
+
+/* Flush before operations which cannot be collected. */
+void
+screen_write_flush(struct screen_write_ctx *ctx)
+{
+	screen_write_collect_end(ctx);
+	screen_write_collect_flush(ctx, 0, __func__);
 }
 
 /* Reset screen state. */
@@ -814,6 +839,40 @@ screen_write_vnputs(struct screen_write_ctx *ctx, ssize_t maxlen,
 	free(msg);
 }
 
+/* Draw a copied cell, clipping wide characters and tabs to visible columns. */
+static void
+screen_write_fast_copy_cell(struct tty_ctx *ttyctx, struct visible_ranges *r,
+    u_int px, struct grid_cell *gc)
+{
+	u_int	i, width = gc->data.width, visible = 0, ocx = ttyctx->ocx;
+
+	if (gc->flags & GRID_FLAG_PADDING)
+		return;
+	if (width == 0)
+		width = 1;
+	for (i = 0; i < width; i++)
+		visible += window_position_is_visible(r, px + i);
+	if (visible == 0)
+		return;
+
+	ttyctx->cell = gc;
+	if (visible == width) {
+		ttyctx->flags &= TTY_CTX_SYNC;
+		tty_write(tty_cmd_cell, ttyctx);
+	} else {
+		utf8_set(&gc->data, ' ');
+		gc->flags &= ~GRID_FLAG_TAB;
+		for (i = 0; i < width; i++) {
+			if (window_position_is_visible(r, px + i)) {
+				ttyctx->ocx = ocx + i;
+				ttyctx->flags &= TTY_CTX_SYNC;
+				tty_write(tty_cmd_cell, ttyctx);
+			}
+		}
+		ttyctx->ocx = ocx;
+	}
+}
+
 /*
  * Copy from another screen but without the selection stuff. Assumes the target
  * region is already big enough.
@@ -861,11 +920,8 @@ screen_write_fast_copy(struct screen_write_ctx *ctx, struct screen *src,
 #endif
 			grid_view_set_cell(s->grid, s->cx, s->cy, &gc);
 
-			if (!window_position_is_visible(r, xoff + s->cx))
-				break;
-			ttyctx.cell = &gc;
-			ttyctx.flags &= TTY_CTX_SYNC;
-			tty_write(tty_cmd_cell, &ttyctx);
+			screen_write_fast_copy_cell(&ttyctx, r, xoff + s->cx,
+			    &gc);
 			ttyctx.ocx++;
 
 			s->cx++;
@@ -1191,19 +1247,47 @@ screen_write_sync_callback(__unused int fd, __unused short events, void *arg)
 	}
 }
 
+/* Arm or re-arm the Main sync timeout timer for a remaining duration in us. */
+void
+screen_write_arm_sync_timer(struct window_pane *wp, uint64_t rem_us)
+{
+	struct timeval	tv;
+
+	if (wp == NULL)
+		return;
+	if (rem_us == 0) {
+		if (wp->base.mode & MODE_SYNC) {
+			wp->base.mode &= ~MODE_SYNC;
+			wp->sync_deadline_ns = 0;
+			screen_write_sync_flush_dirty(wp);
+			if (wp->screen == &wp->base)
+				wp->flags |= PANE_REDRAW | PANE_REDRAWSCROLLBAR;
+		}
+		return;
+	}
+	if (rem_us > 1000000ULL)
+		rem_us = 1000000ULL;
+	tv.tv_sec = (time_t)(rem_us / 1000000ULL);
+	tv.tv_usec = (suseconds_t)(rem_us % 1000000ULL);
+	if (!event_initialized(&wp->sync_timer))
+		evtimer_set(&wp->sync_timer, screen_write_sync_callback, wp);
+	evtimer_add(&wp->sync_timer, &tv);
+}
+
 /* Start sync mode. */
 void
 screen_write_start_sync(struct window_pane *wp)
 {
-	struct timeval	tv = { .tv_sec = 1, .tv_usec = 0 };
+	struct timespec	ts;
 
 	if (wp == NULL)
 		return;
 
 	wp->base.mode |= MODE_SYNC;
-	if (!event_initialized(&wp->sync_timer))
-		evtimer_set(&wp->sync_timer, screen_write_sync_callback, wp);
-	evtimer_add(&wp->sync_timer, &tv);
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	wp->sync_deadline_ns = (uint64_t)ts.tv_sec * 1000000000ULL +
+	    (uint64_t)ts.tv_nsec + 1000000000ULL;
+	screen_write_arm_sync_timer(wp, 1000000ULL);
 
 	log_debug("%s: %%%u started sync mode", __func__, wp->id);
 }
@@ -1218,6 +1302,7 @@ screen_write_stop_sync(struct window_pane *wp)
 	if (event_initialized(&wp->sync_timer))
 		evtimer_del(&wp->sync_timer);
 	wp->base.mode &= ~MODE_SYNC;
+	wp->sync_deadline_ns = 0;
 
 	screen_write_sync_flush_dirty(wp);
 
@@ -1456,6 +1541,14 @@ screen_write_sync_flush_dirty(struct window_pane *wp)
 
 	if (wp->sync_dirty == NULL)
 		return;
+	if (wp->screen != &wp->base) {
+		/*
+		 * A mode screen (e.g. copy-mode) is displayed; suppress base
+		 * tty writes so mode exit cleanly redraws the base screen.
+		 */
+		screen_write_sync_clear_dirty(wp);
+		return;
+	}
 	if (s->grid->flags & GRID_TEXTSIZING_REDRAW ||
 	    (s->grid->sized_text != NULL && text_sizing_visible(s->grid))) {
 		s->grid->flags &= ~GRID_TEXTSIZING_REDRAW;
@@ -1487,18 +1580,6 @@ screen_write_sync_flush_dirty(struct window_pane *wp)
 	screen_write_sync_clear_dirty(wp);
 }
 
-/* A worker published a new screen during synchronized output. */
-void
-screen_write_sync_worker_dirty(struct window_pane *wp)
-{
-	struct screen *s = &wp->base;
-	u_int sy = screen_size_y(s);
-
-	screen_write_sync_allocate_dirty(wp, screen_size_x(s), sy);
-	screen_write_sync_set_dirty(wp, 0, sy - 1);
-	wp->sync_scrolled = 0;
-}
-
 /* Clear pending synchronized output. */
 void
 screen_write_sync_clear_dirty(struct window_pane *wp)
@@ -1512,6 +1593,22 @@ screen_write_sync_clear_dirty(struct window_pane *wp)
 		wp->sync_dirty_width = 0;
 		wp->sync_scrolled = 0;
 	}
+}
+
+/* Mark the entire viewport dirty for synchronized output flush on Main. */
+void
+screen_write_sync_mark_all_dirty(struct window_pane *wp)
+{
+	struct screen	*s;
+
+	if (wp == NULL || wp->base.grid == NULL)
+		return;
+	s = &wp->base;
+	if (screen_size_y(s) == 0)
+		return;
+	screen_write_sync_allocate_dirty(wp, screen_size_x(s), screen_size_y(s));
+	screen_write_sync_set_dirty(wp, 0, screen_size_y(s) - 1);
+	wp->sync_scrolled = 0;
 }
 
 /* Defer scrolling until the synchronized update ends. */
@@ -1689,13 +1786,15 @@ screen_write_alignmenttest(struct screen_write_ctx *ctx)
  * starts to its left and is about to be cut in two by a write, insert, delete
  * or clear. Replace it and its padding with blank cells, keeping the background.
  */
+/* Break up a tab or wide character. */
 static int
 screen_write_clear_padding_at(struct screen_write_ctx *ctx, u_int px, u_int py)
 {
 	struct screen		*s = ctx->s;
 	struct grid		*gd = s->grid;
-	struct grid_cell	 gc;
+	struct grid_cell	 gc, blank;
 	u_int			 xx, sx = screen_size_x(s);
+	int			 tab;
 
 	if (px >= sx || (gd->sized_text != NULL &&
 	    text_sizing_contains(gd, px, gd->hsize + py)))
@@ -1713,16 +1812,28 @@ screen_write_clear_padding_at(struct screen_write_ctx *ctx, u_int px, u_int py)
 		}
 	}
 
-	/* Clear it and the padding that follows. */
-	screen_write_clear_cell(ctx, xx, py);
-	while (++xx < sx) {
+	/* If it is a tab, preserve the attributes. */
+	tab = (gc.flags & GRID_FLAG_TAB);
+	if (tab) {
+		memcpy(&blank, &gc, sizeof blank);
+		blank.flags &= ~GRID_FLAG_TAB;
+		utf8_set(&blank.data, ' ');
+	}
+
+	/* Replace it and its padding with spaces. */
+	for (;;) {
+		if (tab)
+			grid_view_set_cell(gd, xx, py, &blank);
+		else
+			screen_write_clear_cell(ctx, xx, py);
+		if (++xx == sx)
+			break;
 		if (gd->sized_text != NULL &&
 		    text_sizing_contains(gd, xx, gd->hsize + py))
 			break;
 		grid_view_get_cell(gd, xx, py, &gc);
 		if (~gc.flags & GRID_FLAG_PADDING)
 			break;
-		screen_write_clear_cell(ctx, xx, py);
 	}
 	return (1);
 }
@@ -1976,6 +2087,9 @@ screen_write_clearline(struct screen_write_ctx *ctx, u_int bg)
 	gl->flags |= flags;
 	memcpy(&gl->osc133_data, &od, sizeof gl->osc133_data);
 
+	if (ctx->flags & SCREEN_WRITE_HEADLESS)
+		return;
+
 	screen_write_collect_clear(ctx, s->cy, 1);
 	ci->x = 0;
 	ci->used = sx;
@@ -2017,7 +2131,11 @@ screen_write_clearendofline(struct screen_write_ctx *ctx, u_int bg)
 	image_redraw_area(ctx, s->cx, s->cy, sx - s->cx, 1);
 #endif
 
+	screen_write_clear_padding(ctx, s->cx);
 	grid_view_clear(s->grid, s->cx, s->cy, sx - s->cx, 1, bg);
+
+	if (ctx->flags & SCREEN_WRITE_HEADLESS)
+		return;
 
 	ci->x = s->cx;
 	ci->used = sx - s->cx;
@@ -2045,8 +2163,13 @@ screen_write_clearstartofline(struct screen_write_ctx *ctx, u_int bg)
 
 	if (s->cx > sx - 1)
 		grid_view_clear(s->grid, 0, s->cy, sx, 1, bg);
-	else
+	else {
+		screen_write_clear_padding(ctx, s->cx + 1);
 		grid_view_clear(s->grid, 0, s->cy, s->cx + 1, 1, bg);
+	}
+
+	if (ctx->flags & SCREEN_WRITE_HEADLESS)
+		return;
 
 	ci->x = 0;
 	ci->used = s->cx + 1;
@@ -2089,7 +2212,13 @@ screen_write_collect_cursormove(struct screen_write_ctx *ctx, int px, int py,
     int origin)
 {
 	struct screen *s = ctx->s;
-	u_int used = ctx->item->used;
+	u_int used;
+
+	if (ctx->flags & SCREEN_WRITE_HEADLESS) {
+		screen_write_cursormove(ctx, px, py, origin);
+		return;
+	}
+	used = ctx->item->used;
 
 	if (used == 0) {
 		screen_write_cursormove(ctx, px, py, origin);
@@ -2433,8 +2562,10 @@ screen_write_clearendofscreen(struct screen_write_ctx *ctx, u_int bg)
 	    options_get_number(ctx->wp->options, "scroll-on-clear"))))
 		grid_view_clear_history(gd, bg);
 	else {
-		if (s->cx <= sx - 1)
+		if (s->cx <= sx - 1) {
+			screen_write_clear_padding(ctx, s->cx);
 			grid_view_clear(gd, s->cx, s->cy, sx - s->cx, 1, bg);
+		}
 		grid_view_clear(gd, 0, s->cy + 1, sx, sy - (s->cy + 1), bg);
 	}
 
@@ -2510,8 +2641,10 @@ screen_write_clearstartofscreen(struct screen_write_ctx *ctx, u_int bg)
 		grid_view_clear(s->grid, 0, 0, sx, s->cy, bg);
 	if (s->cx > sx - 1)
 		grid_view_clear(s->grid, 0, s->cy, sx, 1, bg);
-	else
+	else {
+		screen_write_clear_padding(ctx, s->cx + 1);
 		grid_view_clear(s->grid, 0, s->cy, s->cx + 1, 1, bg);
+	}
 
 	screen_write_collect_clear(ctx, 0, s->cy);
 	screen_write_collect_flush(ctx, 0, __func__);
@@ -2580,8 +2713,9 @@ screen_write_clearscreen(struct screen_write_ctx *ctx, u_int bg)
 
 	/* Scroll into history if it is enabled. */
 	if ((s->grid->flags & GRID_HISTORY) &&
-	    ctx->wp != NULL &&
-	    options_get_number(ctx->wp->options, "scroll-on-clear"))
+	    ((ctx->flags & SCREEN_WRITE_SCROLL_ON_CLEAR) ||
+	    (ctx->wp != NULL &&
+	    options_get_number(ctx->wp->options, "scroll-on-clear"))))
 		grid_view_clear_history(s->grid, bg);
 	else {
 #ifdef ENABLE_IMAGES
@@ -2747,6 +2881,8 @@ screen_write_collect_clear(struct screen_write_ctx *ctx, u_int y, u_int n)
 	struct screen_write_cline	*cl;
 	u_int				 i;
 
+	if (ctx->flags & SCREEN_WRITE_HEADLESS)
+		return;
 	for (i = y; i < y + n; i++) {
 		cl = &ctx->s->write_list[i];
 		TAILQ_CONCAT(screen_write_free_items(), &cl->items, entry);
@@ -2763,6 +2899,8 @@ screen_write_collect_scroll(struct screen_write_ctx *ctx, u_int bg)
 	char				*saved;
 	struct screen_write_citem	*ci;
 
+	if (ctx->flags & SCREEN_WRITE_HEADLESS)
+		return;
 	log_debug("%s: at %u,%u (region %u-%u)", __func__, s->cx, s->cy,
 	    s->rupper, s->rlower);
 
@@ -3008,8 +3146,12 @@ screen_write_collect_flush(struct screen_write_ctx *ctx, int scroll_only,
 
 	if (s->grid->flags & GRID_TEXTSIZING_REDRAW)
 		screen_write_text_sizing_redraw(ctx);
-	if ((ctx->flags & SCREEN_WRITE_HEADLESS) ||
-	    (wp != NULL && (wp->flags & (PANE_REDRAW|PANE_DROP))))
+	if (ctx->flags & SCREEN_WRITE_HEADLESS) {
+		ctx->scrolled = 0;
+		ctx->bg = 8;
+		return;
+	}
+	if (wp != NULL && (wp->flags & (PANE_REDRAW|PANE_DROP)))
 		goto discard;
 	if (s->mode & MODE_SYNC) {
 		if (ctx->scrolled != 0)
@@ -3070,8 +3212,12 @@ screen_write_collect_insert(struct screen_write_ctx *ctx,
     struct screen_write_citem *ci)
 {
 	struct screen			*s = ctx->s;
-	struct screen_write_cline	*cl = &s->write_list[s->cy];
+	struct screen_write_cline	*cl;
 	struct screen_write_citem	*before;
+
+	if (ctx->flags & SCREEN_WRITE_HEADLESS)
+		return;
+	cl = &s->write_list[s->cy];
 
 	before = screen_write_collect_trim(ctx, s->cy, ci->x, ci->used,
 	    &ci->wrapped);
@@ -3090,6 +3236,8 @@ screen_write_collect_insert_clear(struct screen_write_ctx *ctx, u_int px,
 {
 	struct screen_write_citem	*ci = ctx->item;
 
+	if (ctx->flags & SCREEN_WRITE_HEADLESS)
+		return;
 	if (nx != 0) {
 		ci->x = px;
 		ci->used = nx;
@@ -3135,6 +3283,9 @@ screen_write_insert_clears(struct screen_write_ctx *ctx, u_int px, u_int nx)
 	u_int			 xx, start = px, n;
 	int			 bg = 8;
 
+	if (ctx->flags & SCREEN_WRITE_HEADLESS)
+		return;
+
 	for (xx = px; xx < px + nx; xx++) {
 		grid_view_get_cell(s->grid, xx, s->cy, &gc);
 		if (xx == start)
@@ -3157,14 +3308,19 @@ screen_write_collect_end(struct screen_write_ctx *ctx)
 {
 	struct screen			*s = ctx->s;
 	struct screen_write_citem	*ci = ctx->item;
-	struct screen_write_cline	*cl = &s->write_list[s->cy];
+	struct screen_write_cline	*cl;
 	struct grid_cell		 gc;
 	struct grid			*gd = s->grid;
-	u_int				 xx, bx = 0, bnx = 0;
+	u_int				 px, bx, ex, i;
+	u_int				 start, end;
 	u_int				 y = gd->hsize + s->cy;
 
-	if (ci->used == 0)
+	if ((ctx->flags & SCREEN_WRITE_HEADLESS) || ci == NULL || ci->used == 0)
 		return;
+
+	cl = &s->write_list[s->cy];
+	start = s->cx;
+	end = start + ci->used;
 
 	ci->x = s->cx;
 	screen_write_collect_insert(ctx, ci);
@@ -3174,25 +3330,28 @@ screen_write_collect_end(struct screen_write_ctx *ctx)
 
 	if (gd->sized_text != NULL)
 		text_sizing_clear(gd, s->cx, y, ci->used, 1, ci->gc.bg);
-	if (s->cx != 0) {
-		for (xx = s->cx; xx > 0; xx--) {
-			if (~grid_get_cell_flags(s->grid, xx,
-			    s->grid->hsize + s->cy) & GRID_FLAG_PADDING)
+	for (i = 0; i < 2; i++) {
+		px = (i == 0 ? start : end);
+		if (px >= screen_size_x(s))
+			continue;
+		if (gd->sized_text != NULL && text_sizing_contains(gd, px, y))
+			continue;
+		if (~grid_get_cell_flags(gd, px, y) & GRID_FLAG_PADDING)
+			continue;
+		for (bx = px; bx > 0; bx--) {
+			grid_view_get_cell(gd, bx - 1, s->cy, &gc);
+			if (~gc.flags & GRID_FLAG_PADDING) {
+				bx--;
 				break;
-			screen_write_clear_cell(ctx, xx, s->cy);
-			log_debug("%s: padding erased (before) at %u (cx %u)",
-			    __func__, xx, s->cx);
-		}
-		if (xx != s->cx) {
-			grid_view_get_cell(s->grid, xx, s->cy, &gc);
-			if (gc.data.width > 1 ||
-			    (gc.flags & GRID_FLAG_PADDING)) {
-				screen_write_clear_cell(ctx, xx, s->cy);
-				log_debug("%s: padding erased (before) at %u "
-				    "(cx %u)", __func__, xx, s->cx);
 			}
-			bx = xx;
-			bnx = s->cx - xx;
+		}
+		ex = bx + gc.data.width;
+		screen_write_clear_padding(ctx, px);
+		if (~gc.flags & GRID_FLAG_TAB) {
+			if (bx < start)
+				screen_write_insert_clears(ctx, bx, start - bx);
+			if (ex > end)
+				screen_write_insert_clears(ctx, end, ex - end);
 		}
 	}
 
@@ -3202,22 +3361,7 @@ screen_write_collect_end(struct screen_write_ctx *ctx)
 
 	grid_view_set_cells(s->grid, s->cx, s->cy, &ci->gc, cl->data + ci->x,
 	    ci->used);
-	if (bnx != 0)
-		screen_write_insert_clears(ctx, bx, bnx);
-	screen_write_set_cursor(ctx, s->cx + ci->used, -1);
-
-	for (xx = s->cx; xx < screen_size_x(s); xx++) {
-		if (gd->sized_text != NULL && text_sizing_contains(gd, xx, y))
-			break;
-		if (~grid_get_cell_flags(s->grid, xx,
-		    s->grid->hsize + s->cy) & GRID_FLAG_PADDING)
-			break;
-		screen_write_clear_cell(ctx, xx, s->cy);
-		log_debug("%s: padding erased (after) at %u (cx %u)", __func__,
-		    xx, s->cx);
-	}
-	if (xx != s->cx)
-		screen_write_insert_clears(ctx, s->cx, xx - s->cx);
+	screen_write_set_cursor(ctx, end, -1);
 }
 
 /*
@@ -3284,9 +3428,9 @@ screen_write_collect_lines(struct screen_write_ctx *ctx,
 		screen_write_collect_end(ctx);
 		screen_write_carriagereturn(ctx);
 	}
-	if (gc->bg != ctx->bg) {
+	if ((u_int)gc->bg != ctx->bg) {
 		screen_write_collect_flush(ctx, 1, __func__);
-		ctx->bg = gc->bg;
+		ctx->bg = (u_int)gc->bg;
 	}
 
 	if (gd->flags & GRID_HISTORY)
@@ -3323,13 +3467,15 @@ screen_write_collect_lines(struct screen_write_ctx *ctx,
 			}
 		}
 	}
-	screen_write_collect_clear(ctx, s->rupper, height);
-	for (y = s->rupper; y <= s->rlower; y++) {
-		ci = screen_write_get_citem();
-		ci->type = REDRAW;
-		ci->used = screen_size_x(s);
-		TAILQ_INSERT_TAIL(&s->write_list[y].items, ci, entry);
-		screen_write_collect_dirty(s, y);
+	if (~ctx->flags & SCREEN_WRITE_HEADLESS) {
+		screen_write_collect_clear(ctx, s->rupper, height);
+		for (y = s->rupper; y <= s->rlower; y++) {
+			ci = screen_write_get_citem();
+			ci->type = REDRAW;
+			ci->used = screen_size_x(s);
+			TAILQ_INSERT_TAIL(&s->write_list[y].items, ci, entry);
+			screen_write_collect_dirty(s, y);
+		}
 	}
 	ctx->scrolled += lines;
 	screen_write_set_cursor(ctx, 0, -1);
@@ -3388,14 +3534,41 @@ screen_write_collect_add_utf8(struct screen_write_ctx *ctx,
 	memcpy(&cell, gc, sizeof cell);
 	cell.flags &= ~GRID_FLAG_SELECTED;
 	grid_set_utf8_cells(gd, start, gd->hsize + s->cy, &cell, data, n, width);
-	ci = ctx->item;
-	ci->type = REDRAW;
-	ci->x = redraw ? 0 : start;
-	ci->used = redraw ? screen_size_x(s) : width;
-	memcpy(&ci->gc, &cell, sizeof ci->gc);
-	screen_write_collect_insert(ctx, ci);
+	if (~ctx->flags & SCREEN_WRITE_HEADLESS) {
+		ci = ctx->item;
+		ci->type = REDRAW;
+		ci->x = redraw ? 0 : start;
+		ci->used = redraw ? screen_size_x(s) : width;
+		memcpy(&ci->gc, &cell, sizeof ci->gc);
+		screen_write_collect_insert(ctx, ci);
+	}
 	screen_write_set_cursor(ctx, start + width, -1);
 	return (1);
+}
+
+/* Direct-to-grid ASCII run for headless actors (eliminates write_list copy!). */
+static void
+screen_write_headless_ascii(struct screen_write_ctx *ctx,
+    const struct grid_cell *gc, const u_char *data, size_t n)
+{
+	struct screen	*s = ctx->s;
+	struct grid	*gd = s->grid;
+	u_int		 start = s->cx, end = start + (u_int)n;
+	u_int		 y = gd->hsize + s->cy;
+
+	if (gd->sized_text != NULL)
+		text_sizing_clear(gd, start, y, (u_int)n, 1, gc->bg);
+	if (start < screen_size_x(s) &&
+	    (grid_get_cell_flags(gd, start, y) & GRID_FLAG_PADDING) &&
+	    (gd->sized_text == NULL || !text_sizing_contains(gd, start, y)))
+		screen_write_clear_padding(ctx, start);
+	if (end < screen_size_x(s) &&
+	    (grid_get_cell_flags(gd, end, y) & GRID_FLAG_PADDING) &&
+	    (gd->sized_text == NULL || !text_sizing_contains(gd, end, y)))
+		screen_write_clear_padding(ctx, end);
+
+	grid_view_set_cells(gd, start, s->cy, gc, (const char *)data, n);
+	screen_write_set_cursor(ctx, end, -1);
 }
 
 /* Collect a printable ASCII prefix that fits before the next wrap. */
@@ -3404,10 +3577,10 @@ screen_write_collect_ascii_limit(struct screen_write_ctx *ctx,
     const struct grid_cell *gc, size_t len)
 {
 	struct screen *s = ctx->s;
-	struct screen_write_citem *ci = ctx->item;
 	const struct sized_text_span *span;
 	u_int limit = screen_size_x(s);
-	u_int x = s->cx + ci->used;
+	u_int x = s->cx + ((ctx->flags & SCREEN_WRITE_HEADLESS) ? 0 :
+	    ctx->item->used);
 	size_t available;
 
 	if ((s->mode & MODE_INSERT) || s->sel != NULL ||
@@ -3457,8 +3630,12 @@ screen_write_collect_add_ascii(struct screen_write_ctx *ctx,
 		if (data[n] < 0x20 || data[n] >= 0x7f)
 			break;
 	}
-	if (n != 0)
-		screen_write_collect_ascii_store(ctx, gc, data, n);
+	if (n != 0) {
+		if (ctx->flags & SCREEN_WRITE_HEADLESS)
+			screen_write_headless_ascii(ctx, gc, data, n);
+		else
+			screen_write_collect_ascii_store(ctx, gc, data, n);
+	}
 	return (n);
 }
 
@@ -3471,6 +3648,25 @@ screen_write_collect_add(struct screen_write_ctx *ctx,
 	struct screen_write_citem	*ci;
 	u_int				 sx = screen_size_x(s);
 	int				 collect;
+
+	if (ctx->flags & SCREEN_WRITE_HEADLESS) {
+		if (gc->data.width == 1 && gc->data.size == 1 &&
+		    *gc->data.data < 0x7f && !(gc->flags & GRID_FLAG_TAB) &&
+		    !(gc->attr & GRID_ATTR_CHARSET) &&
+		    !(s->mode & MODE_INSERT) && s->sel == NULL) {
+			if ((s->mode & MODE_WRAP) && s->cx > sx - 1) {
+				screen_write_linefeed(ctx, 1, 8);
+				screen_write_set_cursor(ctx, 0, -1);
+			}
+			if (screen_write_collect_ascii_limit(ctx, gc, 1) >= 1) {
+				screen_write_headless_ascii(ctx, gc,
+				    gc->data.data, 1);
+				return;
+			}
+		}
+		screen_write_cell(ctx, gc);
+		return;
+	}
 
 	/*
 	 * Don't need to check that the attributes and whatnot are still the
@@ -3773,7 +3969,6 @@ screen_write_combine(struct screen_write_ctx *ctx, const struct grid_cell *gc)
 	struct window_pane	*wp = ctx->wp;
 	struct grid		*gd = s->grid;
 	const struct utf8_data	*ud = &gc->data;
-	struct options		*oo = global_options;
 	u_int			 i, n, cx = s->cx, cy = s->cy, vis;
 	u_int			 sx = screen_size_x(s);
 	struct grid_cell	 last, tmp_gc;
@@ -3795,7 +3990,7 @@ screen_write_combine(struct screen_write_ctx *ctx, const struct grid_cell *gc)
 		zero_width = 1;
 	else if (utf8_is_vs(ud)) {
 		zero_width = 1;
-		if (options_get_number(oo, "variation-selector-always-wide"))
+		if (utf8_variation_selector_always_wide())
 			force_wide = 1;
 	} else if (ud->width == 0)
 		zero_width = 1;

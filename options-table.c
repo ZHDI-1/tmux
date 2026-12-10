@@ -1,4 +1,4 @@
-/* $OpenBSD: options-table.c,v 1.255 2026/10/26 10:38:16 nicm Exp $ */
+/* $OpenBSD: options-table.c,v 1.261 2026/12/07 11:04:05 nicm Exp $ */
 
 /*
  * Copyright (c) 2011 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -65,6 +65,10 @@ static const char *options_table_visual_bell_list[] = {
 static const char *options_table_cursor_style_list[] = {
 	"default", "blinking-block", "block", "blinking-underline", "underline",
 	"blinking-bar", "bar", NULL
+};
+static const char *options_table_copy_cursor_style_list[] = {
+	"inherit", "default", "blinking-block", "block", "blinking-underline",
+	"underline", "blinking-bar", "bar", NULL
 };
 static const char *options_table_pane_scrollbars_list[] = {
 	"off", "modal", "on", "auto-hide", NULL
@@ -331,6 +335,7 @@ const struct options_name_map options_other_names[] = {
 	{ "display-panes-active-color", "display-panes-active-colour" },
 	{ "clock-mode-color", "clock-mode-colour" },
 	{ "cursor-color", "cursor-colour" },
+	{ "copy-mode-cursor-color", "copy-mode-cursor-colour" },
 	{ "prompt-cursor-color", "prompt-cursor-colour" },
 	{ "prompt-command-cursor-color", "prompt-command-cursor-colour" },
 	{ "pane-colors", "pane-colours" },
@@ -1502,6 +1507,22 @@ const struct options_table_entry options_table[] = {
 	  .text = "Time for which 'display-panes' should show pane numbers."
 	},
 
+	{ .name = "copy-mode-cursor-colour",
+	  .type = OPTIONS_TABLE_STRING,
+	  .scope = OPTIONS_TABLE_WINDOW,
+	  .flags = OPTIONS_TABLE_IS_COLOUR,
+	  .default_str = "",
+	  .text = "Colour of the cursor in copy mode."
+	},
+
+	{ .name = "copy-mode-cursor-style",
+	  .type = OPTIONS_TABLE_CHOICE,
+	  .scope = OPTIONS_TABLE_WINDOW,
+	  .choices = options_table_copy_cursor_style_list,
+	  .default_num = 0,
+	  .text = "Style of the cursor in copy mode."
+	},
+
 	{ .name = "copy-mode-match-style",
 	  .type = OPTIONS_TABLE_STRING,
 	  .scope = OPTIONS_TABLE_WINDOW,
@@ -1851,6 +1872,15 @@ const struct options_table_entry options_table[] = {
 	  .text = "Whether typing should be sent to all panes simultaneously."
 	},
 
+	{ .name = "tiled-layout-min-columns",
+	  .type = OPTIONS_TABLE_NUMBER,
+	  .scope = OPTIONS_TABLE_WINDOW,
+	  .minimum = 1,
+	  .maximum = USHRT_MAX,
+	  .default_num = 1,
+	  .text = "Minimum number of columns in the 'tiled' layout. "
+	},
+
 	{ .name = "tiled-layout-max-columns",
 	  .type = OPTIONS_TABLE_NUMBER,
 	  .scope = OPTIONS_TABLE_WINDOW,
@@ -2108,6 +2138,8 @@ const struct options_table_entry options_table[] = {
 	    "Run when a client switches to a dark theme."),
 	OPTIONS_TABLE_HOOK("command-error", "",
 	    "Run when a command fails."),
+	OPTIONS_TABLE_HOOK("key-table-changed", "",
+	    "Run when a client's key table is changed."),
 	OPTIONS_TABLE_HOOK("marked-pane-changed", "",
 	    "Run when the marked pane is set or cleared."),
 	OPTIONS_TABLE_PANE_HOOK("pane-activity", "",

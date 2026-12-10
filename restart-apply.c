@@ -104,6 +104,116 @@ str_ptr_cmp(const void *a, const void *b)
 	return (strcmp(*sa, *sb));
 }
 
+/* Open-addressed string set for validate-only style-link accounting. */
+struct str_set {
+	char	**slots;
+	size_t	  cap;
+	size_t	  count;
+};
+
+static uint64_t
+str_set_hash(const char *s)
+{
+	uint64_t h = 1469598103934665603ULL;
+
+	while (*s != '\0') {
+		h ^= (u_char)*s++;
+		h *= 1099511628211ULL;
+	}
+	return (h);
+}
+
+static void
+str_set_free(struct str_set *ss)
+{
+	size_t i;
+
+	for (i = 0; i < ss->cap; i++)
+		free(ss->slots[i]);
+	free(ss->slots);
+	ss->slots = NULL;
+	ss->cap = ss->count = 0;
+}
+
+static void
+str_set_insert(struct str_set *ss, const char *s)
+{
+	size_t	idx, ncap, i;
+	char	**nslots;
+
+	if (s == NULL || *s == '\0')
+		return;
+	if (ss->cap == 0 || (ss->count + 1) * 2 >= ss->cap) {
+		ncap = ss->cap == 0 ? 32 : ss->cap * 2;
+		nslots = xcalloc(ncap, sizeof *nslots);
+		for (i = 0; i < ss->cap; i++) {
+			if (ss->slots[i] == NULL)
+				continue;
+			idx = (size_t)(str_set_hash(ss->slots[i]) & (ncap - 1));
+			while (nslots[idx] != NULL)
+				idx = (idx + 1) & (ncap - 1);
+			nslots[idx] = ss->slots[i];
+		}
+		free(ss->slots);
+		ss->slots = nslots;
+		ss->cap = ncap;
+	}
+	idx = (size_t)(str_set_hash(s) & (ss->cap - 1));
+	while (ss->slots[idx] != NULL) {
+		if (strcmp(ss->slots[idx], s) == 0)
+			return;
+		idx = (idx + 1) & (ss->cap - 1);
+	}
+	ss->slots[idx] = xstrdup(s);
+	ss->count++;
+}
+
+static void
+probe_style_link_cb(const char *uri, void *arg)
+{
+	str_set_insert(arg, uri);
+}
+
+static void
+probe_style_value(const char *val, struct str_set *ss)
+{
+	struct format_tree	*ft;
+	char			*expanded;
+
+	if (val == NULL || *val == '\0')
+		return;
+	if (strchr(val, '#') != NULL) {
+		ft = format_create(NULL, NULL, FORMAT_NONE, FORMAT_NOJOBS);
+		format_defaults(ft, NULL, NULL, NULL, NULL);
+		expanded = format_expand(ft, val);
+		format_free(ft);
+		style_visit_links(expanded, probe_style_link_cb, ss);
+		free(expanded);
+	} else {
+		style_visit_links(val, probe_style_link_cb, ss);
+	}
+}
+
+/* Account for one incoming hyperlink insertion during validate_only preflight. */
+void
+restart_staging_account_link(struct restart_staging *st, struct stg_term *t,
+    const char *id_str, const char *uri_str)
+{
+	if (st == NULL || t == NULL || uri_str == NULL || *uri_str == '\0')
+		return;
+	if (id_str != NULL && *id_str != '\0') {
+		if (t->hyperlinks == NULL)
+			t->hyperlinks = hyperlinks_init();
+		if (hyperlinks_has_named(t->hyperlinks, uri_str, id_str))
+			return;
+		st->replay_link_demand++;
+		if (st->replay_link_demand <= 5000)
+			(void)hyperlinks_put(t->hyperlinks, uri_str, id_str);
+	} else {
+		st->replay_link_demand++;
+	}
+}
+
 /* Apply serialized name-addressed options onto a target struct options. */
 static void
 apply_stg_options(struct options *oo, const struct stg_options *src)
@@ -949,6 +1059,30 @@ restart_staging_validate(struct restart_staging *st,
 	}
 #endif
 
+	/* Validate ancillary PRGS (OSC 7501) references against pane_map. */
+	if (st->prgs_count != 0) {
+		struct u32_idx_map	prgs_seen;
+
+		u32_idx_init(&prgs_seen, st->prgs_count);
+		for (i = 0; i < st->prgs_count; i++) {
+			u_int	pid = st->prgs[i].pane_id;
+
+			if (!u32_idx_find(&pane_map, pid, NULL)) {
+				u32_idx_free(&prgs_seen);
+				xasprintf(cause,
+				    "PRGS references unknown pane %u", pid);
+				goto out;
+			}
+			if (u32_idx_insert(&prgs_seen, pid, i) != 0) {
+				u32_idx_free(&prgs_seen);
+				xasprintf(cause,
+				    "duplicate PRGS entry for pane %u", pid);
+				goto out;
+			}
+		}
+		u32_idx_free(&prgs_seen);
+	}
+
 	/* Attach validated FD manifest to activation for claim_fd(). */
 	if (!validate_only && act != NULL && st->fd_count != 0) {
 		struct restart_fd_entry	*copy;
@@ -957,6 +1091,121 @@ restart_staging_validate(struct restart_staging *st,
 		memcpy(copy, st->fds, st->fd_count * sizeof *copy);
 		restart_activation_set_fds(act, copy, st->fd_count);
 	}
+	/* 11. Validate incoming hyperlink replay demand during preflight probe. */
+	if (validate_only) {
+		struct str_set			 style_links;
+		struct options			*saved_go = global_options;
+		struct options			*saved_gso = global_s_options;
+		struct options			*saved_gwo = global_w_options;
+		struct environ			*saved_ge = global_environ;
+		struct timeval			 saved_st = start_time;
+		const char			*saved_sp = socket_path;
+		const struct options_table_entry *oe;
+		int				 created_opts = 0;
+
+		memset(&style_links, 0, sizeof style_links);
+		/*
+		 * Populate temporary global option/environ/timestamp context
+		 * in the ephemeral preflight child so effective per-pane
+		 * pane-scrollbars-style formats expand identically to publish
+		 * without launching #() shell jobs.
+		 */
+		if (global_options == NULL) {
+			global_options = options_create(NULL);
+			global_s_options = options_create(NULL);
+			global_w_options = options_create(NULL);
+			global_environ = environ_create();
+			for (oe = options_table; oe->name != NULL; oe++) {
+				if (oe->scope & OPTIONS_TABLE_SERVER)
+					options_default(global_options, oe);
+				if (oe->scope & OPTIONS_TABLE_SESSION)
+					options_default(global_s_options, oe);
+				if (oe->scope & OPTIONS_TABLE_WINDOW)
+					options_default(global_w_options, oe);
+			}
+			apply_stg_options(global_options, &st->global_options);
+			apply_stg_options(global_s_options,
+			    &st->global_s_options);
+			apply_stg_options(global_w_options,
+			    &st->global_w_options);
+			apply_stg_environ(global_environ, &st->global_environ);
+			start_time = st->start_time;
+			if (socket_path == NULL)
+				socket_path = "/tmp/tmux-preflight";
+			format_set_probe_sessions((ssize_t)st->session_count);
+			created_opts = 1;
+		}
+		for (i = 0; i < st->term_count; i++) {
+			struct stg_term *t = &st->terms[i];
+
+			if (t->saved_cell_link_uri != NULL)
+				restart_staging_account_link(st, t,
+				    t->saved_cell_link_id,
+				    t->saved_cell_link_uri);
+		}
+		for (i = 0; i < st->osc66_count; i++) {
+			const struct stg_osc66_block *b = &st->osc66_blocks[i];
+
+			if (b->style_link_uri != NULL &&
+			    u32_idx_find(&term_map, b->term_id, &idx))
+				restart_staging_account_link(st,
+				    &st->terms[idx], b->style_link_id,
+				    b->style_link_uri);
+		}
+		/*
+		 * Count ONLY the effective per-pane pane-scrollbars-style
+		 * materialized by restart_staging_publish().
+		 */
+		for (i = 0; i < st->window_count; i++) {
+			const struct stg_window	*sw = &st->windows[i];
+			struct options		*w_oo;
+
+			w_oo = options_create(global_w_options);
+			apply_stg_options(w_oo, &sw->options);
+			for (j = 0; j < sw->pane_order_count; j++) {
+				struct options		*p_oo;
+				const struct stg_pane	*sp;
+				const char		*sval;
+
+				if (!u32_idx_find(&pane_map, sw->pane_order[j],
+				    &idx))
+					continue;
+				sp = &st->panes[idx];
+				p_oo = options_create(w_oo);
+				apply_stg_options(p_oo, &sp->options);
+				sval = options_get_string(p_oo,
+				    "pane-scrollbars-style");
+				probe_style_value(sval, &style_links);
+				options_free(p_oo);
+			}
+			options_free(w_oo);
+		}
+		if (created_opts) {
+			options_free(global_options);
+			options_free(global_s_options);
+			options_free(global_w_options);
+			environ_free(global_environ);
+			global_options = saved_go;
+			global_s_options = saved_gso;
+			global_w_options = saved_gwo;
+			global_environ = saved_ge;
+			start_time = saved_st;
+			socket_path = saved_sp;
+			format_set_probe_sessions(-1);
+		}
+		if (st->replay_link_demand + style_links.count > 5000) {
+			uint64_t demand = st->replay_link_demand +
+			    style_links.count;
+
+			str_set_free(&style_links);
+			xasprintf(cause, "checkpoint hyperlink replay demand "
+			    "(%llu) exceeds 5000 compatibility limit",
+			    (unsigned long long)demand);
+			goto out;
+		}
+		str_set_free(&style_links);
+	}
+
 	rc = 0;
 
 out:
@@ -1128,6 +1377,8 @@ restart_staging_publish(struct restart_staging *st,
 	apply_stg_options(global_s_options, &st->global_s_options);
 	apply_stg_options(global_w_options, &st->global_w_options);
 	utf8_update_width_cache();
+	utf8_set_variation_selector_always_wide(options_get_number(
+	    global_options, "variation-selector-always-wide"));
 	input_set_buffer_size(options_get_number(global_options,
 	    "input-buffer-size"));
 
@@ -1230,8 +1481,6 @@ restart_staging_publish(struct restart_staging *st,
 			wp->yoff = sp->yoff;
 			wp->flags = sp->flags | PANE_REDRAW | PANE_STYLECHANGED;
 			apply_stg_options(wp->options, &sp->options);
-			style_set_scrollbar_style_from_option(
-			    &wp->scrollbar_style, wp->options);
 			colour_palette_from_option(&wp->palette, wp->options);
 			if (sp->border_gc_set) {
 				wp->border_gc_set = 1;
@@ -1312,6 +1561,8 @@ restart_staging_publish(struct restart_staging *st,
 			s->rupper = t->rupper;
 			s->rlower = t->rlower;
 			s->mode = t->mode;
+			if (s->mode & MODE_SYNC)
+				screen_write_start_sync(wp);
 			s->default_mode = t->default_mode;
 			s->saved_cx = t->saved_cx;
 			s->saved_cy = t->saved_cy;
@@ -1403,9 +1654,10 @@ restart_staging_publish(struct restart_staging *st,
 		redraw_invalidate_scene(w);
 	}
 
-	/* 3. Apply ancillary OSC 66 and images (+ Kitty maps) onto grids. */
+	/* 3. Apply ancillary OSC 66, images (+ Kitty maps), and OSC 7501. */
 	restart_apply_osc66(st);
 	restart_apply_images(st);
+	restart_apply_program_status(st);
 
 	/* 4. Sessions, winlinks, session groups (ordered), curw, lastw. */
 	if (st->session_count != 0)
@@ -1502,6 +1754,17 @@ restart_staging_publish(struct restart_staging *st,
 
 	hooks_build_events();
 	restore_hook_monitors(st);
+
+	/*
+	 * Materialize per-pane scrollbar styles AFTER sessions are restored so
+	 * format conditions like #{server_sessions} see the live server state
+	 * identically to encode and preflight validation.
+	 */
+	RB_FOREACH(w, windows, &windows) {
+		TAILQ_FOREACH(wp, &w->panes, entry)
+			style_set_scrollbar_style_from_option(
+			    &wp->scrollbar_style, wp->options);
+	}
 
 	/* 6. Attach new binary's Thread Orchestrator and replay PDIO. */
 	for (i = 0; i < st->term_count; i++) {

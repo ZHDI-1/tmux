@@ -1,4 +1,4 @@
-/* $OpenBSD: server-client.c,v 1.530 2026/10/27 13:00:14 nicm Exp $ */
+/* $OpenBSD: server-client.c,v 1.550 2026/12/07 11:04:05 nicm Exp $ */
 
 /*
  * Copyright (c) 2009 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -44,7 +44,6 @@ static void	server_client_check_modes(struct client *);
 static void	server_client_set_title(struct client *);
 static void	server_client_set_path(struct client *);
 static void	server_client_set_progress_bar(struct client *);
-static void	server_client_reset_state(struct client *);
 static void	server_client_update_latest(struct client *);
 static int	server_client_handle_dead_key(struct window_pane *, key_code);
 static int	server_client_handle_key0(struct client *, struct key_event *,
@@ -115,18 +114,57 @@ server_client_check_nested(struct client *c)
 	return (0);
 }
 
+/* Fire client key table changed. */
+static void
+server_client_fire_key_table_changed(struct client *c, const char *old)
+{
+	struct event_payload	*ep;
+	struct cmd_find_state	 fs;
+
+	ep = event_payload_create();
+	cmd_find_from_client(&fs, c, 0);
+	event_payload_set_target(ep, &fs);
+	event_payload_set_client(ep, "client", c);
+	if (fs.s != NULL)
+		event_payload_set_session(ep, "session", fs.s);
+	if (fs.w != NULL)
+		event_payload_set_window(ep, "window", fs.w);
+	if (fs.wl != NULL)
+		event_payload_set_int(ep, "window_index", fs.wl->idx);
+	else if (fs.idx != -1)
+		event_payload_set_int(ep, "window_index", fs.idx);
+	if (fs.wp != NULL)
+		event_payload_set_pane(ep, "pane", fs.wp);
+	event_payload_set_string(ep, "key_table", "%s", c->keytable->name);
+	event_payload_set_string(ep, "old_key_table", "%s", old);
+	events_fire("key-table-changed", ep);
+}
+
 /* Set client key table. */
 void
 server_client_set_key_table(struct client *c, const char *name)
 {
+	struct key_table	*table;
+	char			*old = NULL;
+
 	if (name == NULL)
 		name = server_client_get_key_table(c);
 
+	table = key_bindings_get_table(name, 1);
+	table->references++;
+
+	if (strcmp(c->keytable->name, table->name) != 0)
+		old = xstrdup(c->keytable->name);
 	key_bindings_unref_table(c->keytable);
-	c->keytable = key_bindings_get_table(name, 1);
-	c->keytable->references++;
+
+	c->keytable = table;
 	if (gettimeofday(&c->keytable->activity_time, NULL) != 0)
 		fatal("gettimeofday failed");
+
+	if (old != NULL) {
+		server_client_fire_key_table_changed(c, old);
+		free(old);
+	}
 }
 
 static uint64_t
@@ -171,6 +209,7 @@ server_client_create(int fd)
 	setblocking(fd, 0);
 
 	c = xcalloc(1, sizeof *c);
+	c->tty.fg = c->tty.bg = -1;
 	c->references = 1;
 	c->peer = proc_add_peer(server_proc, fd, server_client_dispatch, c);
 
@@ -192,6 +231,7 @@ server_client_create(int fd)
 	for (i = 0; i < COLOUR_THEME_COUNT; i++)
 		c->theme_colours[i] = 8;
 	c->theme = THEME_UNKNOWN;
+	c->active_theme = THEME_UNKNOWN;
 
 	status_init(c);
 	status_side_init(c);
@@ -380,6 +420,11 @@ server_client_set_session(struct client *c, struct session *s)
 	c->session = s;
 	c->flags |= CLIENT_FOCUSED;
 
+	if (old == NULL && s != NULL && (c->tty.flags & TTY_OPENED)) {
+		c->active_theme = THEME_UNKNOWN;
+		server_client_update_theme_colours(c);
+	}
+
 	if (old != NULL && old->curw != NULL)
 		window_update_focus(old->curw->window);
 	if (s != NULL) {
@@ -430,6 +475,9 @@ server_client_lost(struct client *c)
 	log_debug("lost client %p", c);
 
 	if (!server_restart_is_committed()) {
+		if (c->session != NULL && c->session->curw != NULL)
+			window_update_focus(c->session->curw->window);
+
 		cmd_wait_for_client_lost(c);
 		cmdq_next(c);
 
@@ -541,7 +589,7 @@ server_client_suspend(struct client *c)
 {
 	struct session	*s = c->session;
 
-	if (s == NULL || (c->flags & CLIENT_UNATTACHEDFLAGS))
+	if (s == NULL || (c->flags & (CLIENT_UNATTACHEDFLAGS|CLIENT_CONTROL)))
 		return;
 
 	tty_stop_tty(&c->tty);
@@ -924,6 +972,21 @@ not_on_status:
 	return (0);
 }
 
+/* Is this a mouse move event? */
+static int
+server_client_is_mouse_move(struct mouse_event *m)
+{
+	if (m->sgr_type != ' ') {
+		if (!MOUSE_DRAG(m->sgr_b) || !MOUSE_RELEASE(m->sgr_b))
+			return (0);
+		return (1);
+	}
+
+	if (!MOUSE_DRAG(m->b) || !MOUSE_RELEASE(m->b) || !MOUSE_RELEASE(m->lb))
+		return (0);
+	return (1);
+}
+
 /* Check for mouse keys. */
 static key_code
 server_client_check_mouse(struct client *c, struct key_event *event)
@@ -934,8 +997,8 @@ server_client_check_mouse(struct client *c, struct key_event *event)
 	struct window_pane		*wp, *lwp = NULL;
 	u_int				 x, y, sx, sy, px, py, n, sl_mpos = 0;
 	u_int				 b, bn;
-	int				 ignore = 0;
-	int				 modal_drag = 0;
+	int				 ignore = 0, modal_drag = 0;
+	int				 have_pane_position = 0;
 	key_code			 key;
 	struct timeval			 tv;
 	struct style_range		*sr;
@@ -958,13 +1021,7 @@ server_client_check_mouse(struct client *c, struct key_event *event)
 		x = m->x, y = m->y, b = m->b;
 		ignore = 1;
 		log_debug("double-click at %u,%u", x, y);
-	} else if ((m->sgr_type != ' ' &&
-	    MOUSE_DRAG(m->sgr_b) &&
-	    MOUSE_RELEASE(m->sgr_b)) ||
-	    (m->sgr_type == ' ' &&
-	    MOUSE_DRAG(m->b) &&
-	    MOUSE_RELEASE(m->b) &&
-	    MOUSE_RELEASE(m->lb))) {
+	} else if (server_client_is_mouse_move(m)) {
 		type = KEYC_TYPE_MOUSEMOVE;
 		x = m->x, y = m->y, b = 0;
 		log_debug("move at %u,%u", x, y);
@@ -1067,6 +1124,7 @@ have_event:
 		}
 		px = px + m->ox;
 		py = py + m->oy;
+		have_pane_position = 1;
 		if (w->modal != NULL &&
 		    !window_pane_contains(w->modal, px, py)) {
 			if (lwp == w->modal &&
@@ -1217,7 +1275,7 @@ have_event:
 			if (c->tty.mouse_drag_status) {
 				c->tty.mouse_drag_x = x;
 				c->tty.mouse_drag_y = y;
-			} else {
+			} else if (have_pane_position) {
 				c->tty.mouse_drag_x = px;
 				c->tty.mouse_drag_y = py;
 			}
@@ -1225,8 +1283,10 @@ have_event:
 		c->tty.mouse_drag_flag = MOUSE_BUTTONS(b) + 1;
 
 		/* Change the pane if the drag did not start on status line. */
-		if (!c->tty.mouse_drag_status && lwp == NULL) {
-			lwp = wp = window_get_active_at(w, px, py);
+		if (!c->tty.mouse_drag_status &&
+		    have_pane_position &&
+		    lwp == NULL) {
+			wp = window_get_active_at(w, px, py);
 			if (wp != NULL)
 				c->tty.mouse_last_pane = wp->id;
 		}
@@ -1289,7 +1349,7 @@ server_client_update_theme_colours(struct client *c)
 {
 	struct format_tree	*ft;
 	const char		*name, *value;
-	enum client_theme	 theme;
+	enum client_theme	 theme, old;
 	char			*expanded;
 	u_int			 i;
 	int			 colour, option;
@@ -1299,13 +1359,11 @@ server_client_update_theme_colours(struct client *c)
 
 	option = options_get_number(global_options, "theme");
 	if (option == 1) {
+		c->active_theme = THEME_UNKNOWN;
 		for (i = 0; i < COLOUR_THEME_COUNT; i++)
 			c->theme_colours[i] = colour_theme_terminal_colour(i);
 		return;
 	}
-
-	ft = format_create(c, NULL, FORMAT_NONE, FORMAT_NOJOBS);
-	format_defaults(ft, c, NULL, NULL, NULL);
 
 	theme = c->theme;
 	if (theme == THEME_UNKNOWN)
@@ -1314,6 +1372,16 @@ server_client_update_theme_colours(struct client *c)
 		theme = THEME_LIGHT;
 	else if (option == 3)
 		theme = THEME_DARK;
+	if (theme == THEME_UNKNOWN)
+		theme = THEME_DARK;
+
+	/* Set the active theme before expanding the colour options. */
+	old = c->active_theme;
+	c->active_theme = theme;
+
+	ft = format_create(c, NULL, FORMAT_NONE, FORMAT_NOJOBS);
+	format_defaults(ft, c, NULL, NULL, NULL);
+
 	for (i = 0; i < COLOUR_THEME_COUNT; i++) {
 		c->theme_colours[i] = 8;
 		name = colour_theme_option(i, theme);
@@ -1329,6 +1397,13 @@ server_client_update_theme_colours(struct client *c)
 	}
 
 	format_free(ft);
+
+	if (theme != old && c->session != NULL && (c->tty.flags & TTY_OPENED)) {
+		if (theme == THEME_LIGHT)
+			events_fire_client("client-light-theme", c);
+		else
+			events_fire_client("client-dark-theme", c);
+	}
 }
 
 /* Is this a bracket paste key? */
@@ -1357,7 +1432,7 @@ server_client_is_assume_paste(struct client *c)
 {
 	struct session	*s = c->session;
 	struct timeval	 tv;
-	int		 t;
+	long long	 t;
 
 	if (c->flags & CLIENT_BRACKETPASTING)
 		return (0);
@@ -1659,20 +1734,13 @@ try_again:
 		goto out;
 	}
 
-	/*
-	 * No match, try the ANY key.
-	 */
+	/* No match, try the ANY key, unless this is a mouse move. */
+	if (KEYC_IS_TYPE(key, KEYC_TYPE_MOUSEMOVE))
+		goto forward_key;
 	if (key0 != KEYC_ANY) {
 		key0 = KEYC_ANY;
 		goto try_again;
 	}
-
-	/*
-	 * Binding movement keys is useless since we only turn them on when the
-	 * application requests, so don't let them exit the prefix table.
-	 */
-	if (KEYC_IS_TYPE(key, KEYC_TYPE_MOUSEMOVE))
-		goto forward_key;
 
 	/*
 	 * No match in this table. If not in the root table or if repeating
@@ -1702,9 +1770,9 @@ try_again:
 	}
 
 forward_key:
-	if (server_client_handle_dead_key(wp, key))
-		goto out;
 	if (c->flags & CLIENT_READONLY)
+		goto out;
+	if (server_client_handle_dead_key(wp, key))
 		goto out;
 	if (wp != NULL)
 		window_pane_key(wp, c, s, wl, key, m);
@@ -1810,7 +1878,9 @@ server_client_handle_key0(struct client *c, struct key_event *event,
 	 * blocked so they need to be processed immediately rather than queued.
 	 */
 	if (~c->flags & CLIENT_READONLY) {
-		if (c->message_string != NULL) {
+		if (c->message_string != NULL &&
+		    (event->key != KEYC_MOUSE ||
+		    !server_client_is_mouse_move(&event->m))) {
 			if (c->message_ignore_keys)
 				return (0);
 			status_message_clear(c);
@@ -1966,6 +2036,9 @@ server_client_loop(void)
 	RB_FOREACH(w, windows, &windows)
 		server_client_check_window_resize(w);
 
+	/* Update pane actor QoS tiers & pull fresh frame for newly visible panes. */
+	pane_actor_refresh_visibility();
+
 	/* Notify modes that pane styles may have changed. */
 	RB_FOREACH(w, windows, &windows) {
 		TAILQ_FOREACH(wp, &w->panes, entry) {
@@ -2050,7 +2123,7 @@ server_client_check_pane_resize(struct window_pane *wp)
 	struct window_pane_resize	*r, *first, *last;
 	struct timeval			 tv = { .tv_usec = 250000 };
 
-	if (TAILQ_EMPTY(&wp->resize_queue) || pane_io_resize_pending(wp))
+	if (TAILQ_EMPTY(&wp->resize_queue) || pane_actor_resize_pending(wp))
 		return;
 
 	if (!event_initialized(&wp->resize_timer))
@@ -2084,6 +2157,7 @@ server_client_check_pane_resize(struct window_pane *wp)
 		window_pane_send_resize(wp, first->sx, first->sy);
 		TAILQ_REMOVE(&wp->resize_queue, first, entry);
 		free(first);
+		pane_actor_pty_resize_flushed(wp);
 	} else if (last->sx != first->osx || last->sy != first->osy) {
 		/* Multiple resizes ending up with a different size. */
 		window_pane_send_resize(wp, last->sx, last->sy);
@@ -2187,7 +2261,7 @@ out:
 	 * accept any more data.
 	 */
 	log_debug("%s: pane %%%u is %s", __func__, wp->id, off ? "off" : "on");
-	pane_io_set_read(wp, !off);
+	pane_actor_set_read(wp, !off);
 }
 
 /* Move cursor for pane prompt. */
@@ -2205,13 +2279,13 @@ server_client_prompt_cursor(struct client *c, struct window_pane *wp, int *mode,
 	*mode &= ~MODE_CURSOR;
 
 	tty_window_offset(tty, &ox, &oy, &sx, &sy);
-	if (status_at_line(c) == 0)
+	if (options_get_number(c->session->options, "status-position") == 0)
 		py = wp->yoff;
 	else
 		py = wp->yoff + wp->sy - 1;
 	px = wp->xoff + wp->prompt_cx;
 	if (px < (int)ox || px > (int)(ox + sx) ||
-	    py < (int)oy || py > (int)(oy + sy))
+	    py < (int)oy || py >= (int)(oy + sy))
 		return (1);
 
 	*cx = px - ox;
@@ -2237,13 +2311,13 @@ server_client_prompt_cursor(struct client *c, struct window_pane *wp, int *mode,
  * tty_region/tty_reset/tty_update_mode already take care of not resetting
  * things that are already in their default state.
  */
-static void
+void
 server_client_reset_state(struct client *c)
 {
 	struct tty		*tty = &c->tty;
 	struct window		*w = c->session->curw->window;
 	struct window_pane	*wp = w->active, *loop;
-	struct screen		*s = NULL;
+	struct screen		*s = NULL, prompt_screen;
 	struct options		*oo = c->session->options;
 	int			 mode = 0, cursor, pane_mode = 0;
 	u_int			 cx = 0, cy = 0, ox, oy, sx, sy, prompt = 0;
@@ -2295,6 +2369,13 @@ server_client_reset_state(struct client *c)
 		} else {
 			prompt = server_client_prompt_cursor(c, wp, &mode, &cx,
 			    &cy);
+			if (prompt) {
+				memset(&prompt_screen, 0, sizeof prompt_screen);
+				prompt_screen.ccolour = -1;
+				prompt_set_cursor(wp->prompt, &prompt_screen);
+				s = &prompt_screen;
+				mode &= ~MODE_CURSOR_BLINKING_SET;
+			}
 		}
 		if (!prompt) {
 			cursor = 0;
@@ -2356,7 +2437,7 @@ server_client_reset_state(struct client *c)
 		if (w->menu == NULL) {
 			mode &= ~ALL_MOUSE_MODES;
 			TAILQ_FOREACH(loop, &w->panes, entry) {
-				if (loop->screen->mode & MODE_MOUSE_ALL)
+				if (pane_actor_screen_mode(loop) & MODE_MOUSE_ALL)
 					mode |= MODE_MOUSE_ALL;
 			}
 		}
@@ -2687,6 +2768,7 @@ server_client_check_redraw(struct client *c)
 			server_client_set_path(c);
 		}
 		server_client_set_progress_bar(c);
+		server_client_set_program_status(c);
 		redraw_screen(c);
 		redraw_client_damage(c);
 	}
@@ -2766,6 +2848,32 @@ server_client_set_progress_bar(struct client *c)
 		return;
 	memcpy(&c->progress_bar, pane_pb, sizeof c->progress_bar);
 	tty_set_progress_bar(&c->tty, &c->progress_bar);
+}
+
+/* Set the outer terminal's program status from the active pane. */
+void
+server_client_set_program_status(struct client *c)
+{
+	struct session		*s = c->session;
+	struct window_pane	*wp = NULL;
+
+	if (s != NULL && s->curw != NULL)
+		wp = s->curw->window->active;
+	tty_set_program_status(&c->tty, wp);
+}
+
+/* Forward a status change to clients showing the pane as active. */
+void
+server_client_program_status_changed(struct window_pane *wp)
+{
+	struct client	*c;
+	struct session	*s;
+
+	TAILQ_FOREACH(c, &clients, entry) {
+		s = c->session;
+		if (s != NULL && s->curw != NULL && s->curw->window->active == wp)
+			tty_set_program_status(&c->tty, wp);
+	}
 }
 
 /* Dispatch message from client. */
@@ -3241,12 +3349,17 @@ server_client_get_cwd(struct client *c, struct session *s)
 static uint64_t
 server_client_control_flags(struct client *c, const char *next)
 {
+	u_int	pause_age;
+	int	n;
+
 	if (strcmp(next, "pause-after") == 0) {
 		c->pause_age = 0;
 		return (CLIENT_CONTROL_PAUSEAFTER);
 	}
-	if (sscanf(next, "pause-after=%u", &c->pause_age) == 1) {
-		c->pause_age *= 1000;
+	if (sscanf(next, "pause-after=%u%n", &pause_age, &n) == 1 &&
+	    next[n] == '\0' &&
+	    pause_age <= UINT_MAX / 1000) {
+		c->pause_age = pause_age * 1000;
 		return (CLIENT_CONTROL_PAUSEAFTER);
 	}
 	if (strcmp(next, "no-output") == 0)
@@ -3430,13 +3543,7 @@ server_client_report_theme(struct client *c, enum client_theme theme)
 {
 	enum client_theme	 old = c->theme;
 
-	if (theme == THEME_LIGHT) {
-		c->theme = THEME_LIGHT;
-		events_fire_client("client-light-theme", c);
-	} else {
-		c->theme = THEME_DARK;
-		events_fire_client("client-dark-theme", c);
-	}
+	c->theme = theme;
 
 	/*
 	 * If the theme has changed, update the theme colours and redraw the
