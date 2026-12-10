@@ -2689,7 +2689,7 @@ static void *
 format_cb_pane_key_mode(struct format_tree *ft)
 {
 	if (ft->wp != NULL && ft->wp->screen != NULL) {
-		switch (ft->wp->screen->mode & EXTENDED_KEY_MODES) {
+		switch (pane_actor_screen_mode(ft->wp) & EXTENDED_KEY_MODES) {
 		case MODE_KEYS_EXTENDED:
 			return (xstrdup("Ext 1"));
 		case MODE_KEYS_EXTENDED_2:
@@ -3087,6 +3087,15 @@ format_cb_server_restart_generation(__unused struct format_tree *ft)
 	return (format_printf("%u", server_restart_generation()));
 }
 
+/* Optional preflight session count override (negative = disabled). */
+static ssize_t	format_probe_sessions = -1;
+
+void
+format_set_probe_sessions(ssize_t count)
+{
+	format_probe_sessions = count;
+}
+
 /* Callback for server_sessions. */
 static void *
 format_cb_server_sessions(__unused struct format_tree *ft)
@@ -3094,6 +3103,8 @@ format_cb_server_sessions(__unused struct format_tree *ft)
 	struct session	*s;
 	u_int		 n = 0;
 
+	if (format_probe_sessions >= 0)
+		return (format_printf("%zu", (size_t)format_probe_sessions));
 	RB_FOREACH(s, sessions, &sessions)
 		n++;
 	return (format_printf("%u", n));

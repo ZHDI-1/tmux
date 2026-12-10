@@ -719,7 +719,7 @@ grid_visit_style_value(const char *val, struct grid_str_set *ss)
 
 	if (val == NULL || *val == '\0')
 		return;
-	if (strstr(val, "#{") != NULL || strstr(val, "#(") != NULL) {
+	if (strchr(val, '#') != NULL) {
 		ft = format_create(NULL, NULL, FORMAT_NONE, FORMAT_NOJOBS);
 		format_defaults(ft, NULL, NULL, NULL, NULL);
 		expanded = format_expand(ft, val);

@@ -182,7 +182,7 @@ probe_style_value(const char *val, struct str_set *ss)
 
 	if (val == NULL || *val == '\0')
 		return;
-	if (strstr(val, "#{") != NULL || strstr(val, "#(") != NULL) {
+	if (strchr(val, '#') != NULL) {
 		ft = format_create(NULL, NULL, FORMAT_NONE, FORMAT_NOJOBS);
 		format_defaults(ft, NULL, NULL, NULL, NULL);
 		expanded = format_expand(ft, val);
@@ -1131,7 +1131,8 @@ restart_staging_validate(struct restart_staging *st,
 			apply_stg_environ(global_environ, &st->global_environ);
 			start_time = st->start_time;
 			if (socket_path == NULL)
-				socket_path = "";
+				socket_path = "/tmp/tmux-preflight";
+			format_set_probe_sessions((ssize_t)st->session_count);
 			created_opts = 1;
 		}
 		for (i = 0; i < st->term_count; i++) {
@@ -1190,6 +1191,7 @@ restart_staging_validate(struct restart_staging *st,
 			global_environ = saved_ge;
 			start_time = saved_st;
 			socket_path = saved_sp;
+			format_set_probe_sessions(-1);
 		}
 		if (st->replay_link_demand + style_links.count > 5000) {
 			uint64_t demand = st->replay_link_demand +
@@ -1479,8 +1481,6 @@ restart_staging_publish(struct restart_staging *st,
 			wp->yoff = sp->yoff;
 			wp->flags = sp->flags | PANE_REDRAW | PANE_STYLECHANGED;
 			apply_stg_options(wp->options, &sp->options);
-			style_set_scrollbar_style_from_option(
-			    &wp->scrollbar_style, wp->options);
 			colour_palette_from_option(&wp->palette, wp->options);
 			if (sp->border_gc_set) {
 				wp->border_gc_set = 1;
@@ -1754,6 +1754,17 @@ restart_staging_publish(struct restart_staging *st,
 
 	hooks_build_events();
 	restore_hook_monitors(st);
+
+	/*
+	 * Materialize per-pane scrollbar styles AFTER sessions are restored so
+	 * format conditions like #{server_sessions} see the live server state
+	 * identically to encode and preflight validation.
+	 */
+	RB_FOREACH(w, windows, &windows) {
+		TAILQ_FOREACH(wp, &w->panes, entry)
+			style_set_scrollbar_style_from_option(
+			    &wp->scrollbar_style, wp->options);
+	}
 
 	/* 6. Attach new binary's Thread Orchestrator and replay PDIO. */
 	for (i = 0; i < st->term_count; i++) {

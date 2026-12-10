@@ -2157,6 +2157,7 @@ server_client_check_pane_resize(struct window_pane *wp)
 		window_pane_send_resize(wp, first->sx, first->sy);
 		TAILQ_REMOVE(&wp->resize_queue, first, entry);
 		free(first);
+		pane_actor_pty_resize_flushed(wp);
 	} else if (last->sx != first->osx || last->sy != first->osy) {
 		/* Multiple resizes ending up with a different size. */
 		window_pane_send_resize(wp, last->sx, last->sy);

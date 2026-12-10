@@ -1917,6 +1917,8 @@ window_pane_clear_resizes(struct window_pane *wp,
 		TAILQ_REMOVE(&wp->resize_queue, r, entry);
 		free(r);
 	}
+	if (except == NULL)
+		pane_actor_pty_resize_flushed(wp);
 }
 
 void
@@ -3423,8 +3425,7 @@ window_pane_create_restored(struct window *w, u_int id, u_int sx, u_int sy,
 	wp->pipe_fd = -1;
 	wp->control_bg = -1;
 	wp->control_fg = -1;
-	style_set_scrollbar_style_from_option(&wp->scrollbar_style,
-	    wp->options);
+	style_set(&wp->scrollbar_style, &grid_default_cell);
 	colour_palette_init(&wp->palette);
 	colour_palette_from_option(&wp->palette, wp->options);
 	screen_init(&wp->base, sx, sy, hlimit);

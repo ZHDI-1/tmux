@@ -155,6 +155,7 @@ void	 pane_actor_scroll_stats(const struct window_pane *, u_int *, u_int *,
 /* Async resize & copy-mode reflow (serialized on Background Pool P4). */
 int	 pane_actor_resize(struct window_pane *);
 int	 pane_actor_resize_pending(struct window_pane *);
+void	 pane_actor_pty_resize_flushed(struct window_pane *);
 int	 pane_actor_resize_copy(struct window_pane *);
 void	 pane_actor_apply_copy_job(struct pane_copy_job *, struct screen *,
 	     u_int *, u_int *, u_int *, u_int *);
