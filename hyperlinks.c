@@ -43,15 +43,25 @@
  */
 
 #define MAX_HYPERLINKS 5000
-#define MAX_HYPERLINKS_PER_SET_MIN 64U
+#define HYPERLINKS_QUOTA_CHUNK 128U
 #define HYPERLINKS_EXT_BATCH 1024LL
 
 static long long hyperlinks_next_external_id = 1;
-static u_int global_hyperlinks_sets;
 static uint64_t hyperlinks_main_epoch = 1;
 static const char hyperlinks_empty_id[] = "";
 static __thread long long hyperlinks_tls_ext_next;
 static __thread long long hyperlinks_tls_ext_end;
+
+struct hyperlinks;
+TAILQ_HEAD(hyperlinks_set_list, hyperlinks);
+
+static pthread_mutex_t global_sets_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct hyperlinks_set_list global_sets =
+    TAILQ_HEAD_INITIALIZER(global_sets);
+static u_int global_reserved;
+static u_int global_active_sets;
+static u_int global_reserved_atomic;
+static u_int global_active_atomic;
 
 struct hyperlinks_uri {
 	struct hyperlinks	*tree;
@@ -74,9 +84,11 @@ struct hyperlinks {
 	pthread_mutex_t			lock;
 	u_int				next_inner;
 	u_int				count;
-	u_int				references;
+	u_int				quota; /* written under global+hl lock */
+	u_int				references; /* atomic */
 	int				has_touched;
 	uint64_t			touched_epoch;
+	TAILQ_ENTRY(hyperlinks)		global_entry;
 	struct hyperlinks_list		list;
 	struct hyperlinks_list		retired;
 	struct hyperlinks_by_inner_tree	by_inner;
@@ -94,21 +106,6 @@ hyperlinks_alloc_ext_id(void)
 		hyperlinks_tls_ext_end = base + HYPERLINKS_EXT_BATCH;
 	}
 	return (hyperlinks_tls_ext_next++);
-}
-
-static u_int
-hyperlinks_per_set_limit(void)
-{
-	u_int sets = __atomic_load_n(&global_hyperlinks_sets, __ATOMIC_RELAXED);
-	u_int limit;
-
-	if (sets <= 1)
-		return (MAX_HYPERLINKS);
-	/* Keep total across panes within v1's 5,000 cap for clean downgrade. */
-	limit = MAX_HYPERLINKS / sets;
-	if (limit < MAX_HYPERLINKS_PER_SET_MIN)
-		limit = MAX_HYPERLINKS_PER_SET_MIN;
-	return (limit);
 }
 
 static int
@@ -205,6 +202,132 @@ hyperlinks_drain_retired_locked(struct hyperlinks *hl,
 	}
 }
 
+/*
+ * Trim donor down to new_quota under global_sets_lock -> donor->lock.
+ * Evicted entries are moved to doomed (or donor->retired if Main touched
+ * donor in the current epoch) so sum(count) <= global_reserved <= 5000 always.
+ */
+static void
+hyperlinks_trim_donor_locked(struct hyperlinks *donor, u_int take,
+    struct hyperlinks_list *doomed)
+{
+	struct hyperlinks_uri	*evict;
+	uint64_t		 cur_epoch;
+	u_int			 new_quota;
+	int			 can_free_now;
+
+	pthread_mutex_lock(&donor->lock);
+	cur_epoch = __atomic_load_n(&hyperlinks_main_epoch, __ATOMIC_ACQUIRE);
+	can_free_now = (!donor->has_touched ||
+	    donor->touched_epoch != cur_epoch);
+	if (can_free_now)
+		hyperlinks_drain_retired_locked(donor, doomed, cur_epoch);
+	new_quota = donor->quota - take;
+	while (donor->count > new_quota) {
+		evict = TAILQ_FIRST(&donor->list);
+		hyperlinks_unlink_locked(donor, evict);
+		if (can_free_now)
+			TAILQ_INSERT_TAIL(doomed, evict, list_entry);
+		else
+			TAILQ_INSERT_TAIL(&donor->retired, evict, list_entry);
+	}
+	if (donor->quota > 0 && new_quota == 0 && global_active_sets > 0)
+		global_active_sets--;
+	donor->quota = new_quota;
+	global_reserved -= take;
+	pthread_mutex_unlock(&donor->lock);
+}
+
+/*
+ * Acquire or rebalance quota for hl from the global MAX_HYPERLINKS (5,000)
+ * budget. Strict lock order: global_sets_lock -> per-set hl->lock.
+ * Never called on steady-state puts once a set has reached its fair share.
+ */
+static void
+hyperlinks_grow_quota(struct hyperlinks *hl)
+{
+	struct hyperlinks_list	 doomed = TAILQ_HEAD_INITIALIZER(doomed);
+	struct hyperlinks	*donor, *next;
+	u_int			 active, fair, give = 0, want = 0, stolen = 0;
+
+	pthread_mutex_lock(&global_sets_lock);
+
+	active = global_active_sets + (hl->quota == 0 ? 1U : 0U);
+	fair = active > 0 ? (MAX_HYPERLINKS / active) : MAX_HYPERLINKS;
+
+	if (global_reserved < MAX_HYPERLINKS) {
+		u_int avail = MAX_HYPERLINKS - global_reserved;
+
+		give = avail < HYPERLINKS_QUOTA_CHUNK ?
+		    avail : HYPERLINKS_QUOTA_CHUNK;
+		pthread_mutex_lock(&hl->lock);
+		if (hl->quota == 0)
+			global_active_sets++;
+		hl->quota += give;
+		global_reserved += give;
+		pthread_mutex_unlock(&hl->lock);
+	}
+
+	if (hl->quota == 0)
+		want = (fair > 0 && fair < HYPERLINKS_QUOTA_CHUNK) ?
+		    fair : (fair > 0 ? HYPERLINKS_QUOTA_CHUNK : 1U);
+	else if (give == 0 && hl->quota < fair) {
+		want = fair - hl->quota;
+		if (want > HYPERLINKS_QUOTA_CHUNK)
+			want = HYPERLINKS_QUOTA_CHUNK;
+	}
+
+	if (want > 0) {
+		u_int floor = fair > 0 ? fair : 1U;
+
+		TAILQ_FOREACH_SAFE(donor, &global_sets, global_entry, next) {
+			u_int take;
+
+			if (donor == hl || donor->quota <= floor)
+				continue;
+			take = donor->quota - floor;
+			if (take > want)
+				take = want;
+			hyperlinks_trim_donor_locked(donor, take, &doomed);
+			stolen += take;
+			want -= take;
+			if (want == 0)
+				break;
+		}
+		/* >5,000 active sets: round-robin steal 1 slot from oldest donor. */
+		if (hl->quota == 0 && stolen == 0) {
+			TAILQ_FOREACH_SAFE(donor, &global_sets, global_entry,
+			    next) {
+				if (donor == hl || donor->quota == 0)
+					continue;
+				hyperlinks_trim_donor_locked(donor, 1U,
+				    &doomed);
+				TAILQ_REMOVE(&global_sets, donor, global_entry);
+				TAILQ_INSERT_TAIL(&global_sets, donor,
+				    global_entry);
+				stolen = 1U;
+				break;
+			}
+		}
+		if (stolen > 0) {
+			pthread_mutex_lock(&hl->lock);
+			if (hl->quota == 0)
+				global_active_sets++;
+			hl->quota += stolen;
+			global_reserved += stolen;
+			pthread_mutex_unlock(&hl->lock);
+		}
+	}
+
+	__atomic_store_n(&global_reserved_atomic, global_reserved,
+	    __ATOMIC_RELEASE);
+	__atomic_store_n(&global_active_atomic, global_active_sets,
+	    __ATOMIC_RELEASE);
+	pthread_mutex_unlock(&global_sets_lock);
+
+	hyperlinks_free_list(&doomed);
+}
+
 /* Store a new hyperlink or return if it already exists. */
 u_int
 hyperlinks_put(struct hyperlinks *hl, const char *uri_in,
@@ -216,7 +339,7 @@ hyperlinks_put(struct hyperlinks *hl, const char *uri_in,
 	const char		*internal_id;
 	long long		 ext_id;
 	uint64_t		 cur_epoch;
-	u_int			 inner, limit;
+	u_int			 inner, active, fair, retries = 0;
 	int			 can_free_now;
 
 	if (hl == NULL)
@@ -249,9 +372,8 @@ hyperlinks_put(struct hyperlinks *hl, const char *uri_in,
 		}
 	}
 
-	limit = hyperlinks_per_set_limit();
-
 	pthread_mutex_lock(&hl->lock);
+retry_quota:
 	cur_epoch = __atomic_load_n(&hyperlinks_main_epoch, __ATOMIC_ACQUIRE);
 	if (*internal_id != '\0') {
 		find.uri = uri;
@@ -268,6 +390,27 @@ hyperlinks_put(struct hyperlinks *hl, const char *uri_in,
 			hyperlinks_free_list(&doomed);
 			return (inner);
 		}
+	}
+
+	active = __atomic_load_n(&global_active_atomic, __ATOMIC_RELAXED);
+	fair = active > 0 ? (MAX_HYPERLINKS / active) : MAX_HYPERLINKS;
+	if (retries < 2 &&
+	    (hl->quota == 0 ||
+	    (hl->count >= hl->quota &&
+	    (__atomic_load_n(&global_reserved_atomic, __ATOMIC_RELAXED) <
+	    MAX_HYPERLINKS || hl->quota < fair)))) {
+		retries++;
+		pthread_mutex_unlock(&hl->lock);
+		hyperlinks_grow_quota(hl);
+		pthread_mutex_lock(&hl->lock);
+		goto retry_quota;
+	}
+	if (hl->quota == 0) {
+		pthread_mutex_unlock(&hl->lock);
+		free(uri);
+		if (internal_id != hyperlinks_empty_id)
+			free((void *)internal_id);
+		return (0);
 	}
 
 	hlu = xcalloc(1, sizeof *hlu);
@@ -289,15 +432,13 @@ hyperlinks_put(struct hyperlinks *hl, const char *uri_in,
 	hl->count++;
 
 	/*
-	 * Evict per-pane directly on the calling thread under hl->lock.
-	 * If Main has not called hyperlinks_get() on this hl during the
-	 * current event-loop epoch, free immediately outside hl->lock;
-	 * otherwise defer to hl->retired until Main advances hyperlinks_main_epoch.
+	 * Evict per-pane directly on the calling thread under hl->lock to
+	 * maintain hl->count <= hl->quota (sum(quota) <= MAX_HYPERLINKS).
 	 */
 	can_free_now = (!hl->has_touched || hl->touched_epoch != cur_epoch);
 	if (can_free_now)
 		hyperlinks_drain_retired_locked(hl, &doomed, cur_epoch);
-	while (hl->count > limit) {
+	while (hl->count > hl->quota) {
 		evict = TAILQ_FIRST(&hl->list);
 		hyperlinks_unlink_locked(hl, evict);
 		if (can_free_now)
@@ -372,7 +513,10 @@ hyperlinks_init(void)
 	RB_INIT(&hl->by_uri);
 	RB_INIT(&hl->by_inner);
 	hl->references = 1;
-	__atomic_add_fetch(&global_hyperlinks_sets, 1, __ATOMIC_RELAXED);
+
+	pthread_mutex_lock(&global_sets_lock);
+	TAILQ_INSERT_TAIL(&global_sets, hl, global_entry);
+	pthread_mutex_unlock(&global_sets_lock);
 	return (hl);
 }
 
@@ -382,9 +526,7 @@ hyperlinks_copy(struct hyperlinks *hl)
 {
 	if (hl == NULL)
 		return (NULL);
-	pthread_mutex_lock(&hl->lock);
-	hl->references++;
-	pthread_mutex_unlock(&hl->lock);
+	__atomic_add_fetch(&hl->references, 1, __ATOMIC_RELAXED);
 	return (hl);
 }
 
@@ -400,6 +542,7 @@ hyperlinks_reset(struct hyperlinks *hl)
 	if (hl == NULL)
 		return;
 
+	pthread_mutex_lock(&global_sets_lock);
 	pthread_mutex_lock(&hl->lock);
 	cur_epoch = __atomic_load_n(&hyperlinks_main_epoch, __ATOMIC_ACQUIRE);
 	can_free_now = (!hl->has_touched || hl->touched_epoch != cur_epoch);
@@ -412,7 +555,18 @@ hyperlinks_reset(struct hyperlinks *hl)
 		else
 			TAILQ_INSERT_TAIL(&hl->retired, hlu, list_entry);
 	}
+	if (hl->quota > 0) {
+		global_reserved -= hl->quota;
+		hl->quota = 0;
+		if (global_active_sets > 0)
+			global_active_sets--;
+		__atomic_store_n(&global_reserved_atomic, global_reserved,
+		    __ATOMIC_RELEASE);
+		__atomic_store_n(&global_active_atomic, global_active_sets,
+		    __ATOMIC_RELEASE);
+	}
 	pthread_mutex_unlock(&hl->lock);
+	pthread_mutex_unlock(&global_sets_lock);
 
 	hyperlinks_free_list(&doomed);
 }
@@ -423,31 +577,37 @@ hyperlinks_free(struct hyperlinks *hl)
 {
 	struct hyperlinks_uri	*hlu, *hlu1;
 	struct hyperlinks_list	 doomed = TAILQ_HEAD_INITIALIZER(doomed);
-	int			 drop;
 
 	if (hl == NULL)
 		return;
-	pthread_mutex_lock(&hl->lock);
-	drop = (--hl->references == 0);
-	if (drop) {
-		TAILQ_FOREACH_SAFE(hlu, &hl->list, list_entry, hlu1) {
-			hyperlinks_unlink_locked(hl, hlu);
-			TAILQ_INSERT_TAIL(&doomed, hlu, list_entry);
-		}
-		while ((hlu = TAILQ_FIRST(&hl->retired)) != NULL) {
-			TAILQ_REMOVE(&hl->retired, hlu, list_entry);
-			TAILQ_INSERT_TAIL(&doomed, hlu, list_entry);
-		}
-	}
-	pthread_mutex_unlock(&hl->lock);
+	if (__atomic_sub_fetch(&hl->references, 1, __ATOMIC_ACQ_REL) != 0)
+		return;
 
-	if (drop) {
-		__atomic_sub_fetch(&global_hyperlinks_sets, 1,
-		    __ATOMIC_RELAXED);
-		pthread_mutex_destroy(&hl->lock);
-		hyperlinks_free_list(&doomed);
-		free(hl);
+	pthread_mutex_lock(&global_sets_lock);
+	TAILQ_REMOVE(&global_sets, hl, global_entry);
+	if (hl->quota > 0) {
+		global_reserved -= hl->quota;
+		hl->quota = 0;
+		if (global_active_sets > 0)
+			global_active_sets--;
+		__atomic_store_n(&global_reserved_atomic, global_reserved,
+		    __ATOMIC_RELEASE);
+		__atomic_store_n(&global_active_atomic, global_active_sets,
+		    __ATOMIC_RELEASE);
 	}
+	pthread_mutex_unlock(&global_sets_lock);
+
+	TAILQ_FOREACH_SAFE(hlu, &hl->list, list_entry, hlu1) {
+		hyperlinks_unlink_locked(hl, hlu);
+		TAILQ_INSERT_TAIL(&doomed, hlu, list_entry);
+	}
+	while ((hlu = TAILQ_FIRST(&hl->retired)) != NULL) {
+		TAILQ_REMOVE(&hl->retired, hlu, list_entry);
+		TAILQ_INSERT_TAIL(&doomed, hlu, list_entry);
+	}
+	pthread_mutex_destroy(&hl->lock);
+	hyperlinks_free_list(&doomed);
+	free(hl);
 }
 
 int

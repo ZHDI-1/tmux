@@ -67,6 +67,7 @@ static u_int	next_active_point;
 struct window_pane_input_data {
 	struct cmdq_item	*item;
 	u_int			 wp;
+	uint64_t		 spawn_gen;
 	struct client_file	*file;
 };
 
@@ -1946,6 +1947,12 @@ window_pane_resize(struct window_pane *wp, u_int sx, u_int sy)
 		 * CSI ?1049h calling window_pane_clear_resizes) cannot free r.
 		 */
 		pane_actor_invalidate_for_resize(wp);
+		screen_write_stop_sync(wp);
+		if (wp->sx != sx || wp->sy != sy) {
+			/* Superseded by a nested layout resize during barrier replay. */
+			pane_actor_release_main(wp);
+			return;
+		}
 		r = xmalloc(sizeof *r);
 		r->sx = sx;
 		r->sy = sy;
@@ -2002,6 +2009,13 @@ window_pane_set_mode(struct window_pane *wp, struct window_pane *swp,
 		TAILQ_REMOVE(&wp->modes, wme, entry);
 		TAILQ_INSERT_HEAD(&wp->modes, wme, entry);
 	} else {
+		/*
+		 * Synchronize the source pane BEFORE inserting an uninitialized
+		 * copy-mode entry into wp->modes so any replayed colour query
+		 * that evaluates pane formats never observes a NULL backing.
+		 */
+		if (mode == &window_copy_mode && swp != NULL)
+			pane_actor_sync_screen(swp, 1);
 		wme = xcalloc(1, sizeof *wme);
 		wme->wp = wp;
 		wme->swp = swp;
@@ -2790,6 +2804,9 @@ window_pane_input_callback(struct client *c, __unused const char *path,
 	size_t				 len = EVBUFFER_LENGTH(buffer);
 
 	wp = window_pane_find_by_id(cdata->wp);
+	if (wp != NULL &&
+	    (wp->spawn_gen != cdata->spawn_gen || (~wp->flags & PANE_EMPTY)))
+		wp = NULL;
 	if (cdata->file != NULL && wp == NULL) {
 		c->retval = 1;
 		c->flags |= CLIENT_EXIT;
@@ -2824,6 +2841,7 @@ window_pane_start_input(struct window_pane *wp, struct cmdq_item *item,
 	cdata = xmalloc(sizeof *cdata);
 	cdata->item = item;
 	cdata->wp = wp->id;
+	cdata->spawn_gen = wp->spawn_gen;
 	cdata->file = file_read(c, "-", window_pane_input_callback, cdata);
 	c->references++;
 

@@ -95,7 +95,7 @@ cmd_paste_buffer_exec(struct cmd *self, struct cmdq_item *item)
 		}
 		seplen = strlen(sepstr);
 
-		bp = bracket && (pane_actor_screen_mode(wp) & MODE_BRACKETPASTE);
+		bp = bracket && (pane_actor_base_mode(wp) & MODE_BRACKETPASTE);
 
 		if (bp)
 			bufferevent_write(wp->event, "\033[200~", 6);

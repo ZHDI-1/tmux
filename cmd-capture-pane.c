@@ -314,6 +314,14 @@ cmd_capture_pane_history(struct args *args, struct cmdq_item *item,
 		nE = args_strtonum_and_expand(args, 'E', INT_MIN, SHRT_MAX,
 		    item, &causeE);
 
+	/*
+	 * Re-sync full history AFTER expanding -S/-E because format variables
+	 * like #{pane_tabs} or #{cursor_character} can install a viewport-only
+	 * snapshot onto wp->base during bound expansion.
+	 */
+	if (!args_has(args, 'a'))
+		pane_actor_sync_screen(wp, 1);
+
 	sx = screen_size_x(&wp->base);
 	if (args_has(args, 'a')) {
 		gd = wp->base.saved_grid;

@@ -282,7 +282,6 @@ grid_retain_line(struct grid_line *dst, const struct grid_line *src)
 {
 	*dst = *src;
 	dst->shared = 0;
-	dst->job_flags = 0;
 	if (dst->celldata != NULL) {
 		xpool_retain(dst->celldata);
 		dst->shared |= GRID_SHARE_CELLS;
@@ -2069,7 +2068,6 @@ grid_reflow_retain(struct grid_reflow *rf, struct grid_line *dst,
 	if (src == &rf->pending) {
 		*dst = *src;
 		dst->shared = 0;
-		dst->job_flags = 0;
 		if (src->cellsize != 0) {
 			dst->celldata = xpool_reallocarray_private(NULL,
 			    src->cellsize, sizeof *dst->celldata);

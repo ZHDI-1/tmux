@@ -451,6 +451,7 @@ cmd_join_pane_move_to_window(struct window_pane *wp, struct window *dst_w)
 	options_set_parent(oo, dst_w->options);
 	style_set_scrollbar_style_from_option(&wp->scrollbar_style, oo);
 	wp->flags |= (PANE_STYLECHANGED|PANE_THEMECHANGED);
+	pane_actor_refresh_config(wp);
 }
 
 static enum cmd_retval

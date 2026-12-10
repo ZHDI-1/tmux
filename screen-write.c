@@ -1586,6 +1586,22 @@ screen_write_sync_clear_dirty(struct window_pane *wp)
 	}
 }
 
+/* Mark the entire viewport dirty for synchronized output flush on Main. */
+void
+screen_write_sync_mark_all_dirty(struct window_pane *wp)
+{
+	struct screen	*s;
+
+	if (wp == NULL || wp->base.grid == NULL)
+		return;
+	s = &wp->base;
+	if (screen_size_y(s) == 0)
+		return;
+	screen_write_sync_allocate_dirty(wp, screen_size_x(s), screen_size_y(s));
+	screen_write_sync_set_dirty(wp, 0, screen_size_y(s) - 1);
+	wp->sync_scrolled = 0;
+}
+
 /* Defer scrolling until the synchronized update ends. */
 static void
 screen_write_sync_scroll_dirty(struct screen_write_ctx *ctx)

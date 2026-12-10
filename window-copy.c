@@ -51,7 +51,7 @@ static void	window_copy_redraw_selection(struct window_mode_entry *, u_int);
 static void	window_copy_redraw_lines(struct window_mode_entry *, u_int,
 		    u_int);
 static void	window_copy_redraw_screen(struct window_mode_entry *);
-static void	window_copy_do_refresh(struct window_mode_entry *, int);
+static int	window_copy_do_refresh(struct window_mode_entry *, int);
 static void	window_copy_refresh_timer(int, short, void *);
 static void	window_copy_refresh_arm(struct window_mode_entry *);
 static int	window_copy_refresh_allowed(struct window_mode_entry *);
@@ -555,7 +555,6 @@ window_copy_init(struct window_mode_entry *wme,
 	struct screen_write_ctx		 ctx;
 	u_int				 i, cx, cy;
 
-	pane_actor_sync_screen(wp, 1);
 	data = window_copy_common_init(wme);
 	data->backing = window_copy_clone_screen(base, &data->screen, &cx, &cy,
 	    wme->swp != wme->wp);
@@ -1073,10 +1072,13 @@ static void
 window_copy_formats(struct window_mode_entry *wme, struct format_tree *ft)
 {
 	struct window_copy_mode_data	*data = wme->data;
-	u_int				 hsize = screen_hsize(data->backing);
-	u_int				 position, limit;
+	u_int				 hsize, position, limit;
 	const struct grid_line		*gl;
 	time_t				 t;
+
+	if (data == NULL || data->backing == NULL)
+		return;
+	hsize = screen_hsize(data->backing);
 
 	gl = grid_get_line(data->backing->grid, hsize - data->oy);
 	t = grid_line_time(gl);
@@ -1258,8 +1260,8 @@ window_copy_resize(struct window_mode_entry *wme, u_int sx, u_int sy)
 		data->resize_token = 0;
 		return;
 	}
-	if (grid_worker_eligible(gd) && gd->hsize >= 4096 && gd->sx != sx &&
-	    pane_actor_resize_copy(wme->wp))
+	if (!data->viewmode && grid_worker_eligible(gd) && gd->hsize >= 4096 &&
+	    gd->sx != sx && pane_actor_resize_copy(wme->wp))
 		return;
 	window_copy_resize_now(wme, sx, sy);
 }
@@ -1274,6 +1276,8 @@ window_copy_actor_submit(struct window_pane *wp, struct pane_actor *actor)
 	if (wme == NULL || wme->mode->resize != window_copy_resize)
 		return (0);
 	data = wme->data;
+	if (data->viewmode)
+		return (0);
 	if (screen_size_x(&data->screen) == wp->sx &&
 	    screen_size_y(&data->screen) == wp->sy)
 		return (0);
@@ -3367,7 +3371,7 @@ window_copy_cmd_search_forward_incremental_regex(
  * to the bottom so new output stays visible; otherwise keep the same lines on
  * screen. Driven by the automatic refresh timer.
  */
-static void
+static int
 window_copy_do_refresh(struct window_mode_entry *wme, int follow)
 {
 	struct window_pane		*wp = wme->swp;
@@ -3375,7 +3379,7 @@ window_copy_do_refresh(struct window_mode_entry *wme, int follow)
 	u_int				 oy_from_top;
 
 	if (data->resize_token != 0)
-		return; /* Retry on the next refresh tick after publication. */
+		return (0); /* Retry on the next refresh tick after publication. */
 
 	/* Ensure wp->base has a fresh full-history snapshot (not a viewport shell). */
 	pane_actor_sync_screen(wp, 1);
@@ -3404,6 +3408,7 @@ window_copy_do_refresh(struct window_mode_entry *wme, int follow)
 	}
 
 	window_copy_size_changed(wme);
+	return (1);
 }
 
 static void
@@ -3452,11 +3457,12 @@ window_copy_refresh_timer(__unused int fd, __unused short events, void *arg)
 	    data->cursordrag == CURSORDRAG_NONE) {
 		follow = (data->oy == 0 &&
 		    data->cy == screen_size_y(&data->screen) - 1);
-		window_copy_do_refresh(wme, follow);
-		window_copy_redraw_screen(wme);
-		/* The timer runs outside key handling, so force a repaint. */
-		wp->flags |= PANE_REDRAW;
-		wp->flags &= ~PANE_UNSEENCHANGES;
+		if (window_copy_do_refresh(wme, follow)) {
+			window_copy_redraw_screen(wme);
+			/* The timer runs outside key handling, so force a repaint. */
+			wp->flags |= PANE_REDRAW;
+			wp->flags &= ~PANE_UNSEENCHANGES;
+		}
 	}
 
 	window_copy_refresh_arm(wme);
@@ -3495,7 +3501,8 @@ window_copy_cmd_refresh_now(struct window_copy_cmd_state *cs)
 
 	follow = (data->oy == 0 &&
 	    data->cy == screen_size_y(&data->screen) - 1);
-	window_copy_do_refresh(wme, follow);
+	if (!window_copy_do_refresh(wme, follow))
+		return (WINDOW_COPY_CMD_NOTHING);
 	wp->flags &= ~PANE_UNSEENCHANGES;
 
 	return (WINDOW_COPY_CMD_REDRAW);

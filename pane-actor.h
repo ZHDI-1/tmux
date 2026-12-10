@@ -178,6 +178,7 @@ void	 pane_actor_note_sync_mode(struct pane_actor *, int);
 size_t	 input_actor_parse(struct input_ctx *, struct pane_actor *,
 	     struct screen *, const u_char *, size_t, int);
 int	 input_actor_is_paused(const struct input_ctx *);
+int	 input_actor_did_yield(const struct input_ctx *);
 uint64_t input_actor_ground_deadline(const struct input_ctx *);
 void	 input_actor_run_barrier(struct window_pane *);
 void	 input_actor_apply_se(struct window_pane *,

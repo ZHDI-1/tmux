@@ -1746,6 +1746,12 @@ input_actor_is_paused(const struct input_ctx *ictx)
 	return (ictx != NULL && ictx->actor_paused);
 }
 
+int
+input_actor_did_yield(const struct input_ctx *ictx)
+{
+	return (ictx != NULL && ictx->actor_yield != 0);
+}
+
 uint64_t
 input_actor_ground_deadline(const struct input_ctx *ictx)
 {

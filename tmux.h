@@ -1000,7 +1000,6 @@ struct grid_line {
 	struct osc133_data	 osc133_data;
 	u_short			 flags;
 	u_char			 shared;
-	u_char			 job_flags;
 #define GRID_SHARE_CELLS 0x1
 #define GRID_SHARE_EXTD  0x2
 };
@@ -1469,6 +1468,7 @@ struct visible_ranges {
 /* Child window structure. */
 struct window_pane {
 	u_int		 id;
+	uint64_t	 spawn_gen;
 	int		 references;
 	u_int		 active_point;
 
@@ -3836,7 +3836,6 @@ void	 grid_rows_append(struct grid *, const struct grid_line *);
 void	 grid_rows_trim(struct grid *, u_int);
 void	 grid_rows_pop(struct grid *, u_int);
 void	 grid_rows_share(struct grid *, struct grid *);
-void	 grid_rows_handoff(struct grid *, struct grid *);
 void	 grid_clear_wrapped(struct grid *, u_int);
 void	 grid_rows_release(struct grid *);
 int	 grid_rows_reclaim(u_int);
@@ -3951,6 +3950,7 @@ void	 screen_write_start_sync(struct window_pane *);
 void	 screen_write_stop_sync(struct window_pane *);
 void	 screen_write_end_sync(struct screen_write_ctx *);
 void	 screen_write_sync_clear_dirty(struct window_pane *);
+void	 screen_write_sync_mark_all_dirty(struct window_pane *);
 void	 screen_write_cursorup(struct screen_write_ctx *, u_int);
 void	 screen_write_cursordown(struct screen_write_ctx *, u_int);
 void	 screen_write_cursorright(struct screen_write_ctx *, u_int);

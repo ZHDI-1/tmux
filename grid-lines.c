@@ -465,16 +465,6 @@ grid_rows_share(struct grid *dst, struct grid *src)
 	dst->hsize = src->hsize;
 }
 
-/* Only the parser gets the source's append cursor. The queue mutex publishes
- * the handoff. An invalidated source has to fork before it can append again. */
-void
-grid_rows_handoff(struct grid *dst, struct grid *src)
-{
-	dst->row_tail = src->row_tail;
-	dst->row_tail_block = src->row_tail_block;
-	src->row_tail = NULL;
-}
-
 void
 grid_rows_release(struct grid *gd)
 {

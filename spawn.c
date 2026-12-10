@@ -355,6 +355,7 @@ spawn_pane(struct spawn_context *sc, char **cause)
 		}
 
 		new_wp = sc->wp0;
+		new_wp->spawn_gen++;
 		new_wp->flags &= ~(PANE_STATUSREADY|PANE_STATUSDRAWN);
 	} else {
 		if (sc->lc == NULL) {
