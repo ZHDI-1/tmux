@@ -3300,7 +3300,7 @@ format_cb_session_windows(struct format_tree *ft)
 static void *
 format_cb_socket_path(__unused struct format_tree *ft)
 {
-	return (xstrdup(socket_path));
+	return (xstrdup(socket_path != NULL ? socket_path : ""));
 }
 
 /* Callback for version. */

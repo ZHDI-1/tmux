@@ -44,7 +44,6 @@ static void	server_client_check_modes(struct client *);
 static void	server_client_set_title(struct client *);
 static void	server_client_set_path(struct client *);
 static void	server_client_set_progress_bar(struct client *);
-static void	server_client_reset_state(struct client *);
 static void	server_client_update_latest(struct client *);
 static int	server_client_handle_dead_key(struct window_pane *, key_code);
 static int	server_client_handle_key0(struct client *, struct key_event *,
@@ -2311,7 +2310,7 @@ server_client_prompt_cursor(struct client *c, struct window_pane *wp, int *mode,
  * tty_region/tty_reset/tty_update_mode already take care of not resetting
  * things that are already in their default state.
  */
-static void
+void
 server_client_reset_state(struct client *c)
 {
 	struct tty		*tty = &c->tty;

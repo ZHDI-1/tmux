@@ -177,39 +177,20 @@ probe_style_link_cb(const char *uri, void *arg)
 static void
 probe_style_value(const char *val, struct str_set *ss)
 {
-	char *expanded;
+	struct format_tree	*ft;
+	char			*expanded;
 
 	if (val == NULL || *val == '\0')
 		return;
-	if (strstr(val, "#{") != NULL) {
-		expanded = format_single(NULL, val, NULL, NULL, NULL, NULL);
+	if (strstr(val, "#{") != NULL || strstr(val, "#(") != NULL) {
+		ft = format_create(NULL, NULL, FORMAT_NONE, FORMAT_NOJOBS);
+		format_defaults(ft, NULL, NULL, NULL, NULL);
+		expanded = format_expand(ft, val);
+		format_free(ft);
 		style_visit_links(expanded, probe_style_link_cb, ss);
 		free(expanded);
 	} else {
 		style_visit_links(val, probe_style_link_cb, ss);
-	}
-}
-
-static void
-probe_option_list_style_links(const struct stg_options *ol, struct str_set *ss)
-{
-	size_t i, j;
-
-	for (i = 0; i < ol->count; i++) {
-		const struct stg_option		*opt = &ol->entries[i];
-		const struct options_table_entry *oe;
-
-		if (opt->name == NULL || opt->name[0] == '@')
-			continue;
-		oe = options_search(opt->name);
-		if (oe == NULL || !(oe->flags & OPTIONS_TABLE_IS_STYLE))
-			continue;
-		if (opt->is_array) {
-			for (j = 0; j < opt->item_count; j++)
-				probe_style_value(opt->items[j].value, ss);
-		} else {
-			probe_style_value(opt->value, ss);
-		}
 	}
 }
 
@@ -1117,15 +1098,17 @@ restart_staging_validate(struct restart_staging *st,
 		struct options			*saved_gso = global_s_options;
 		struct options			*saved_gwo = global_w_options;
 		struct environ			*saved_ge = global_environ;
+		struct timeval			 saved_st = start_time;
+		const char			*saved_sp = socket_path;
 		const struct options_table_entry *oe;
 		int				 created_opts = 0;
 
 		memset(&style_links, 0, sizeof style_links);
 		/*
-		 * Populate temporary global option/environ trees in the
-		 * ephemeral preflight child (where tmux.c has not initialized
-		 * globals yet) so format-expanded styles expand in the exact
-		 * restore context.
+		 * Populate temporary global option/environ/timestamp context
+		 * in the ephemeral preflight child so effective per-pane
+		 * pane-scrollbars-style formats expand identically to publish
+		 * without launching #() shell jobs.
 		 */
 		if (global_options == NULL) {
 			global_options = options_create(NULL);
@@ -1146,6 +1129,9 @@ restart_staging_validate(struct restart_staging *st,
 			apply_stg_options(global_w_options,
 			    &st->global_w_options);
 			apply_stg_environ(global_environ, &st->global_environ);
+			start_time = st->start_time;
+			if (socket_path == NULL)
+				socket_path = "";
 			created_opts = 1;
 		}
 		for (i = 0; i < st->term_count; i++) {
@@ -1165,21 +1151,34 @@ restart_staging_validate(struct restart_staging *st,
 				    &st->terms[idx], b->style_link_id,
 				    b->style_link_uri);
 		}
-		probe_option_list_style_links(&st->global_options,
-		    &style_links);
-		probe_option_list_style_links(&st->global_s_options,
-		    &style_links);
-		probe_option_list_style_links(&st->global_w_options,
-		    &style_links);
-		for (i = 0; i < st->session_count; i++)
-			probe_option_list_style_links(&st->sessions[i].options,
-			    &style_links);
-		for (i = 0; i < st->window_count; i++)
-			probe_option_list_style_links(&st->windows[i].options,
-			    &style_links);
-		for (i = 0; i < st->pane_count; i++)
-			probe_option_list_style_links(&st->panes[i].options,
-			    &style_links);
+		/*
+		 * Count ONLY the effective per-pane pane-scrollbars-style
+		 * materialized by restart_staging_publish().
+		 */
+		for (i = 0; i < st->window_count; i++) {
+			const struct stg_window	*sw = &st->windows[i];
+			struct options		*w_oo;
+
+			w_oo = options_create(global_w_options);
+			apply_stg_options(w_oo, &sw->options);
+			for (j = 0; j < sw->pane_order_count; j++) {
+				struct options		*p_oo;
+				const struct stg_pane	*sp;
+				const char		*sval;
+
+				if (!u32_idx_find(&pane_map, sw->pane_order[j],
+				    &idx))
+					continue;
+				sp = &st->panes[idx];
+				p_oo = options_create(w_oo);
+				apply_stg_options(p_oo, &sp->options);
+				sval = options_get_string(p_oo,
+				    "pane-scrollbars-style");
+				probe_style_value(sval, &style_links);
+				options_free(p_oo);
+			}
+			options_free(w_oo);
+		}
 		if (created_opts) {
 			options_free(global_options);
 			options_free(global_s_options);
@@ -1189,6 +1188,8 @@ restart_staging_validate(struct restart_staging *st,
 			global_s_options = saved_gso;
 			global_w_options = saved_gwo;
 			global_environ = saved_ge;
+			start_time = saved_st;
+			socket_path = saved_sp;
 		}
 		if (st->replay_link_demand + style_links.count > 5000) {
 			uint64_t demand = st->replay_link_demand +

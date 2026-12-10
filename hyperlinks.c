@@ -464,10 +464,16 @@ hyperlinks_put(struct hyperlinks *hl, const char *uri_in,
 	    MAX_HYPERLINKS ||
 	    __atomic_load_n(&global_count_atomic, __ATOMIC_RELAXED) <
 	    MAX_HYPERLINKS || hl->quota < fair))) {
+		int need_grow;
+
 		pthread_mutex_unlock(&hl->lock);
 		pthread_mutex_lock(&global_sets_lock);
 		held_global = 1;
-		hyperlinks_grow_quota_locked(hl, &doomed);
+		/*
+		 * Recheck named duplicate and current quota BEFORE trimming
+		 * any donor so concurrent writers inserting the same named
+		 * hyperlink never evict two donor entries at cap.
+		 */
 		pthread_mutex_lock(&hl->lock);
 		cur_epoch = __atomic_load_n(&hyperlinks_main_epoch,
 		    __ATOMIC_ACQUIRE);
@@ -487,6 +493,32 @@ hyperlinks_put(struct hyperlinks *hl, const char *uri_in,
 					free((void *)internal_id);
 				hyperlinks_free_list(&doomed);
 				return (inner);
+			}
+		}
+		need_grow = (hl->quota == 0 || hl->count >= hl->quota);
+		if (need_grow) {
+			pthread_mutex_unlock(&hl->lock);
+			hyperlinks_grow_quota_locked(hl, &doomed);
+			pthread_mutex_lock(&hl->lock);
+			cur_epoch = __atomic_load_n(&hyperlinks_main_epoch,
+			    __ATOMIC_ACQUIRE);
+			if (*internal_id != '\0') {
+				find.uri = uri;
+				find.internal_id = internal_id;
+				evict = RB_FIND(hyperlinks_by_uri_tree,
+				    &hl->by_uri, &find);
+				if (evict != NULL) {
+					inner = evict->inner;
+					hyperlinks_drain_retired_locked(hl,
+					    &doomed, cur_epoch);
+					pthread_mutex_unlock(&hl->lock);
+					pthread_mutex_unlock(&global_sets_lock);
+					free(uri);
+					if (internal_id != hyperlinks_empty_id)
+						free((void *)internal_id);
+					hyperlinks_free_list(&doomed);
+					return (inner);
+				}
 			}
 		}
 	}

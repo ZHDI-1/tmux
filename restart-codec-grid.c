@@ -714,12 +714,16 @@ grid_str_set_insert_cb(const char *s, void *arg)
 static void
 grid_visit_style_value(const char *val, struct grid_str_set *ss)
 {
-	char *expanded;
+	struct format_tree	*ft;
+	char			*expanded;
 
 	if (val == NULL || *val == '\0')
 		return;
-	if (strstr(val, "#{") != NULL) {
-		expanded = format_single(NULL, val, NULL, NULL, NULL, NULL);
+	if (strstr(val, "#{") != NULL || strstr(val, "#(") != NULL) {
+		ft = format_create(NULL, NULL, FORMAT_NONE, FORMAT_NOJOBS);
+		format_defaults(ft, NULL, NULL, NULL, NULL);
+		expanded = format_expand(ft, val);
+		format_free(ft);
 		style_visit_links(expanded, grid_str_set_insert_cb, ss);
 		free(expanded);
 	} else {
@@ -727,41 +731,10 @@ grid_visit_style_value(const char *val, struct grid_str_set *ss)
 	}
 }
 
-static void
-grid_collect_option_style_links(struct options *oo, struct grid_str_set *ss)
-{
-	struct options_entry		*o;
-	struct options_array_item	*a;
-	const struct options_table_entry *oe;
-	char				*val;
-
-	if (oo == NULL)
-		return;
-	for (o = options_first(oo); o != NULL; o = options_next(o)) {
-		oe = options_table_entry(o);
-		if (oe == NULL || !(oe->flags & OPTIONS_TABLE_IS_STYLE))
-			continue;
-		if (options_is_array(o)) {
-			for (a = options_array_first(o); a != NULL;
-			    a = options_array_next(a)) {
-				val = options_to_string(o,
-				    options_array_item_key(a), 0);
-				grid_visit_style_value(val, ss);
-				free(val);
-			}
-		} else {
-			val = options_to_string(o, NULL, 0);
-			grid_visit_style_value(val, ss);
-			free(val);
-		}
-	}
-}
-
 static int
 encode_grid_section(struct ckpt_writer *w,
     __unused const struct restart_encode_ctx *ctx, char **cause)
 {
-	struct session		*s;
 	struct window		*win;
 	struct window_pane	*wp;
 	struct grid_str_set	 style_links;
@@ -821,16 +794,11 @@ encode_grid_section(struct ckpt_writer *w,
 			u32_map_free(&pane_named);
 		}
 	}
-	grid_collect_option_style_links(global_options, &style_links);
-	grid_collect_option_style_links(global_s_options, &style_links);
-	grid_collect_option_style_links(global_w_options, &style_links);
-	RB_FOREACH(s, sessions, &sessions)
-		grid_collect_option_style_links(s->options, &style_links);
+	/* Count ONLY effective per-pane pane-scrollbars-style restored on publish. */
 	RB_FOREACH(win, windows, &windows) {
-		grid_collect_option_style_links(win->options, &style_links);
 		TAILQ_FOREACH(wp, &win->panes, entry)
-			grid_collect_option_style_links(wp->options,
-			    &style_links);
+			grid_visit_style_value(options_get_string(wp->options,
+			    "pane-scrollbars-style"), &style_links);
 	}
 	style_demand = style_links.count;
 	grid_str_set_free(&style_links);

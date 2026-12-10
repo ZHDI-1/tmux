@@ -722,7 +722,10 @@ file_read_error_callback(__unused struct bufferevent *bev, short what,
 
 	bufferevent_free(cf->event);
 	close(cf->fd);
-	RB_REMOVE(client_files, cf->tree, cf);
+	if (cf->tree != NULL) {
+		RB_REMOVE(client_files, cf->tree, cf);
+		cf->tree = NULL;
+	}
 	file_free(cf);
 }
 
