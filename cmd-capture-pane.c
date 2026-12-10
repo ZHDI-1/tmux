@@ -286,16 +286,40 @@ cmd_capture_pane_history(struct args *args, struct cmdq_item *item,
 	struct window_mode_entry	*wme;
 	int				 n, join_lines, number_lines, flags = 0;
 	int				 show_flags, show_time, hyperlinks;
+	int				 S_dash = 0, E_dash = 0;
+	long long			 nS = 0, nE = 0;
 	u_int				*links = NULL, nlinks = 0;
 	u_int				 i, sx, top, bottom, tmp;
-	char				*cause, *buf = NULL, *line, b[64], *cp;
+	char				*causeS = NULL, *causeE = NULL;
+	char				*buf = NULL, *line, b[64], *cp;
 	const char			*Sflag, *Eflag;
 	size_t				 linelen;
+
+	/*
+	 * Expand -S and -E format bounds BEFORE selecting gd = wp->base.grid,
+	 * because formats like #{history_bytes} may re-sync the pane actor and
+	 * replace wp->base.grid on the Main thread.
+	 */
+	Sflag = args_get(args, 'S');
+	if (Sflag != NULL && strcmp(Sflag, "-") == 0)
+		S_dash = 1;
+	else
+		nS = args_strtonum_and_expand(args, 'S', INT_MIN, SHRT_MAX,
+		    item, &causeS);
+
+	Eflag = args_get(args, 'E');
+	if (Eflag != NULL && strcmp(Eflag, "-") == 0)
+		E_dash = 1;
+	else
+		nE = args_strtonum_and_expand(args, 'E', INT_MIN, SHRT_MAX,
+		    item, &causeE);
 
 	sx = screen_size_x(&wp->base);
 	if (args_has(args, 'a')) {
 		gd = wp->base.saved_grid;
 		if (gd == NULL) {
+			free(causeS);
+			free(causeE);
 			if (!args_has(args, 'q')) {
 				cmdq_error(item, "no alternate screen");
 				return (NULL);
@@ -317,36 +341,30 @@ cmd_capture_pane_history(struct args *args, struct cmdq_item *item,
 		gd = wp->base.grid;
 	}
 
-	Sflag = args_get(args, 'S');
-	if (Sflag != NULL && strcmp(Sflag, "-") == 0)
+	if (S_dash)
 		top = 0;
 	else {
-		n = args_strtonum_and_expand(args, 'S', INT_MIN, SHRT_MAX,
-			item, &cause);
-		if (cause != NULL) {
+		if (causeS != NULL) {
 			top = gd->hsize;
-			free(cause);
-		} else if (n < 0 && (u_int)-n > gd->hsize)
+			free(causeS);
+		} else if (nS < 0 && (u_int)-nS > gd->hsize)
 			top = 0;
 		else
-			top = gd->hsize + n;
+			top = gd->hsize + nS;
 		if (top > gd->hsize + gd->sy - 1)
 			top = gd->hsize + gd->sy - 1;
 	}
 
-	Eflag = args_get(args, 'E');
-	if (Eflag != NULL && strcmp(Eflag, "-") == 0)
+	if (E_dash)
 		bottom = gd->hsize + gd->sy - 1;
 	else {
-		n = args_strtonum_and_expand(args, 'E', INT_MIN, SHRT_MAX,
-			item, &cause);
-		if (cause != NULL) {
+		if (causeE != NULL) {
 			bottom = gd->hsize + gd->sy - 1;
-			free(cause);
-		} else if (n < 0 && (u_int)-n > gd->hsize)
+			free(causeE);
+		} else if (nE < 0 && (u_int)-nE > gd->hsize)
 			bottom = 0;
 		else
-			bottom = gd->hsize + n;
+			bottom = gd->hsize + nE;
 		if (bottom > gd->hsize + gd->sy - 1)
 			bottom = gd->hsize + gd->sy - 1;
 	}

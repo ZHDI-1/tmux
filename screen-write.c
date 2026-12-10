@@ -1247,19 +1247,46 @@ screen_write_sync_callback(__unused int fd, __unused short events, void *arg)
 	}
 }
 
+/* Arm or re-arm the Main sync timeout timer for a remaining duration in us. */
+void
+screen_write_arm_sync_timer(struct window_pane *wp, uint64_t rem_us)
+{
+	struct timeval	tv;
+
+	if (wp == NULL)
+		return;
+	if (rem_us == 0) {
+		if (wp->base.mode & MODE_SYNC) {
+			wp->base.mode &= ~MODE_SYNC;
+			wp->sync_deadline_ns = 0;
+			screen_write_sync_flush_dirty(wp);
+			wp->flags |= PANE_REDRAW | PANE_REDRAWSCROLLBAR;
+		}
+		return;
+	}
+	if (rem_us > 1000000ULL)
+		rem_us = 1000000ULL;
+	tv.tv_sec = (time_t)(rem_us / 1000000ULL);
+	tv.tv_usec = (suseconds_t)(rem_us % 1000000ULL);
+	if (!event_initialized(&wp->sync_timer))
+		evtimer_set(&wp->sync_timer, screen_write_sync_callback, wp);
+	evtimer_add(&wp->sync_timer, &tv);
+}
+
 /* Start sync mode. */
 void
 screen_write_start_sync(struct window_pane *wp)
 {
-	struct timeval	tv = { .tv_sec = 1, .tv_usec = 0 };
+	struct timespec	ts;
 
 	if (wp == NULL)
 		return;
 
 	wp->base.mode |= MODE_SYNC;
-	if (!event_initialized(&wp->sync_timer))
-		evtimer_set(&wp->sync_timer, screen_write_sync_callback, wp);
-	evtimer_add(&wp->sync_timer, &tv);
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	wp->sync_deadline_ns = (uint64_t)ts.tv_sec * 1000000000ULL +
+	    (uint64_t)ts.tv_nsec + 1000000000ULL;
+	screen_write_arm_sync_timer(wp, 1000000ULL);
 
 	log_debug("%s: %%%u started sync mode", __func__, wp->id);
 }
@@ -1274,6 +1301,7 @@ screen_write_stop_sync(struct window_pane *wp)
 	if (event_initialized(&wp->sync_timer))
 		evtimer_del(&wp->sync_timer);
 	wp->base.mode &= ~MODE_SYNC;
+	wp->sync_deadline_ns = 0;
 
 	screen_write_sync_flush_dirty(wp);
 
@@ -1541,18 +1569,6 @@ screen_write_sync_flush_dirty(struct window_pane *wp)
 
 	screen_write_stop(&ctx);
 	screen_write_sync_clear_dirty(wp);
-}
-
-/* A worker published a new screen during synchronized output. */
-void
-screen_write_sync_worker_dirty(struct window_pane *wp)
-{
-	struct screen *s = &wp->base;
-	u_int sy = screen_size_y(s);
-
-	screen_write_sync_allocate_dirty(wp, screen_size_x(s), sy);
-	screen_write_sync_set_dirty(wp, 0, sy - 1);
-	wp->sync_scrolled = 0;
 }
 
 /* Clear pending synchronized output. */

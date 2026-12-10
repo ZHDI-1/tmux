@@ -34,25 +34,25 @@ static __thread struct grid_row_node *retired_rows;
 static __thread int64_t tls_live_nodes, tls_live_bytes, tls_queued_delta;
 static __thread u_int tls_row_ops;
 
-static uint64_t live_nodes __attribute__((aligned(64)));
-static uint64_t live_node_bytes __attribute__((aligned(64)));
-static uint64_t queued_nodes __attribute__((aligned(64)));
+static int64_t live_nodes __attribute__((aligned(64)));
+static int64_t live_node_bytes __attribute__((aligned(64)));
+static int64_t queued_nodes __attribute__((aligned(64)));
 
 static void
 row_flush_stats(void)
 {
 	if (tls_live_nodes != 0) {
-		__atomic_add_fetch(&live_nodes, (uint64_t)tls_live_nodes,
+		__atomic_add_fetch(&live_nodes, tls_live_nodes,
 		    __ATOMIC_RELAXED);
 		tls_live_nodes = 0;
 	}
 	if (tls_live_bytes != 0) {
-		__atomic_add_fetch(&live_node_bytes, (uint64_t)tls_live_bytes,
+		__atomic_add_fetch(&live_node_bytes, tls_live_bytes,
 		    __ATOMIC_RELAXED);
 		tls_live_bytes = 0;
 	}
 	if (tls_queued_delta != 0) {
-		__atomic_add_fetch(&queued_nodes, (uint64_t)tls_queued_delta,
+		__atomic_add_fetch(&queued_nodes, tls_queued_delta,
 		    __ATOMIC_RELEASE);
 		tls_queued_delta = 0;
 	}
@@ -73,15 +73,21 @@ row_account_alloc(size_t size)
 uint64_t
 grid_rows_retired_count(void)
 {
-	return (__atomic_load_n(&queued_nodes, __ATOMIC_RELAXED));
+	int64_t q = __atomic_load_n(&queued_nodes, __ATOMIC_RELAXED);
+
+	return (q > 0 ? (uint64_t)q : 0);
 }
 
 void
 grid_rows_memory(struct grid_memory *memory)
 {
-	memory->retired = __atomic_load_n(&queued_nodes, __ATOMIC_ACQUIRE);
-	memory->nodes = __atomic_load_n(&live_nodes, __ATOMIC_RELAXED);
-	memory->node_bytes = __atomic_load_n(&live_node_bytes, __ATOMIC_RELAXED);
+	int64_t q = __atomic_load_n(&queued_nodes, __ATOMIC_ACQUIRE);
+	int64_t n = __atomic_load_n(&live_nodes, __ATOMIC_RELAXED);
+	int64_t b = __atomic_load_n(&live_node_bytes, __ATOMIC_RELAXED);
+
+	memory->retired = q > 0 ? (uint64_t)q : 0;
+	memory->nodes = n > 0 ? (uint64_t)n : 0;
+	memory->node_bytes = b > 0 ? (uint64_t)b : 0;
 }
 
 static void
@@ -164,8 +170,6 @@ row_branch_private(struct grid_row_node **link, u_int level,
 		return ((struct grid_row_branch *)old);
 	branch = xcalloc(1, sizeof *branch);
 	row_account_alloc(sizeof *branch);
-	if (grid_job_metrics != NULL)
-		grid_job_metrics->branch_allocations++;
 	branch->node.refs = 1;
 	branch->node.level = level;
 	if (old != NULL) {
@@ -252,8 +256,6 @@ row_fork(struct grid *gd, uint64_t key)
 	    (block >> (gd->rows->level * ROW_SHIFT)) != 0) {
 		branch = xcalloc(1, sizeof *branch);
 		row_account_alloc(sizeof *branch);
-		if (grid_job_metrics != NULL)
-			grid_job_metrics->branch_allocations++;
 		branch->node.refs = 1;
 		branch->node.level = gd->rows->level + 1;
 		branch->child[0] = gd->rows;
@@ -268,10 +270,6 @@ row_fork(struct grid *gd, uint64_t key)
 	source = (struct grid_row_leaf *)old;
 	leaf = xcalloc(1, sizeof *leaf);
 	row_account_alloc(sizeof *leaf);
-	if (grid_job_metrics != NULL) {
-		grid_job_metrics->leaf_allocations++;
-		grid_job_metrics->tail_forks += source != NULL;
-	}
 	leaf->node.refs = 1;
 	if (source != NULL) {
 		for (i = 0; i < ROW_COUNT && base + i < end; i++) {
@@ -317,8 +315,6 @@ grid_rows_append(struct grid *gd, const struct grid_line *gl)
 	struct grid_row_leaf *leaf = gd->row_tail;
 
 	if (gd->row_clear_wrap) {
-		if (grid_job_metrics != NULL)
-			grid_job_metrics->wrap_materializations++;
 		leaf = row_fork(gd, key - 1);
 		leaf->line[(key - 1) & ROW_MASK].flags &= ~GRID_LINE_WRAPPED;
 		gd->row_clear_wrap = 0;
@@ -330,8 +326,7 @@ grid_rows_append(struct grid *gd, const struct grid_line *gl)
 		leaf = row_fork(gd, key);
 		gd->row_tail = leaf;
 		gd->row_tail_block = key >> ROW_SHIFT;
-	} else if (grid_job_metrics != NULL)
-		grid_job_metrics->shared_appends++;
+	}
 	occupied = __atomic_load_n(&leaf->occupied, __ATOMIC_RELAXED);
 	leaf->line[slot] = *gl;
 	__atomic_store_n(&leaf->occupied, occupied | bit, __ATOMIC_RELEASE);
@@ -478,19 +473,6 @@ grid_rows_handoff(struct grid *dst, struct grid *src)
 	dst->row_tail = src->row_tail;
 	dst->row_tail_block = src->row_tail_block;
 	src->row_tail = NULL;
-}
-
-/* Completion has quiesced the worker. Return a cursor only if its
- * physical leaf is still the coordinator's append candidate. */
-void
-grid_rows_return_tail(struct grid *dst, struct grid *src)
-{
-	uint64_t key = dst->row_first + dst->hsize;
-
-	if (dst->row_tail == NULL && src->row_tail != NULL &&
-	    src->row_tail_block == key >> ROW_SHIFT &&
-	    row_lookup(dst, key) == src->row_tail)
-		grid_rows_handoff(dst, src);
 }
 
 void

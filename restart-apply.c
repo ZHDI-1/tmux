@@ -1152,6 +1152,8 @@ restart_staging_publish(struct restart_staging *st,
 	apply_stg_options(global_s_options, &st->global_s_options);
 	apply_stg_options(global_w_options, &st->global_w_options);
 	utf8_update_width_cache();
+	utf8_set_variation_selector_always_wide(options_get_number(
+	    global_options, "variation-selector-always-wide"));
 	input_set_buffer_size(options_get_number(global_options,
 	    "input-buffer-size"));
 

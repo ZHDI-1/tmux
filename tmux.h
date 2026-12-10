@@ -1116,14 +1116,6 @@ void xpool_trim(void);
 void grid_rows_consume(struct grid *, u_int, u_int);
 int grid_rows_exclusive(const struct grid *);
 
-/* Enabled only for an explicitly traced worker parse. */
-struct grid_job_metrics {
-	uint64_t touched, copied_rows, packed_bytes, extended_bytes;
-	uint64_t promotions, probes, full_clears, growth_bytes, allocations;
-	uint64_t shared_appends, tail_forks, leaf_allocations, branch_allocations;
-	uint64_t wrap_materializations;
-};
-extern __thread struct grid_job_metrics *grid_job_metrics;
 extern __thread const int *grid_reflow_cancel_ptr;
 extern __thread int grid_reflow_cancelled;
 
@@ -1564,6 +1556,7 @@ struct window_pane {
 	struct window_pane_resizes resize_queue;
 	struct event	 resize_timer;
 	struct event	 sync_timer;
+	uint64_t	 sync_deadline_ns;
 
 	struct input_ctx *ictx;
 
@@ -3844,7 +3837,6 @@ void	 grid_rows_trim(struct grid *, u_int);
 void	 grid_rows_pop(struct grid *, u_int);
 void	 grid_rows_share(struct grid *, struct grid *);
 void	 grid_rows_handoff(struct grid *, struct grid *);
-void	 grid_rows_return_tail(struct grid *, struct grid *);
 void	 grid_clear_wrapped(struct grid *, u_int);
 void	 grid_rows_release(struct grid *);
 int	 grid_rows_reclaim(u_int);
@@ -3954,10 +3946,10 @@ void	 screen_write_preview(struct screen_write_ctx *, struct screen *, u_int,
 void	 screen_write_backspace(struct screen_write_ctx *);
 void	 screen_write_mode_set(struct screen_write_ctx *, int);
 void	 screen_write_mode_clear(struct screen_write_ctx *, int);
+void	 screen_write_arm_sync_timer(struct window_pane *, uint64_t);
 void	 screen_write_start_sync(struct window_pane *);
 void	 screen_write_stop_sync(struct window_pane *);
 void	 screen_write_end_sync(struct screen_write_ctx *);
-void	 screen_write_sync_worker_dirty(struct window_pane *);
 void	 screen_write_sync_clear_dirty(struct window_pane *);
 void	 screen_write_cursorup(struct screen_write_ctx *, u_int);
 void	 screen_write_cursordown(struct screen_write_ctx *, u_int);

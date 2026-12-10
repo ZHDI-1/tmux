@@ -1288,6 +1288,21 @@ window_copy_actor_submit(struct window_pane *wp, struct pane_actor *actor)
 	return (0);
 }
 
+void
+window_copy_actor_rollback(struct window_pane *wp)
+{
+	struct window_mode_entry *wme = TAILQ_FIRST(&wp->modes);
+	struct window_copy_mode_data *data;
+
+	if (wme == NULL || wme->mode->resize != window_copy_resize)
+		return;
+	data = wme->data;
+	if (data->resize_token == 0)
+		return;
+	data->resize_token = 0;
+	window_copy_resize(wme, wp->sx, wp->sy);
+}
+
 int
 window_copy_actor_finish(struct window_pane *wp, struct pane_copy_job *job)
 {
@@ -3361,6 +3376,9 @@ window_copy_do_refresh(struct window_mode_entry *wme, int follow)
 
 	if (data->resize_token != 0)
 		return; /* Retry on the next refresh tick after publication. */
+
+	/* Ensure wp->base has a fresh full-history snapshot (not a viewport shell). */
+	pane_actor_sync_screen(wp, 1);
 
 	if (data->oy > screen_hsize(data->backing))
 		data->oy = screen_hsize(data->backing);

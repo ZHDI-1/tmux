@@ -43,8 +43,7 @@
  */
 
 #define MAX_HYPERLINKS 5000
-#define MAX_HYPERLINKS_GLOBAL_TARGET 32768U
-#define MAX_HYPERLINKS_PER_SET_MIN 512U
+#define MAX_HYPERLINKS_PER_SET_MIN 64U
 #define HYPERLINKS_EXT_BATCH 1024LL
 
 static long long hyperlinks_next_external_id = 1;
@@ -103,13 +102,12 @@ hyperlinks_per_set_limit(void)
 	u_int sets = __atomic_load_n(&global_hyperlinks_sets, __ATOMIC_RELAXED);
 	u_int limit;
 
-	if (sets <= 6)
+	if (sets <= 1)
 		return (MAX_HYPERLINKS);
-	limit = MAX_HYPERLINKS_GLOBAL_TARGET / sets;
+	/* Keep total across panes within v1's 5,000 cap for clean downgrade. */
+	limit = MAX_HYPERLINKS / sets;
 	if (limit < MAX_HYPERLINKS_PER_SET_MIN)
 		limit = MAX_HYPERLINKS_PER_SET_MIN;
-	if (limit > MAX_HYPERLINKS)
-		limit = MAX_HYPERLINKS;
 	return (limit);
 }
 
@@ -252,9 +250,9 @@ hyperlinks_put(struct hyperlinks *hl, const char *uri_in,
 	}
 
 	limit = hyperlinks_per_set_limit();
-	cur_epoch = __atomic_load_n(&hyperlinks_main_epoch, __ATOMIC_ACQUIRE);
 
 	pthread_mutex_lock(&hl->lock);
+	cur_epoch = __atomic_load_n(&hyperlinks_main_epoch, __ATOMIC_ACQUIRE);
 	if (*internal_id != '\0') {
 		find.uri = uri;
 		find.internal_id = internal_id;
@@ -337,9 +335,9 @@ hyperlinks_get(struct hyperlinks *hl, u_int inner, const char **uri_out,
 	if (hl == NULL || inner == 0)
 		return (0);
 	find.inner = inner;
-	cur_epoch = __atomic_load_n(&hyperlinks_main_epoch, __ATOMIC_ACQUIRE);
 
 	pthread_mutex_lock(&hl->lock);
+	cur_epoch = __atomic_load_n(&hyperlinks_main_epoch, __ATOMIC_ACQUIRE);
 	hyperlinks_drain_retired_locked(hl, &doomed, cur_epoch);
 	hlu = RB_FIND(hyperlinks_by_inner_tree, &hl->by_inner, &find);
 	if (hlu == NULL) {
@@ -401,9 +399,9 @@ hyperlinks_reset(struct hyperlinks *hl)
 
 	if (hl == NULL)
 		return;
-	cur_epoch = __atomic_load_n(&hyperlinks_main_epoch, __ATOMIC_ACQUIRE);
 
 	pthread_mutex_lock(&hl->lock);
+	cur_epoch = __atomic_load_n(&hyperlinks_main_epoch, __ATOMIC_ACQUIRE);
 	can_free_now = (!hl->has_touched || hl->touched_epoch != cur_epoch);
 	if (can_free_now)
 		hyperlinks_drain_retired_locked(hl, &doomed, cur_epoch);
@@ -464,9 +462,9 @@ hyperlinks_get_entry(struct hyperlinks *hl, u_int inner,
 	if (hl == NULL || inner == 0)
 		return (0);
 	find.inner = inner;
-	cur_epoch = __atomic_load_n(&hyperlinks_main_epoch, __ATOMIC_ACQUIRE);
 
 	pthread_mutex_lock(&hl->lock);
+	cur_epoch = __atomic_load_n(&hyperlinks_main_epoch, __ATOMIC_ACQUIRE);
 	hyperlinks_drain_retired_locked(hl, &doomed, cur_epoch);
 	hlu = RB_FIND(hyperlinks_by_inner_tree, &hl->by_inner, &find);
 	if (hlu != NULL) {

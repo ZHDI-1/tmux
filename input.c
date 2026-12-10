@@ -1700,6 +1700,7 @@ input_parse_vectors(struct window_pane *wp, const struct evbuffer_iovec *vec,
 	struct screen_write_ctx *sctx = &ictx->ctx;
 	int n;
 
+	pane_actor_pin_main(wp);
 	input_pane_activity(wp);
 	/* NULL wp if there is a mode set as don't want to update the tty. */
 	if (TAILQ_EMPTY(&wp->modes))
@@ -1715,6 +1716,7 @@ input_parse_vectors(struct window_pane *wp, const struct evbuffer_iovec *vec,
 		input_parse(ictx, vec[n].iov_base, vec[n].iov_len);
 	}
 	screen_write_stop(sctx);
+	pane_actor_unpin_main(wp);
 }
 
 /* Parse given input for screen. */
@@ -1795,8 +1797,11 @@ input_actor_check_ground_timeout(struct input_ctx *ictx, uint64_t now_ms)
 		return;
 	ictx->ground_timer_armed = 0;
 	ictx->ground_timer_deadline = 0;
+	/* Match Main's input_reset(ictx, 0) parser-state reset exactly. */
+	input_reset_cell(ictx);
+	input_clear(ictx);
 	ictx->state = &input_state_ground;
-	input_ground(ictx);
+	ictx->flags = 0;
 }
 
 size_t

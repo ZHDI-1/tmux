@@ -18,9 +18,6 @@
  */
 
 #include <sys/types.h>
-#include <sys/epoll.h>
-#include <sys/eventfd.h>
-
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -31,17 +28,37 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
-#ifdef __linux__
-#include <sys/prctl.h>
-#endif
 
 #include "tmux.h"
 #include "pane-actor.h"
 #include "pane-runtime.h"
 
+#if defined(HAVE_SYS_EPOLL_H) && defined(HAVE_SYS_EVENTFD_H) && \
+    defined(HAVE_EPOLL_CREATE1) && defined(HAVE_EVENTFD)
+#define PANE_ACTOR_EPOLL_BACKEND 1
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+#else
+#define PANE_ACTOR_EPOLL_BACKEND 0
+#endif
+
+/* Global exported TLS & runtime state (shared with grid/xpool/log/hyperlinks). */
+int			 grid_memory_enabled;
+__thread int		 pane_worker_thread;
+__thread time_t		 pane_worker_time;
+
+#if PANE_ACTOR_EPOLL_BACKEND
+
 #define PANE_VIS_MAX		16U
 #define PANE_BG_MAX		32U
 #define PANE_SE_RING_CAP	256U
+#define PANE_SE_HIGH_ITEMS	512U
+#define PANE_SE_LOW_ITEMS	256U
+#define PANE_SE_HIGH_BYTES	(2U * 1024U * 1024U)
+#define PANE_SE_LOW_BYTES	(1U * 1024U * 1024U)
 #define PANE_READ_CHUNK		65536U
 #define PANE_VIS_QUANTUM_BYTES	(128U * 1024U)
 #define PANE_VIS_QUANTUM_NS	(350ULL * 1000ULL)
@@ -145,10 +162,13 @@ struct pane_actor {
 	int				 resize_requested;  /* Main only */
 	int				 live_resize_pending; /* atomic */
 	int				 resize_completed;  /* atomic */
+	uint64_t			 resize_gen;        /* ctrl_mutex */
 	u_int				 live_sx, live_sy;  /* Main cached size */
 	u_int				 resize_target_sx, resize_target_sy;
 	u_int				 completed_sx, completed_sy; /* ctrl_mutex */
 	u_int				 copy_jobs_inflight; /* ctrl_mutex */
+	uint64_t			 copy_latest_token; /* ctrl_mutex */
+	int				 copy_rollback_needed; /* Main only */
 	struct pane_copy_job		*copy_active;       /* ctrl_mutex */
 	struct pane_copy_job		*copy_complete;     /* ctrl_mutex */
 
@@ -156,6 +176,7 @@ struct pane_actor {
 	uint32_t			 last_qos_tier;
 	uint64_t			 vis_epoch;
 	uint64_t			 main_accounted_bytes;
+	u_int				 main_hold_depth;   /* Main only */
 	int				 vis_flood;         /* Main only */
 	int				 vis_demote;        /* atomic */
 	int				 eof_delivered;
@@ -176,6 +197,8 @@ struct pane_actor {
 
 	struct pane_side_effect		*se_ring;
 	u_int				 se_head, se_tail, se_cap;
+	size_t				 se_payload_bytes;  /* ctrl_mutex */
+	int				 se_parked;         /* atomic + ctrl_mutex */
 
 	/* Intrusive queue links. */
 	struct pane_actor		*rq_next;
@@ -195,6 +218,7 @@ struct epoll_cmd {
 	enum epoll_cmd_type	 type;
 	struct pane_actor	*actor;
 	int			 done;
+	int			 ret;
 	struct epoll_cmd	*next;
 };
 
@@ -249,6 +273,7 @@ struct pane_actor_pool {
 
 	/* Background pool (P3 local RR + work-stealing + P4 reflow). */
 	struct pane_bg_worker	 bg[PANE_BG_MAX];
+	uint64_t		 steal_epoch;  /* atomic */
 	pthread_mutex_t		 reflow_mutex;
 	pthread_cond_t		 reflow_cond;
 	struct pane_actor	*reflow_head, *reflow_tail;
@@ -270,11 +295,6 @@ struct pane_actor_pool {
 	struct pane_actor	*all_actors;
 	uint64_t		 vis_epoch;
 };
-
-/* Global exported TLS & runtime state (shared with grid/xpool/log/hyperlinks). */
-int			 grid_memory_enabled;
-__thread int		 pane_worker_thread;
-__thread time_t		 pane_worker_time;
 
 static time_t		 server_time_atomic;
 static struct pane_actor_pool pool;
@@ -399,9 +419,9 @@ pane_actor_rearm_epoll(struct pane_actor *actor)
 }
 
 /*
- * Push a side effect into actor->se_ring (never drops; dynamically grows if
- * bursty). Returns 1 when soft high-watermark (>=128 pending) is hit so
- * input_parse yields cleanly to Main for draining, 0 otherwise.
+ * Push a side effect into actor->se_ring (never drops; bounded by high/low
+ * watermarks that park the actor until Main drains). Returns 1 when high
+ * watermark is reached so input_parse yields cleanly to Main, 0 otherwise.
  */
 int
 pane_actor_push_se(struct pane_actor *actor, enum pane_side_effect_type type,
@@ -409,6 +429,7 @@ pane_actor_push_se(struct pane_actor *actor, enum pane_side_effect_type type,
 {
 	struct pane_side_effect	*se;
 	u_int			 next_head, used;
+	size_t			 pbytes;
 
 	pthread_mutex_lock(&actor->ctrl_mutex);
 	next_head = (actor->se_head + 1) & (actor->se_cap - 1);
@@ -443,13 +464,16 @@ pane_actor_push_se(struct pane_actor *actor, enum pane_side_effect_type type,
 			se->payload = xmalloc(len + 1);
 			memcpy(se->payload, data, len);
 			se->payload[len] = '\0';
+			actor->se_payload_bytes += len + 1;
 		}
 	} else
 		se->inline_buf[0] = '\0';
 	actor->se_head = next_head;
 	used = (actor->se_head - actor->se_tail) & (actor->se_cap - 1);
+	pbytes = actor->se_payload_bytes;
 	pthread_mutex_unlock(&actor->ctrl_mutex);
-	return (used >= 512 ? 1 : 0);
+	return ((used >= PANE_SE_HIGH_ITEMS || pbytes >= PANE_SE_HIGH_BYTES) ?
+	    1 : 0);
 }
 
 static void
@@ -469,6 +493,13 @@ pane_actor_pop_se(struct pane_actor *actor, struct pane_side_effect *out)
 		return (0);
 	}
 	*out = actor->se_ring[actor->se_tail];
+	if (out->payload != NULL) {
+		size_t alloc_bytes = out->len + 1;
+		if (actor->se_payload_bytes >= alloc_bytes)
+			actor->se_payload_bytes -= alloc_bytes;
+		else
+			actor->se_payload_bytes = 0;
+	}
 	actor->se_ring[actor->se_tail].payload = NULL;
 	actor->se_tail = (actor->se_tail + 1) & (actor->se_cap - 1);
 	pthread_mutex_unlock(&actor->ctrl_mutex);
@@ -682,9 +713,6 @@ pane_actor_build_full_snapshot(struct pane_actor *actor, int want_history)
 		dst->grid->scroll_generation = src->grid->scroll_generation;
 		dst->grid->scroll_added = src->grid->scroll_added;
 		dst->grid->scroll_collected = src->grid->scroll_collected;
-		if (src->grid->sized_text != NULL)
-			text_sizing_copy(dst->grid, 0, src->grid, 0,
-			    src->grid->hsize + src->grid->sy);
 	} else {
 		u_int y;
 
@@ -903,18 +931,27 @@ pane_actor_enqueue(struct pane_actor *actor, int to_reflow)
 		pthread_mutex_unlock(&pool.vis_mutex);
 		/* If visible queue exceeds dedicated V threads, wake a bg helper. */
 		if (__atomic_load_n(&pool.vis_q_len, __ATOMIC_RELAXED) >
-		    __atomic_load_n(&pool.vis_live, __ATOMIC_RELAXED))
-			pane_actor_wake_bg(actor->preferred_worker %
-			    __atomic_load_n(&pool.bg_live, __ATOMIC_ACQUIRE));
+		    __atomic_load_n(&pool.vis_live, __ATOMIC_RELAXED)) {
+			u_int bg_live = __atomic_load_n(&pool.bg_live,
+			    __ATOMIC_ACQUIRE);
+			if (bg_live != 0)
+				pane_actor_wake_bg(actor->preferred_worker %
+				    bg_live);
+		}
 		return;
 	}
 
 	/* Route to preferred background worker's local FIFO RR queue. */
 	{
 		u_int live = __atomic_load_n(&pool.bg_live, __ATOMIC_ACQUIRE);
-		u_int slot = live != 0 ? (actor->preferred_worker % live) : 0;
-		struct pane_bg_worker *bw = &pool.bg[slot];
+		u_int slot;
+		struct pane_bg_worker *bw;
 		u_int qlen;
+
+		if (live == 0)
+			return;
+		slot = actor->preferred_worker % live;
+		bw = &pool.bg[slot];
 
 		pthread_mutex_lock(&bw->local_mutex);
 		actor->rq_next = NULL;
@@ -929,8 +966,11 @@ pane_actor_enqueue(struct pane_actor *actor, int to_reflow)
 
 		/* If preferred worker has backlog or is busy, nudge neighbor to steal. */
 		if ((qlen > 1 || __atomic_load_n(&bw->busy, __ATOMIC_RELAXED)) &&
-		    live > 1)
+		    live > 1) {
+			__atomic_add_fetch(&pool.steal_epoch, 1,
+			    __ATOMIC_RELEASE);
 			pane_actor_wake_bg((slot + 1) % live);
+		}
 	}
 }
 
@@ -963,11 +1003,7 @@ pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 		return;
 	}
 
-	/* Service sync snapshot request if woken specifically for it. */
-	if (preq & (PAUSE_SYNC_SNAP | PAUSE_SYNC_VIEWPORT))
-		pane_actor_service_sync_req(actor);
-
-	/* If live async resize is pending, hand off to P4 reflow queue. */
+	/* If live async resize is pending, hand off to P4 BEFORE servicing full sync. */
 	if (__atomic_load_n(&actor->live_resize_pending, __ATOMIC_ACQUIRE)) {
 		pthread_mutex_lock(&actor->ctrl_mutex);
 		if (__atomic_load_n(&actor->pause_req, __ATOMIC_SEQ_CST) &
@@ -985,6 +1021,10 @@ pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 		pthread_mutex_unlock(&actor->ctrl_mutex);
 		return;
 	}
+
+	/* Service sync snapshot request if woken specifically for it. */
+	if (preq & (PAUSE_SYNC_SNAP | PAUSE_SYNC_VIEWPORT))
+		pane_actor_service_sync_req(actor);
 
 	/* Check ground & BSU/ESU timeouts before reading. */
 	now = mono_ns();
@@ -1222,13 +1262,26 @@ pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 			pthread_cond_broadcast(&actor->ctrl_cond);
 		pane_actor_notify_main(actor);
 	} else if (se_full) {
-		/*
-		 * Soft se_ring watermark hit: yield quantum and notify Main
-		 * to drain se_ring WITHOUT tearing down live_screen!
-		 */
-		__atomic_store_n(&actor->state, PA_QUEUED, __ATOMIC_SEQ_CST);
-		pane_actor_notify_main(actor);
-		pane_actor_enqueue(actor, 0);
+		u_int used = (actor->se_head - actor->se_tail) &
+		    (actor->se_cap - 1);
+		if (used >= PANE_SE_LOW_ITEMS ||
+		    actor->se_payload_bytes >= PANE_SE_LOW_BYTES) {
+			/*
+			 * High se_ring watermark hit: park in PA_IDLE without
+			 * rearming epoll until Main drains below low watermark.
+			 */
+			__atomic_store_n(&actor->se_parked, 1, __ATOMIC_RELEASE);
+			__atomic_store_n(&actor->state, PA_IDLE,
+			    __ATOMIC_SEQ_CST);
+			if (preq & (PAUSE_SYNC_SNAP | PAUSE_SYNC_VIEWPORT))
+				pthread_cond_broadcast(&actor->ctrl_cond);
+			pane_actor_notify_main(actor);
+		} else {
+			__atomic_store_n(&actor->state, PA_QUEUED,
+			    __ATOMIC_SEQ_CST);
+			pane_actor_notify_main(actor);
+			pane_actor_enqueue(actor, 0);
+		}
 	} else if (__atomic_load_n(&actor->live_resize_pending,
 	    __ATOMIC_ACQUIRE)) {
 		__atomic_store_n(&actor->state, PA_QUEUED, __ATOMIC_SEQ_CST);
@@ -1252,8 +1305,9 @@ static void
 pane_actor_run_live_reflow(struct pane_actor *actor, struct pane_bg_worker *bw)
 {
 	struct screen	*s = &actor->live_screen;
+	uint64_t	 gen;
 	u_int		 sx, sy;
-	int		 cancelled;
+	int		 cancelled, superseded;
 
 	pane_worker_time = __atomic_load_n(&server_time_atomic,
 	    __ATOMIC_RELAXED);
@@ -1270,6 +1324,7 @@ pane_actor_run_live_reflow(struct pane_actor *actor, struct pane_bg_worker *bw)
 	}
 
 	pthread_mutex_lock(&actor->ctrl_mutex);
+	gen = actor->resize_gen;
 	sx = actor->resize_target_sx;
 	sy = actor->resize_target_sy;
 	pthread_mutex_unlock(&actor->ctrl_mutex);
@@ -1291,9 +1346,6 @@ pane_actor_run_live_reflow(struct pane_actor *actor, struct pane_bg_worker *bw)
 		work.grid->scroll_generation = s->grid->scroll_generation;
 		work.grid->scroll_added = s->grid->scroll_added;
 		work.grid->scroll_collected = s->grid->scroll_collected;
-		if (s->grid->sized_text != NULL)
-			text_sizing_copy(work.grid, 0, s->grid, 0,
-			    s->grid->hsize + s->grid->sy);
 		tabs_size = bitstr_size(screen_size_x(s)) * sizeof *s->tabs;
 		work.tabs = xmalloc(tabs_size);
 		memcpy(work.tabs, s->tabs, tabs_size);
@@ -1326,38 +1378,64 @@ pane_actor_run_live_reflow(struct pane_actor *actor, struct pane_bg_worker *bw)
 	}
 
 	pane_actor_update_pub_meta(actor, 0, mono_ns());
-	if (__atomic_load_n(&actor->pause_req, __ATOMIC_ACQUIRE) &
-	    (PAUSE_SYNC_SNAP | PAUSE_SYNC_VIEWPORT))
-		pane_actor_service_sync_req(actor);
-	__atomic_store_n(&actor->live_resize_pending, 0, __ATOMIC_RELEASE);
-	if (!cancelled) {
-		pthread_mutex_lock(&actor->ctrl_mutex);
-		actor->completed_sx = sx;
-		actor->completed_sy = sy;
-		pthread_mutex_unlock(&actor->ctrl_mutex);
+
+	/*
+	 * Check whether a newer resize generation was dispatched while we ran.
+	 * Only clear live_resize_pending if our generation is still current!
+	 */
+	pthread_mutex_lock(&actor->ctrl_mutex);
+	superseded = (actor->resize_gen != gen);
+	if (!superseded) {
+		__atomic_store_n(&actor->live_resize_pending, 0,
+		    __ATOMIC_RELEASE);
+		actor->completed_sx = s->grid->sx;
+		actor->completed_sy = s->grid->sy;
 		__atomic_store_n(&actor->resize_completed, 1, __ATOMIC_RELEASE);
-		if (__atomic_load_n(&actor->qos_tier, __ATOMIC_ACQUIRE) <=
+	}
+	pthread_mutex_unlock(&actor->ctrl_mutex);
+
+	/* Service pending sync snapshot ONLY if we finished the latest geometry. */
+	if (!superseded && !cancelled &&
+	    (__atomic_load_n(&actor->pause_req, __ATOMIC_ACQUIRE) &
+	    (PAUSE_SYNC_SNAP | PAUSE_SYNC_VIEWPORT)))
+		pane_actor_service_sync_req(actor);
+
+	if (!superseded) {
+		if (!cancelled &&
+		    __atomic_load_n(&actor->qos_tier, __ATOMIC_ACQUIRE) <=
 		    PANE_QOS_VISIBLE)
 			pane_actor_publish_frame(actor);
 		else
 			pane_actor_notify_main(actor);
-	} else {
-		pane_actor_notify_main(actor);
 	}
 
-	/* Return actor to PA_IDLE (or PA_MAIN_OWNED) under ctrl_mutex before rearm. */
+	/* Return actor to PA_MAIN_OWNED / PA_QUEUED / PA_IDLE under ctrl_mutex. */
 	pthread_mutex_lock(&actor->ctrl_mutex);
 	if (__atomic_load_n(&actor->pause_req, __ATOMIC_SEQ_CST) &
 	    PAUSE_ACQUIRE_MAIN) {
+		__atomic_store_n(&actor->live_resize_pending, 0,
+		    __ATOMIC_RELEASE);
 		__atomic_store_n(&actor->state, PA_MAIN_OWNED,
 		    __ATOMIC_SEQ_CST);
 		pthread_cond_broadcast(&actor->ctrl_cond);
+	} else if (actor->resize_gen != gen) {
+		/* Newer resize target already dispatched: immediately re-run P4. */
+		__atomic_store_n(&actor->cancel_resize, 0, __ATOMIC_RELEASE);
+		__atomic_store_n(&actor->live_resize_pending, 1,
+		    __ATOMIC_RELEASE);
+		__atomic_store_n(&actor->state, PA_QUEUED, __ATOMIC_SEQ_CST);
+		pane_actor_enqueue(actor, 1);
+	} else if (actor->unread_off < actor->unread_len) {
+		/* Unparsed suffix remains in memory: resume parsing promptly. */
+		__atomic_store_n(&actor->state, PA_QUEUED, __ATOMIC_SEQ_CST);
+		pane_actor_enqueue(actor, 0);
 	} else {
 		__atomic_store_n(&actor->state, PA_IDLE, __ATOMIC_SEQ_CST);
 		if (__atomic_load_n(&actor->pause_req, __ATOMIC_SEQ_CST) &
 		    (PAUSE_SYNC_SNAP | PAUSE_SYNC_VIEWPORT))
 			pthread_cond_broadcast(&actor->ctrl_cond);
-		pane_actor_rearm_epoll(actor);
+		if (!__atomic_load_n(&actor->se_parked, __ATOMIC_ACQUIRE))
+			pane_actor_rearm_epoll(actor);
 	}
 	pthread_mutex_unlock(&actor->ctrl_mutex);
 }
@@ -1403,7 +1481,9 @@ pane_actor_run_copy_job(struct pane_copy_job *job)
 			break;
 		}
 	}
-	if (!job->cancelled) {
+	if (!job->cancelled &&
+	    !__atomic_load_n(&job->cancel_req, __ATOMIC_ACQUIRE) &&
+	    job->token == actor->copy_latest_token) {
 		if (actor->copy_complete != NULL)
 			pane_actor_copy_job_free(actor->copy_complete);
 		actor->copy_complete = job;
@@ -1523,9 +1603,14 @@ pane_bg_worker_main(void *arg)
 	(void)name;
 #endif
 
+	{
+	u_int p3_streak = 0;
+
 	for (;;) {
 		u_int live, i;
+		uint64_t seen_steal;
 		int reflow_throttled = 0;
+		int yield_to_p4;
 
 		if (__atomic_load_n(&pool.stopping, __ATOMIC_ACQUIRE))
 			break;
@@ -1544,38 +1629,54 @@ pane_bg_worker_main(void *arg)
 			}
 		}
 
+		/*
+		 * Guarantee bounded P4 progress (copy-job cancellation, reflow,
+		 * destroy/quiesce waits) even under TMUX_WORKER_THREADS=1.
+		 */
+		yield_to_p4 = (p3_streak >= 4 &&
+		    __atomic_load_n(&pool.reflow_pending, __ATOMIC_ACQUIRE) != 0);
+
 		/* 2. Preferred-worker local P3 FIFO queue (99% case: owner==self xpool!). */
-		actor = pane_bg_try_pop_local(bw);
-		if (actor != NULL) {
-			__atomic_store_n(&bw->busy, 1, __ATOMIC_RELAXED);
-			__atomic_store_n(&actor->state, PA_RUNNING,
-			    __ATOMIC_SEQ_CST);
-			pane_actor_run_quantum(actor, 0);
-			__atomic_store_n(&bw->busy, 0, __ATOMIC_RELAXED);
-			continue;
+		if (!yield_to_p4) {
+			actor = pane_bg_try_pop_local(bw);
+			if (actor != NULL) {
+				p3_streak++;
+				__atomic_store_n(&bw->busy, 1, __ATOMIC_RELAXED);
+				__atomic_store_n(&actor->state, PA_RUNNING,
+				    __ATOMIC_SEQ_CST);
+				pane_actor_run_quantum(actor, 0);
+				__atomic_store_n(&bw->busy, 0, __ATOMIC_RELAXED);
+				continue;
+			}
 		}
 
 		/* 3. Work-Stealing across sibling background workers. */
+		seen_steal = __atomic_load_n(&pool.steal_epoch,
+		    __ATOMIC_ACQUIRE);
 		live = __atomic_load_n(&pool.bg_live, __ATOMIC_ACQUIRE);
 		actor = NULL;
-		for (i = 1; i < live; i++) {
-			struct pane_bg_worker *victim =
-			    &pool.bg[(bw->id + i) % live];
-			if (__atomic_load_n(&victim->local_count,
-			    __ATOMIC_RELAXED) == 0)
+		if (!yield_to_p4) {
+			for (i = 1; i < live; i++) {
+				struct pane_bg_worker *victim =
+				    &pool.bg[(bw->id + i) % live];
+				if (__atomic_load_n(&victim->local_count,
+				    __ATOMIC_RELAXED) == 0)
+					continue;
+				actor = pane_bg_try_pop_local(victim);
+				if (actor != NULL)
+					break;
+			}
+			if (actor != NULL) {
+				p3_streak++;
+				__atomic_store_n(&bw->busy, 1, __ATOMIC_RELAXED);
+				__atomic_store_n(&actor->state, PA_RUNNING,
+				    __ATOMIC_SEQ_CST);
+				pane_actor_run_quantum(actor, 0);
+				__atomic_store_n(&bw->busy, 0, __ATOMIC_RELAXED);
 				continue;
-			actor = pane_bg_try_pop_local(victim);
-			if (actor != NULL)
-				break;
+			}
 		}
-		if (actor != NULL) {
-			__atomic_store_n(&bw->busy, 1, __ATOMIC_RELAXED);
-			__atomic_store_n(&actor->state, PA_RUNNING,
-			    __ATOMIC_SEQ_CST);
-			pane_actor_run_quantum(actor, 0);
-			__atomic_store_n(&bw->busy, 0, __ATOMIC_RELAXED);
-			continue;
-		}
+		p3_streak = 0;
 
 		/* 4. P4 Heavy work: async live resize, copy resize, retired grids. */
 		if (__atomic_load_n(&pool.reflow_pending, __ATOMIC_ACQUIRE) != 0) {
@@ -1700,12 +1801,15 @@ pane_bg_worker_main(void *arg)
 		pthread_mutex_lock(&bw->local_mutex);
 		while (bw->local_head == NULL &&
 		    !__atomic_load_n(&pool.stopping, __ATOMIC_ACQUIRE) &&
+		    __atomic_load_n(&pool.steal_epoch, __ATOMIC_ACQUIRE) ==
+		    seen_steal &&
 		    (reflow_throttled ||
 		    __atomic_load_n(&pool.reflow_pending, __ATOMIC_RELAXED) == 0) &&
 		    __atomic_load_n(&pool.vis_q_len, __ATOMIC_RELAXED) <=
 		    __atomic_load_n(&pool.vis_live, __ATOMIC_RELAXED))
 			pthread_cond_wait(&bw->local_cond, &bw->local_mutex);
 		pthread_mutex_unlock(&bw->local_mutex);
+	}
 	}
 
 	pane_actor_drain_retired_list(&bw->retired_grids, 0);
@@ -1740,6 +1844,9 @@ pane_epoll_process_cmds(void)
 				cmd->actor->bp_deferred = 0;
 				cmd->actor->epoll_next = pool.epoll_actors;
 				pool.epoll_actors = cmd->actor;
+				cmd->ret = 0;
+			} else {
+				cmd->ret = -1;
 			}
 		} else if (cmd->type == EPOLL_CMD_DEL) {
 			(void)epoll_ctl(pool.epoll_fd, EPOLL_CTL_DEL,
@@ -1753,6 +1860,7 @@ pane_epoll_process_cmds(void)
 					break;
 				}
 			}
+			cmd->ret = 0;
 		}
 
 		pthread_mutex_lock(&pool.epoll_cmd_mutex);
@@ -1856,16 +1964,17 @@ pane_epoll_thread_main(__unused void *arg)
 	return (NULL);
 }
 
-static void
+static int
 pane_epoll_send_cmd(enum epoll_cmd_type type, struct pane_actor *actor)
 {
 	struct epoll_cmd cmd;
 
 	if (!pool.started || !__atomic_load_n(&pool.epoll_live, __ATOMIC_ACQUIRE))
-		return;
+		return (-1);
 	memset(&cmd, 0, sizeof cmd);
 	cmd.type = type;
 	cmd.actor = actor;
+	cmd.ret = -1;
 
 	pthread_mutex_lock(&pool.epoll_cmd_mutex);
 	if (pool.epoll_cmd_tail != NULL)
@@ -1877,6 +1986,7 @@ pane_epoll_send_cmd(enum epoll_cmd_type type, struct pane_actor *actor)
 	while (!cmd.done)
 		pthread_cond_wait(&pool.epoll_cmd_cond, &pool.epoll_cmd_mutex);
 	pthread_mutex_unlock(&pool.epoll_cmd_mutex);
+	return (cmd.ret);
 }
 
 static void
@@ -1988,8 +2098,12 @@ pane_pool_ensure_started(void)
 	__atomic_store_n(&pool.epoll_live, 1, __ATOMIC_RELEASE);
 	pool.started = 1;
 
-	/* Start initial background worker lazily; scale up with active panes. */
+	/* Start initial background worker; tear down pool if no worker started. */
 	pane_pool_ensure_bg_workers(1);
+	if (__atomic_load_n(&pool.bg_live, __ATOMIC_ACQUIRE) == 0) {
+		pane_actor_quiesce_pool();
+		return (0);
+	}
 	return (1);
 }
 
@@ -2127,6 +2241,12 @@ pane_actor_eligible_for_pool(struct window_pane *wp)
 	if (wp == NULL || wp->fd == -1 || wp->actor == NULL ||
 	    wp->ictx == NULL)
 		return (0);
+	if (!pool.started ||
+	    !__atomic_load_n(&pool.epoll_live, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&pool.bg_live, __ATOMIC_ACQUIRE) == 0)
+		return (0);
+	if (wp->actor->main_hold_depth != 0)
+		return (0);
 	if (!window_pane_io_direct(wp) || !grid_worker_eligible(wp->base.grid) ||
 	    wp->base.sel != NULL || log_get_level() != 0)
 		return (0);
@@ -2212,8 +2332,12 @@ pane_actor_move_screen_to_actor(struct window_pane *wp,
 	actor->live_sy = live->grid->sy;
 	actor->viewport_dirty = 0;
 	actor->sync_flushed = 0;
-	actor->sync_deadline_ns = (live->mode & MODE_SYNC) ?
-	    mono_ns() + 1000000000ULL : 0;
+	if (live->mode & MODE_SYNC) {
+		actor->sync_deadline_ns = wp->sync_deadline_ns != 0 ?
+		    wp->sync_deadline_ns : mono_ns() + 1000000000ULL;
+	} else {
+		actor->sync_deadline_ns = 0;
+	}
 
 	pane_actor_update_pub_meta(actor, 0, mono_ns());
 }
@@ -2279,6 +2403,16 @@ pane_actor_handover_to_pool(struct window_pane *wp)
 	if (!pane_actor_eligible_for_pool(wp))
 		return;
 
+	/*
+	 * Register pty_fd in epoll BEFORE disabling libevent or moving screen
+	 * state so a failed EPOLL_CTL_ADD leaves Main ownership intact.
+	 */
+	if (!actor->epoll_registered) {
+		if (pane_epoll_send_cmd(EPOLL_CMD_ADD, actor) != 0)
+			return;
+		actor->epoll_registered = 1;
+	}
+
 	pane_actor_refresh_config(wp);
 	if (wp->event != NULL) {
 		size_t evlen = EVBUFFER_LENGTH(wp->event->input);
@@ -2315,13 +2449,9 @@ pane_actor_handover_to_pool(struct window_pane *wp)
 	pane_actor_update_deadline(actor);
 
 	__atomic_store_n(&actor->pause_req, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&actor->se_parked, 0, __ATOMIC_RELEASE);
 	has_unread = (actor->unread_off < actor->unread_len) ||
 	    __atomic_load_n(&actor->live_resize_pending, __ATOMIC_ACQUIRE);
-
-	if (!actor->epoll_registered) {
-		pane_epoll_send_cmd(EPOLL_CMD_ADD, actor);
-		actor->epoll_registered = 1;
-	}
 
 	if (has_unread) {
 		__atomic_store_n(&actor->state, PA_QUEUED, __ATOMIC_SEQ_CST);
@@ -2397,6 +2527,7 @@ pane_actor_apply_frame(struct window_pane *wp, struct pane_render_frame *f)
 			grid_rows_release(gd);
 			gd->hsize = 0;
 		}
+		gd->row_first = 0;
 		gd->hlimit = f->hlimit;
 		grid_free_lines(gd, 0, gd->sy);
 	}
@@ -2476,7 +2607,8 @@ pane_actor_install_snapshot(struct window_pane *wp, struct screen *snap)
  * Safe to call repeatedly (idempotent when already PA_MAIN_OWNED).
  */
 static void
-pane_actor_acquire_main_internal(struct window_pane *wp, int for_destroy)
+pane_actor_acquire_main_internal(struct window_pane *wp, int for_destroy,
+    int skip_resize)
 {
 	struct pane_actor		*actor = wp != NULL ? wp->actor : NULL;
 	struct pane_render_frame	*f;
@@ -2507,6 +2639,7 @@ pane_actor_acquire_main_internal(struct window_pane *wp, int for_destroy)
 		/* Wake workers if actor is sitting in a queue. */
 		pthread_cond_wait(&actor->ctrl_cond, &actor->ctrl_mutex);
 	}
+	__atomic_store_n(&actor->se_parked, 0, __ATOMIC_RELEASE);
 	/* Discard any pending sync_snapshot before moving authoritative screen. */
 	if (actor->sync_snapshot != NULL) {
 		pane_actor_screen_free_partial(actor->sync_snapshot);
@@ -2539,6 +2672,25 @@ pane_actor_acquire_main_internal(struct window_pane *wp, int for_destroy)
 		return;
 	}
 
+	/* Preserve MODE_SYNC absolute deadline on Main if still active. */
+	if (wp->base.mode & MODE_SYNC) {
+		uint64_t now = mono_ns();
+
+		wp->sync_deadline_ns = actor->sync_deadline_ns != 0 ?
+		    actor->sync_deadline_ns : now + 1000000000ULL;
+		if (now >= wp->sync_deadline_ns) {
+			screen_write_arm_sync_timer(wp, 0);
+		} else {
+			uint64_t rem_us = (wp->sync_deadline_ns - now + 999ULL)
+			    / 1000ULL;
+			if (rem_us == 0)
+				rem_us = 1;
+			screen_write_arm_sync_timer(wp, rem_us);
+		}
+	} else {
+		wp->sync_deadline_ns = 0;
+	}
+
 	/* Complete any debounced or cancelled async live resize synchronously. */
 	if (actor->resize_requested) {
 		if (actor->resize_timer_armed) {
@@ -2548,7 +2700,7 @@ pane_actor_acquire_main_internal(struct window_pane *wp, int for_destroy)
 		actor->resize_requested = 0;
 		__atomic_store_n(&actor->live_resize_pending, 0,
 		    __ATOMIC_RELEASE);
-		if (wp->base.grid != NULL &&
+		if (!skip_resize && wp->base.grid != NULL &&
 		    (wp->base.grid->sx != wp->sx ||
 		    wp->base.grid->sy != wp->sy)) {
 			screen_resize(&wp->base, wp->sx, wp->sy,
@@ -2560,6 +2712,14 @@ pane_actor_acquire_main_internal(struct window_pane *wp, int for_destroy)
 		actor->live_sx = wp->sx;
 		actor->live_sy = wp->sy;
 	}
+
+	/*
+	 * Pin Main ownership across side-effect drain and barrier replay so a
+	 * nested window_pane_resize() -> pane_actor_release_main() (e.g.
+	 * CSI ?1049h toggling scrollbar width) can never hand ictx back to a
+	 * worker while the outer barrier handler is still executing.
+	 */
+	actor->main_hold_depth++;
 
 	/* Sync accounted bytes & drain ALL side effects in exact order. */
 	{
@@ -2576,12 +2736,32 @@ pane_actor_acquire_main_internal(struct window_pane *wp, int for_destroy)
 	/* Complete any suspended Class-(d) barrier handler on Main right now! */
 	if (wp->ictx != NULL && input_actor_is_paused(wp->ictx))
 		input_actor_run_barrier(wp);
+
+	actor->main_hold_depth--;
+}
+
+void
+pane_actor_pin_main(struct window_pane *wp)
+{
+	struct pane_actor *actor = wp != NULL ? wp->actor : NULL;
+
+	if (actor != NULL)
+		actor->main_hold_depth++;
+}
+
+void
+pane_actor_unpin_main(struct window_pane *wp)
+{
+	struct pane_actor *actor = wp != NULL ? wp->actor : NULL;
+
+	if (actor != NULL && actor->main_hold_depth > 0)
+		actor->main_hold_depth--;
 }
 
 void
 pane_actor_acquire_main(struct window_pane *wp)
 {
-	pane_actor_acquire_main_internal(wp, 0);
+	pane_actor_acquire_main_internal(wp, 0, 0);
 }
 
 void
@@ -2589,29 +2769,30 @@ pane_actor_release_main(struct window_pane *wp)
 {
 	struct pane_actor *actor = wp != NULL ? wp->actor : NULL;
 
-	if (actor == NULL)
+	if (actor == NULL || actor->main_hold_depth != 0)
 		return;
 	if (__atomic_load_n(&actor->state, __ATOMIC_ACQUIRE) != PA_MAIN_OWNED)
 		return;
 	if (pane_actor_eligible_for_pool(wp)) {
 		pane_actor_handover_to_pool(wp);
-	} else {
-		/* Flush unread bytes through Main fallback if leaving actor mode. */
-		if (actor->unread_off < actor->unread_len) {
-			size_t n = actor->unread_len - actor->unread_off;
-			u_char *tmp = xmalloc(n);
-
-			memcpy(tmp, actor->unread_buf + actor->unread_off, n);
-			actor->unread_off = actor->unread_len = 0;
-			__atomic_store_n(&actor->has_unread, 0,
-			    __ATOMIC_RELEASE);
-			window_pane_io_data(wp, tmp, n, NULL, 0);
-			free(tmp);
-		}
-		if (wp->event != NULL &&
-		    !__atomic_load_n(&actor->read_paused, __ATOMIC_ACQUIRE))
-			bufferevent_enable(wp->event, EV_READ);
+		if (__atomic_load_n(&actor->state, __ATOMIC_ACQUIRE) !=
+		    PA_MAIN_OWNED)
+			return;
 	}
+	/* Flush unread bytes through Main fallback if remaining on Main. */
+	if (actor->unread_off < actor->unread_len) {
+		size_t n = actor->unread_len - actor->unread_off;
+		u_char *tmp = xmalloc(n);
+
+		memcpy(tmp, actor->unread_buf + actor->unread_off, n);
+		actor->unread_off = actor->unread_len = 0;
+		__atomic_store_n(&actor->has_unread, 0, __ATOMIC_RELEASE);
+		window_pane_io_data(wp, tmp, n, NULL, 0);
+		free(tmp);
+	}
+	if (wp->event != NULL &&
+	    !__atomic_load_n(&actor->read_paused, __ATOMIC_ACQUIRE))
+		bufferevent_enable(wp->event, EV_READ);
 }
 
 /*
@@ -2631,8 +2812,10 @@ pane_actor_sync_screen(struct window_pane *wp, int need_history)
 	if (st == PA_MAIN_OWNED || st == PA_QUIESCED)
 		return;
 
-	/* If paused on a barrier or waiting on a debounced width resize, flush on Main. */
-	if (st == PA_HANDOFF_MAIN || (need_history && actor->resize_timer_armed)) {
+	/* If paused on a barrier or waiting on a pending width resize, flush on Main. */
+	if (st == PA_HANDOFF_MAIN ||
+	    (need_history && (actor->resize_timer_armed ||
+	    (actor->resize_requested && st == PA_IDLE)))) {
 		pane_actor_acquire_main(wp);
 		pane_actor_release_main(wp);
 		if (need_history &&
@@ -2664,6 +2847,20 @@ pane_actor_sync_screen(struct window_pane *wp, int need_history)
 		}
 		if (st == PA_IDLE) {
 			uint32_t exp = PA_IDLE;
+
+			if (need_history && (actor->resize_requested ||
+			    __atomic_load_n(&actor->live_resize_pending,
+			    __ATOMIC_ACQUIRE))) {
+				__atomic_fetch_and(&actor->pause_req, ~bit,
+				    __ATOMIC_RELEASE);
+				pthread_mutex_unlock(&actor->ctrl_mutex);
+				pane_actor_acquire_main(wp);
+				pane_actor_release_main(wp);
+				if (__atomic_load_n(&actor->state,
+				    __ATOMIC_ACQUIRE) != PA_MAIN_OWNED)
+					pane_actor_sync_screen(wp, need_history);
+				return;
+			}
 			if (__atomic_compare_exchange_n(&actor->state, &exp,
 			    PA_MAIN_OWNED, 0, __ATOMIC_SEQ_CST,
 			    __ATOMIC_SEQ_CST)) {
@@ -2674,7 +2871,9 @@ pane_actor_sync_screen(struct window_pane *wp, int need_history)
 				    need_history);
 				__atomic_store_n(&actor->state, PA_IDLE,
 				    __ATOMIC_SEQ_CST);
-				pane_actor_rearm_epoll(actor);
+				if (!__atomic_load_n(&actor->se_parked,
+				    __ATOMIC_ACQUIRE))
+					pane_actor_rearm_epoll(actor);
 				pane_actor_install_snapshot(wp, snap);
 				return;
 			}
@@ -2711,6 +2910,26 @@ pane_actor_main_process_one(struct pane_actor *actor)
 
 	/* 1. Drain up to 256 side effects (preserving exact order). */
 	pane_actor_drain_se(wp, actor, 256);
+
+	/* 1b. Unpark actor if side-effect ring drained below low watermark. */
+	if (__atomic_load_n(&actor->se_parked, __ATOMIC_ACQUIRE)) {
+		pthread_mutex_lock(&actor->ctrl_mutex);
+		if (__atomic_load_n(&actor->se_parked, __ATOMIC_RELAXED)) {
+			u_int used = (actor->se_head - actor->se_tail) &
+			    (actor->se_cap - 1);
+			if (used < PANE_SE_LOW_ITEMS &&
+			    actor->se_payload_bytes < PANE_SE_LOW_BYTES) {
+				uint32_t exp = PA_IDLE;
+				__atomic_store_n(&actor->se_parked, 0,
+				    __ATOMIC_RELEASE);
+				if (__atomic_compare_exchange_n(&actor->state,
+				    &exp, PA_QUEUED, 0, __ATOMIC_SEQ_CST,
+				    __ATOMIC_RELAXED))
+					pane_actor_enqueue(actor, 0);
+			}
+		}
+		pthread_mutex_unlock(&actor->ctrl_mutex);
+	}
 
 	/* 2. Complete any finished copy-mode async resize job. */
 	pthread_mutex_lock(&actor->ctrl_mutex);
@@ -2976,7 +3195,8 @@ pane_actor_maybe_promote_visible(struct window_pane *wp, struct evbuffer *buf)
 	size_t			 len, scan, i;
 	ev_ssize_t		 copied;
 
-	if (actor == NULL || buf == NULL || !pool.started)
+	if (actor == NULL || buf == NULL || !pool.started ||
+	    actor->main_hold_depth != 0)
 		return (0);
 	if (__atomic_load_n(&actor->state, __ATOMIC_ACQUIRE) != PA_MAIN_OWNED)
 		return (0);
@@ -3010,6 +3230,16 @@ pane_actor_maybe_promote_visible(struct window_pane *wp, struct evbuffer *buf)
 			return (0);
 	}
 
+	pane_pool_ensure_vis_workers(1);
+	if (__atomic_load_n(&pool.bg_live, __ATOMIC_ACQUIRE) == 0 ||
+	    !__atomic_load_n(&pool.epoll_live, __ATOMIC_ACQUIRE))
+		return (0);
+	if (!actor->epoll_registered) {
+		if (pane_epoll_send_cmd(EPOLL_CMD_ADD, actor) != 0)
+			return (0);
+		actor->epoll_registered = 1;
+	}
+
 	/* Move pending burst from buf (wp->input) into actor->unread_buf before handoff. */
 	{
 		size_t cur = actor->unread_len - actor->unread_off;
@@ -3029,7 +3259,6 @@ pane_actor_maybe_promote_visible(struct window_pane *wp, struct evbuffer *buf)
 		__atomic_store_n(&actor->has_unread, 1, __ATOMIC_RELEASE);
 	}
 
-	pane_pool_ensure_vis_workers(1);
 	actor->vis_flood = 1;
 	actor->last_flood_ns = mono_ns();
 	actor->last_frame_ns = 0;
@@ -3084,11 +3313,78 @@ pane_actor_start(struct window_pane *wp)
 	return (0);
 }
 
+/*
+ * Cancel all copy-mode reflow jobs for actor and purge any still-queued jobs
+ * directly from pool.copy_head so Main never blocks waiting on queued jobs.
+ * Caller must hold actor->ctrl_mutex (Level 1); acquires pool.reflow_mutex
+ * (Level 2) briefly and returns a list of purged jobs to free outside locks.
+ */
+static struct pane_copy_job *
+pane_actor_cancel_and_purge_copy_locked(struct pane_actor *actor,
+    int *had_jobs_out)
+{
+	struct pane_copy_job	*j, *purged = NULL, **qlink, **alink;
+	int			 had = 0;
+
+	for (j = actor->copy_active; j != NULL; j = j->actor_next) {
+		__atomic_store_n(&j->cancel_req, 1, __ATOMIC_RELEASE);
+		had = 1;
+	}
+	if (actor->copy_complete != NULL)
+		had = 1;
+
+	pthread_mutex_lock(&pool.reflow_mutex);
+	qlink = &pool.copy_head;
+	while (*qlink != NULL) {
+		j = *qlink;
+		if (j->actor != actor) {
+			qlink = &j->next;
+			continue;
+		}
+		*qlink = j->next;
+		if (pool.copy_tail == j) {
+			pool.copy_tail = (qlink == &pool.copy_head) ? NULL :
+			    (struct pane_copy_job *)((char *)qlink -
+			    offsetof(struct pane_copy_job, next));
+		}
+		__atomic_sub_fetch(&pool.reflow_pending, 1, __ATOMIC_ACQ_REL);
+		for (alink = &actor->copy_active; *alink != NULL;
+		    alink = &(*alink)->actor_next) {
+			if (*alink == j) {
+				*alink = j->actor_next;
+				j->actor_next = NULL;
+				break;
+			}
+		}
+		if (actor->copy_jobs_inflight > 0)
+			actor->copy_jobs_inflight--;
+		j->next = purged;
+		purged = j;
+	}
+	pthread_mutex_unlock(&pool.reflow_mutex);
+
+	if (had_jobs_out != NULL)
+		*had_jobs_out = had;
+	return (purged);
+}
+
+static void
+pane_actor_free_purged_copy_jobs(struct pane_copy_job *purged)
+{
+	struct pane_copy_job *j;
+
+	while ((j = purged) != NULL) {
+		purged = j->next;
+		pane_actor_copy_job_free(j);
+	}
+}
+
 void
 pane_actor_destroy(struct window_pane *wp)
 {
 	struct pane_actor	*actor = wp != NULL ? wp->actor : NULL;
 	struct pane_actor	**link;
+	struct pane_copy_job	*purged, *comp;
 	struct pane_side_effect	 se;
 	int			 tier;
 
@@ -3101,23 +3397,19 @@ pane_actor_destroy(struct window_pane *wp)
 	}
 
 	/* 1. Pull authoritative ownership back to Main (stops any parse/reflow, no events). */
-	pane_actor_acquire_main_internal(wp, 1);
+	pane_actor_acquire_main_internal(wp, 1, 1);
 	__atomic_store_n(&actor->state, PA_QUIESCED, __ATOMIC_SEQ_CST);
 
-	/* 2. Cancel & wait for any in-flight copy-mode reflow referencing actor. */
+	/* 2. Cancel, purge queued jobs immediately, and wait for any running job. */
 	pthread_mutex_lock(&actor->ctrl_mutex);
-	{
-		struct pane_copy_job *j;
-		for (j = actor->copy_active; j != NULL; j = j->actor_next)
-			__atomic_store_n(&j->cancel_req, 1, __ATOMIC_RELEASE);
-	}
+	purged = pane_actor_cancel_and_purge_copy_locked(actor, NULL);
 	while (actor->copy_jobs_inflight > 0)
 		pthread_cond_wait(&actor->ctrl_cond, &actor->ctrl_mutex);
-	if (actor->copy_complete != NULL) {
-		pane_actor_copy_job_free(actor->copy_complete);
-		actor->copy_complete = NULL;
-	}
+	comp = actor->copy_complete;
+	actor->copy_complete = NULL;
 	pthread_mutex_unlock(&actor->ctrl_mutex);
+	pane_actor_free_purged_copy_jobs(purged);
+	pane_actor_copy_job_free(comp);
 
 	/* 3. Synchronously remove fd from epoll thread BEFORE freeing actor! */
 	if (actor->epoll_registered) {
@@ -3222,7 +3514,8 @@ pane_actor_set_read(struct window_pane *wp, int on)
 		return;
 	}
 
-	if (on && st == PA_IDLE)
+	if (on && st == PA_IDLE &&
+	    !__atomic_load_n(&actor->se_parked, __ATOMIC_ACQUIRE))
 		pane_actor_rearm_epoll(actor);
 }
 
@@ -3248,13 +3541,24 @@ pane_actor_invalidate(struct window_pane *wp)
 
 	if (actor == NULL)
 		return;
-	if (actor->resize_timer_armed) {
-		evtimer_del(&actor->resize_timer);
-		actor->resize_timer_armed = 0;
-	}
-	actor->resize_requested = 0;
+	/*
+	 * Preserve actor->resize_requested across acquire_main so commands like
+	 * clear-history / send-keys -R / resize-pane -T materialize any pending
+	 * debounced layout width before mutating wp->base.
+	 */
 	__atomic_store_n(&actor->cancel_resize, 1, __ATOMIC_RELEASE);
-	pane_actor_acquire_main(wp);
+	pane_actor_acquire_main_internal(wp, 0, 0);
+}
+
+void
+pane_actor_invalidate_for_resize(struct window_pane *wp)
+{
+	struct pane_actor *actor = wp != NULL ? wp->actor : NULL;
+
+	if (actor == NULL)
+		return;
+	__atomic_store_n(&actor->cancel_resize, 1, __ATOMIC_RELEASE);
+	pane_actor_acquire_main_internal(wp, 0, 1);
 }
 
 static void
@@ -3281,12 +3585,12 @@ pane_actor_resize_timer_cb(__unused int fd, __unused short events, void *arg)
 	}
 
 	pthread_mutex_lock(&actor->ctrl_mutex);
+	actor->resize_gen++;
 	actor->resize_target_sx = wp->sx;
 	actor->resize_target_sy = wp->sy;
-	pthread_mutex_unlock(&actor->ctrl_mutex);
-
 	__atomic_store_n(&actor->cancel_resize, 0, __ATOMIC_RELEASE);
 	__atomic_store_n(&actor->live_resize_pending, 1, __ATOMIC_RELEASE);
+	pthread_mutex_unlock(&actor->ctrl_mutex);
 
 	/* If actor is currently idle, dispatch it directly to P4 reflow queue. */
 	{
@@ -3350,14 +3654,15 @@ int
 pane_actor_resize_copy(struct window_pane *wp)
 {
 	struct pane_actor	*actor = wp != NULL ? wp->actor : NULL;
-	struct pane_copy_job	*j;
+	struct pane_copy_job	*purged;
 
-	if (actor == NULL || !pool.started)
+	if (actor == NULL || !pool.started ||
+	    __atomic_load_n(&pool.bg_live, __ATOMIC_ACQUIRE) == 0)
 		return (0);
 	pthread_mutex_lock(&actor->ctrl_mutex);
-	for (j = actor->copy_active; j != NULL; j = j->actor_next)
-		__atomic_store_n(&j->cancel_req, 1, __ATOMIC_RELEASE);
+	purged = pane_actor_cancel_and_purge_copy_locked(actor, NULL);
 	pthread_mutex_unlock(&actor->ctrl_mutex);
+	pane_actor_free_purged_copy_jobs(purged);
 	return (window_copy_actor_submit(wp, actor));
 }
 
@@ -3365,7 +3670,7 @@ int
 pane_actor_submit_copy_job(struct pane_actor *actor, struct screen *src,
     u_int sx, u_int sy, u_int cx, u_int cy, uint64_t token)
 {
-	struct pane_copy_job	*job;
+	struct pane_copy_job	*job, *purged;
 	size_t			 tabs_size;
 
 	if (actor == NULL || !pool.started || !grid_worker_eligible(src->grid))
@@ -3373,6 +3678,8 @@ pane_actor_submit_copy_job(struct pane_actor *actor, struct screen *src,
 
 	/* Ensure at least 1 background worker exists for P4 copy reflow. */
 	pane_pool_ensure_bg_workers(1);
+	if (__atomic_load_n(&pool.bg_live, __ATOMIC_ACQUIRE) == 0)
+		return (0);
 
 	job = xcalloc(1, sizeof *job);
 	job->actor = actor;
@@ -3393,9 +3700,6 @@ pane_actor_submit_copy_job(struct pane_actor *actor, struct screen *src,
 	job->screen.grid->scroll_generation = src->grid->scroll_generation;
 	job->screen.grid->scroll_added = src->grid->scroll_added;
 	job->screen.grid->scroll_collected = src->grid->scroll_collected;
-	if (src->grid->sized_text != NULL)
-		text_sizing_copy(job->screen.grid, 0, src->grid, 0,
-		    src->grid->hsize + src->grid->sy);
 	job->screen.hyperlinks = hyperlinks_copy(src->hyperlinks);
 	if (src->tabs != NULL) {
 		tabs_size = bitstr_size(screen_size_x(src)) * sizeof *src->tabs;
@@ -3404,15 +3708,13 @@ pane_actor_submit_copy_job(struct pane_actor *actor, struct screen *src,
 	}
 
 	pthread_mutex_lock(&actor->ctrl_mutex);
-	{
-		struct pane_copy_job *j;
-		for (j = actor->copy_active; j != NULL; j = j->actor_next)
-			__atomic_store_n(&j->cancel_req, 1, __ATOMIC_RELEASE);
-	}
+	purged = pane_actor_cancel_and_purge_copy_locked(actor, NULL);
+	actor->copy_latest_token = token;
 	job->actor_next = actor->copy_active;
 	actor->copy_active = job;
 	actor->copy_jobs_inflight++;
 	pthread_mutex_unlock(&actor->ctrl_mutex);
+	pane_actor_free_purged_copy_jobs(purged);
 
 	pthread_mutex_lock(&pool.reflow_mutex);
 	if (pool.copy_tail != NULL)
@@ -3457,11 +3759,17 @@ pane_actor_apply_copy_job(struct pane_copy_job *job, struct screen *dst,
 {
 	struct grid	*old_grid = dst->grid;
 	u_int		 hlimit = old_grid->hlimit;
+	u_int		 cx_wrap = 0, cy_wrap = 0;
 	u_int		 mx_wrap = 0, my_wrap = 0;
+	int		 map_cur = (cx != NULL && cy != NULL &&
+			     (*cx != job->anchor_x || *cy != job->anchor_y) &&
+			     *cy < old_grid->hsize + old_grid->sy);
 	int		 map_mark = (mx != NULL && my != NULL &&
 			     *my != UINT_MAX &&
 			     *my < old_grid->hsize + old_grid->sy);
 
+	if (map_cur && old_grid->sx != job->screen.grid->sx)
+		grid_wrap_position(old_grid, *cx, *cy, &cx_wrap, &cy_wrap);
 	if (map_mark && old_grid->sx != job->screen.grid->sx)
 		grid_wrap_position(old_grid, *mx, *my, &mx_wrap, &my_wrap);
 
@@ -3481,10 +3789,20 @@ pane_actor_apply_copy_job(struct pane_copy_job *job, struct screen *dst,
 	dst->tabs = job->screen.tabs;
 	job->screen.tabs = NULL;
 
-	if (cx != NULL)
-		*cx = job->mapped_x;
-	if (cy != NULL)
-		*cy = job->mapped_y;
+	if (cx != NULL && cy != NULL) {
+		if (!map_cur) {
+			*cx = job->mapped_x;
+			*cy = job->mapped_y;
+		} else if (old_grid->sx != dst->grid->sx) {
+			grid_unwrap_position(dst->grid, cx, cy, cx_wrap,
+			    cy_wrap);
+		}
+	} else {
+		if (cx != NULL)
+			*cx = job->mapped_x;
+		if (cy != NULL)
+			*cy = job->mapped_y;
+	}
 	if (map_mark && old_grid->sx != dst->grid->sx)
 		grid_unwrap_position(dst->grid, mx, my, mx_wrap, my_wrap);
 
@@ -3685,7 +4003,8 @@ void
 pane_actor_quiesce_pane(struct window_pane *wp)
 {
 	struct pane_actor	*actor = wp->actor;
-	int			 need_resize = 0;
+	struct pane_copy_job	*purged, *comp;
+	int			 need_resize = 0, had_copy = 0;
 
 	if (actor == NULL)
 		return;
@@ -3701,20 +4020,17 @@ pane_actor_quiesce_pane(struct window_pane *wp)
 
 	pane_actor_acquire_main(wp);
 
-	/* Cancel & wait for any in-flight copy-mode reflow job. */
+	/* Cancel, purge queued copy-mode jobs immediately, and wait for running. */
 	pthread_mutex_lock(&actor->ctrl_mutex);
-	{
-		struct pane_copy_job *j;
-		for (j = actor->copy_active; j != NULL; j = j->actor_next)
-			__atomic_store_n(&j->cancel_req, 1, __ATOMIC_RELEASE);
-	}
+	purged = pane_actor_cancel_and_purge_copy_locked(actor, &had_copy);
 	while (actor->copy_jobs_inflight > 0)
 		pthread_cond_wait(&actor->ctrl_cond, &actor->ctrl_mutex);
-	if (actor->copy_complete != NULL) {
-		pane_actor_copy_job_free(actor->copy_complete);
-		actor->copy_complete = NULL;
-	}
+	comp = actor->copy_complete;
+	actor->copy_complete = NULL;
 	pthread_mutex_unlock(&actor->ctrl_mutex);
+	pane_actor_free_purged_copy_jobs(purged);
+	pane_actor_copy_job_free(comp);
+	actor->copy_rollback_needed = had_copy;
 
 	if (need_resize || wp->base.grid->sx != wp->sx ||
 	    wp->base.grid->sy != wp->sy) {
@@ -3864,11 +4180,16 @@ pane_actor_resume_pane(struct window_pane *wp)
 		return;
 	__atomic_store_n(&actor->state, PA_MAIN_OWNED, __ATOMIC_SEQ_CST);
 	__atomic_store_n(&actor->pause_req, 0, __ATOMIC_RELEASE);
-	if (pool.started && pane_actor_eligible_for_pool(wp))
-		pane_actor_handover_to_pool(wp);
-	else if (wp->event != NULL &&
-	    !__atomic_load_n(&actor->read_paused, __ATOMIC_ACQUIRE))
-		bufferevent_enable(wp->event, EV_READ);
+	/*
+	 * Route rollback through pane_actor_release_main() so ineligible panes
+	 * (e.g., an image barrier ran during quiesce leaving unread_buf suffix)
+	 * flush unread_buf in exact order BEFORE re-enabling EV_READ.
+	 */
+	pane_actor_release_main(wp);
+	if (actor->copy_rollback_needed) {
+		actor->copy_rollback_needed = 0;
+		window_copy_actor_rollback(wp);
+	}
 }
 
 void
@@ -3886,3 +4207,166 @@ pane_actor_active_threads(void)
 	    __atomic_load_n(&pool.vis_live, __ATOMIC_ACQUIRE) +
 	    __atomic_load_n(&pool.bg_live, __ATOMIC_ACQUIRE));
 }
+
+#else /* !PANE_ACTOR_EPOLL_BACKEND: portable Main-thread/libevent fallback */
+
+void pane_actors_init(void) {}
+void pane_actors_set_time(__unused time_t t) {}
+int pane_actor_start(__unused struct window_pane *wp) { return (0); }
+void pane_actor_destroy(__unused struct window_pane *wp) {}
+
+void
+pane_actor_set_read(struct window_pane *wp, int on)
+{
+	if (wp != NULL && wp->event != NULL) {
+		if (on)
+			bufferevent_enable(wp->event, EV_READ);
+		else
+			bufferevent_disable(wp->event, EV_READ);
+	}
+}
+
+int pane_actor_finished(__unused struct window_pane *wp) { return (1); }
+void pane_actor_sync_screen(__unused struct window_pane *wp,
+    __unused int need_history) {}
+void pane_actor_acquire_main(__unused struct window_pane *wp) {}
+void pane_actor_release_main(__unused struct window_pane *wp) {}
+void pane_actor_invalidate(__unused struct window_pane *wp) {}
+void pane_actor_invalidate_for_resize(__unused struct window_pane *wp) {}
+void pane_actor_pin_main(__unused struct window_pane *wp) {}
+void pane_actor_unpin_main(__unused struct window_pane *wp) {}
+void pane_actor_refresh_visibility(void) {}
+int pane_actor_maybe_promote_visible(__unused struct window_pane *wp,
+    __unused struct evbuffer *buf) { return (0); }
+void pane_actor_refresh_config(__unused struct window_pane *wp) {}
+void pane_actor_refresh_all_configs(void) {}
+
+u_int
+pane_actor_history_size(const struct window_pane *wp)
+{
+	return (wp != NULL && wp->base.grid != NULL ? wp->base.grid->hsize : 0);
+}
+
+int
+pane_actor_is_alternate(const struct window_pane *wp)
+{
+	return (wp != NULL && SCREEN_IS_ALTERNATE(&wp->base));
+}
+
+int
+pane_actor_screen_mode(const struct window_pane *wp)
+{
+	return (wp != NULL && wp->screen != NULL ? wp->screen->mode : 0);
+}
+
+int
+pane_actor_base_mode(const struct window_pane *wp)
+{
+	return (wp != NULL ? wp->base.mode : 0);
+}
+
+void
+pane_actor_cursor_pos(const struct window_pane *wp, u_int *cx, u_int *cy)
+{
+	if (cx != NULL)
+		*cx = (wp != NULL && wp->screen != NULL) ? wp->screen->cx : 0;
+	if (cy != NULL)
+		*cy = (wp != NULL && wp->screen != NULL) ? wp->screen->cy : 0;
+}
+
+void
+pane_actor_base_cursor_pos(const struct window_pane *wp, u_int *cx, u_int *cy)
+{
+	if (cx != NULL)
+		*cx = wp != NULL ? wp->base.cx : 0;
+	if (cy != NULL)
+		*cy = wp != NULL ? wp->base.cy : 0;
+}
+
+void
+pane_actor_saved_cursor(const struct window_pane *wp, u_int *sx, u_int *sy)
+{
+	if (sx != NULL)
+		*sx = wp != NULL ? wp->base.saved_cx : 0;
+	if (sy != NULL)
+		*sy = wp != NULL ? wp->base.saved_cy : 0;
+}
+
+int
+pane_actor_cursor_style(const struct window_pane *wp)
+{
+	return (wp != NULL ? wp->base.cstyle : 0);
+}
+
+int
+pane_actor_cursor_colour(const struct window_pane *wp)
+{
+	return (wp != NULL ? wp->base.ccolour : -1);
+}
+
+void
+pane_actor_scroll_region(const struct window_pane *wp, u_int *rupper,
+    u_int *rlower)
+{
+	if (rupper != NULL)
+		*rupper = wp != NULL ? wp->base.rupper : 0;
+	if (rlower != NULL)
+		*rlower = wp != NULL ? wp->base.rlower : 0;
+}
+
+void
+pane_actor_scroll_stats(const struct window_pane *wp, u_int *added,
+    u_int *collected, u_int *generation)
+{
+	if (added != NULL)
+		*added = (wp != NULL && wp->base.grid != NULL) ?
+		    wp->base.grid->scroll_added : 0;
+	if (collected != NULL)
+		*collected = (wp != NULL && wp->base.grid != NULL) ?
+		    wp->base.grid->scroll_collected : 0;
+	if (generation != NULL)
+		*generation = (wp != NULL && wp->base.grid != NULL) ?
+		    (u_int)wp->base.grid->scroll_generation : 0;
+}
+
+int pane_actor_resize(__unused struct window_pane *wp) { return (0); }
+int pane_actor_resize_pending(__unused struct window_pane *wp) { return (0); }
+int pane_actor_resize_copy(__unused struct window_pane *wp) { return (0); }
+int pane_actor_submit_copy_job(__unused struct pane_actor *actor,
+    __unused struct screen *src, __unused u_int sx, __unused u_int sy,
+    __unused u_int cx, __unused u_int cy, __unused uint64_t token)
+{
+	return (0);
+}
+void pane_actor_apply_copy_job(__unused struct pane_copy_job *job,
+    __unused struct screen *dst, __unused u_int *cx, __unused u_int *cy,
+    __unused u_int *mx, __unused u_int *my) {}
+uint64_t pane_actor_copy_job_token(__unused const struct pane_copy_job *job)
+{
+	return (0);
+}
+void pane_actor_copy_job_free(__unused struct pane_copy_job *job) {}
+int pane_actor_push_se(__unused struct pane_actor *actor,
+    __unused enum pane_side_effect_type type, __unused uint32_t flags,
+    __unused int status, __unused time_t ts, __unused const void *data,
+    __unused size_t len)
+{
+	return (0);
+}
+void pane_actor_get_config(__unused struct pane_actor *actor,
+    struct pane_actor_config *out)
+{
+	memset(out, 0, sizeof *out);
+}
+void pane_actor_note_sync_mode(__unused struct pane_actor *actor,
+    __unused int on) {}
+void pane_actor_quiesce_pane(__unused struct window_pane *wp) {}
+void pane_actor_quiesce_pool(void) {}
+void pane_actor_export_pending(__unused struct window_pane *wp,
+    __unused struct pane_pending_io *out) {}
+void pane_actor_resume_pool(void) {}
+void pane_actor_resume_pane(__unused struct window_pane *wp) {}
+void pane_actor_verify_cloexec(void) {}
+u_int pane_actor_active_threads(void) { return (0); }
+
+#endif /* PANE_ACTOR_EPOLL_BACKEND */

@@ -166,6 +166,8 @@ AC_CHECK_HEADERS([ \
 	pty.h \
 	stdint.h \
 	sys/dir.h \
+	sys/epoll.h \
+	sys/eventfd.h \
 	sys/ndir.h \
 	sys/tree.h \
 	ucred.h \
@@ -187,6 +189,8 @@ AC_CHECK_FUNCS([ \
 	flock \
 	posix_spawn_file_actions_addchdir_np \
 	posix_spawn_file_actions_addclosefrom_np \
+	epoll_create1 \
+	eventfd \
 	prctl \
 	proc_pidinfo \
 	getpeerucred \

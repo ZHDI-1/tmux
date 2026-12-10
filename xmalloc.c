@@ -230,20 +230,20 @@ static __thread struct xpool_thread *xpool_tls;
 static pthread_mutex_t xpool_orphan_mutex = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t slab_bytes __attribute__((aligned(64)));
 static uint64_t cached_bytes __attribute__((aligned(64)));
-static uint64_t slot_bytes __attribute__((aligned(64)));
-static uint64_t live_slots __attribute__((aligned(64)));
+static int64_t slot_bytes __attribute__((aligned(64)));
+static int64_t live_slots __attribute__((aligned(64)));
 static uint64_t large_bytes __attribute__((aligned(64)));
 
 static void
 xpool_flush_stats(struct xpool_thread *t)
 {
 	if (t->slot_bytes_delta != 0) {
-		__atomic_add_fetch(&slot_bytes, (uint64_t)t->slot_bytes_delta,
+		__atomic_add_fetch(&slot_bytes, t->slot_bytes_delta,
 		    __ATOMIC_RELAXED);
 		t->slot_bytes_delta = 0;
 	}
 	if (t->live_slots_delta != 0) {
-		__atomic_add_fetch(&live_slots, (uint64_t)t->live_slots_delta,
+		__atomic_add_fetch(&live_slots, t->live_slots_delta,
 		    __ATOMIC_RELAXED);
 		t->live_slots_delta = 0;
 	}
@@ -619,12 +619,16 @@ xpool_worker_cleanup(void)
 void
 xpool_memory(struct grid_memory *memory)
 {
+	int64_t sb, ls;
+
 	if (!pane_worker_thread)
 		xpool_thread_drain(&xpool_main_thread);
 	memory->slab_bytes = __atomic_load_n(&slab_bytes, __ATOMIC_RELAXED);
 	memory->cached_bytes = __atomic_load_n(&cached_bytes, __ATOMIC_RELAXED);
-	memory->slot_bytes = __atomic_load_n(&slot_bytes, __ATOMIC_RELAXED);
-	memory->live_slots = __atomic_load_n(&live_slots, __ATOMIC_RELAXED);
+	sb = __atomic_load_n(&slot_bytes, __ATOMIC_RELAXED);
+	ls = __atomic_load_n(&live_slots, __ATOMIC_RELAXED);
+	memory->slot_bytes = sb > 0 ? (uint64_t)sb : 0;
+	memory->live_slots = ls > 0 ? (uint64_t)ls : 0;
 	memory->large_bytes = __atomic_load_n(&large_bytes, __ATOMIC_RELAXED);
 }
 
@@ -638,8 +642,6 @@ xpool_alloc(size_t size)
 	size_t capacity, stride;
 	u_int bits, index, count, i;
 
-	if (grid_job_metrics != NULL)
-		grid_job_metrics->allocations++;
 	if (size > 65536) {
 		if (size > SIZE_MAX - sizeof *h)
 			fatalx("xpool_alloc: overflow");
@@ -880,8 +882,6 @@ xpool_reallocarray_private(void *ptr, size_t nmemb, size_t size)
 	if (previous != 0) {
 		if (size > previous)
 			size = previous;
-		if (grid_job_metrics != NULL)
-			grid_job_metrics->growth_bytes += size;
 		memcpy(next, ptr, size);
 	}
 	xpool_free_private(ptr);

@@ -579,6 +579,9 @@ window_set_name(struct window *w, const char *new_name, int untrusted)
 void
 window_resize(struct window *w, u_int sx, u_int sy, int xpixel, int ypixel)
 {
+	struct window_pane	*wp;
+	int			 pixel_changed = 0;
+
 	if (xpixel == 0)
 		xpixel = DEFAULT_XPIXEL;
 	if (ypixel == 0)
@@ -593,10 +596,18 @@ window_resize(struct window *w, u_int sx, u_int sy, int xpixel, int ypixel)
 		menu_resize(w->menu, w);
 		server_redraw_window(w);
 	}
-	if (xpixel != -1)
+	if (xpixel != -1 && w->xpixel != (u_int)xpixel) {
 		w->xpixel = xpixel;
-	if (ypixel != -1)
+		pixel_changed = 1;
+	}
+	if (ypixel != -1 && w->ypixel != (u_int)ypixel) {
 		w->ypixel = ypixel;
+		pixel_changed = 1;
+	}
+	if (pixel_changed) {
+		TAILQ_FOREACH(wp, &w->panes, entry)
+			pane_actor_refresh_config(wp);
+	}
 	redraw_invalidate_scene(w);
 }
 
@@ -742,13 +753,13 @@ window_pane_update_focus(struct window_pane *wp)
 		}
 		if (!focused && (wp->flags & PANE_FOCUSED)) {
 			log_debug("%s: %%%u focus out", __func__, wp->id);
-			if (pane_actor_screen_mode(wp) & MODE_FOCUSON)
+			if (pane_actor_base_mode(wp) & MODE_FOCUSON)
 				bufferevent_write(wp->event, "\033[O", 3);
 			events_fire_pane("pane-focus-out", wp);
 			wp->flags &= ~PANE_FOCUSED;
 		} else if (focused && (~wp->flags & PANE_FOCUSED)) {
 			log_debug("%s: %%%u focus in", __func__, wp->id);
-			if (pane_actor_screen_mode(wp) & MODE_FOCUSON)
+			if (pane_actor_base_mode(wp) & MODE_FOCUSON)
 				bufferevent_write(wp->event, "\033[I", 3);
 			events_fire_pane("pane-focus-in", wp);
 			wp->flags |= PANE_FOCUSED;
@@ -1934,7 +1945,7 @@ window_pane_resize(struct window_pane *wp, u_int sx, u_int sy)
 		 * Invalidate before queuing r so any deferred barrier (e.g.
 		 * CSI ?1049h calling window_pane_clear_resizes) cannot free r.
 		 */
-		pane_actor_invalidate(wp);
+		pane_actor_invalidate_for_resize(wp);
 		r = xmalloc(sizeof *r);
 		r->sx = sx;
 		r->sy = sy;
@@ -2008,6 +2019,7 @@ window_pane_set_mode(struct window_pane *wp, struct window_pane *swp,
 	wp->screen = wme->screen;
 
 	wp->flags |= (PANE_REDRAW|PANE_REDRAWSCROLLBAR|PANE_CHANGED);
+	pane_actor_refresh_config(wp);
 	if (mode == &window_copy_mode)
 		mode->resize(wme, wp->sx, wp->sy);
 	layout_fix_panes(w, NULL);
@@ -2053,6 +2065,7 @@ window_pane_reset_mode(struct window_pane *wp)
 	name = (next == NULL ? NULL : next->mode->name);
 
 	wp->flags |= (PANE_REDRAW|PANE_REDRAWSCROLLBAR|PANE_CHANGED);
+	pane_actor_refresh_config(wp);
 	layout_fix_panes(w, NULL);
 
 	server_redraw_window_borders(wp->window);
@@ -2845,9 +2858,15 @@ window_pane_default_cursor(struct window_pane *wp)
 	struct screen	*s = wp->screen;
 
 	if (window_pane_mode(wp) != WINDOW_PANE_COPY_MODE &&
-	    window_pane_mode(wp) != WINDOW_PANE_VIEW_MODE)
-		screen_set_default_cursor(s, wp->options);
-	else
+	    window_pane_mode(wp) != WINDOW_PANE_VIEW_MODE) {
+		if (s == &wp->base) {
+			pane_actor_acquire_main(wp);
+			screen_set_default_cursor(&wp->base, wp->options);
+			pane_actor_release_main(wp);
+		} else {
+			screen_set_default_cursor(s, wp->options);
+		}
+	} else
 		screen_set_copy_cursor(s, w->options);
 }
 

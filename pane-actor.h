@@ -128,6 +128,9 @@ void	 pane_actor_sync_screen(struct window_pane *, int);
 void	 pane_actor_acquire_main(struct window_pane *);
 void	 pane_actor_release_main(struct window_pane *);
 void	 pane_actor_invalidate(struct window_pane *);
+void	 pane_actor_invalidate_for_resize(struct window_pane *);
+void	 pane_actor_pin_main(struct window_pane *);
+void	 pane_actor_unpin_main(struct window_pane *);
 
 /* Visibility, options & lock-free telemetry helpers (Main thread only). */
 void	 pane_actor_refresh_visibility(void);
@@ -161,6 +164,7 @@ void	 pane_actor_copy_job_free(struct pane_copy_job *);
 /* Copy-mode callbacks implemented in window-copy.c. */
 int	 window_copy_actor_submit(struct window_pane *, struct pane_actor *);
 int	 window_copy_actor_finish(struct window_pane *, struct pane_copy_job *);
+void	 window_copy_actor_rollback(struct window_pane *);
 int	 pane_actor_submit_copy_job(struct pane_actor *, struct screen *,
 	     u_int, u_int, u_int, u_int, uint64_t);
 

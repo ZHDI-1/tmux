@@ -169,7 +169,6 @@ grid_extended_cell(struct grid_line *gl, struct grid_cell_entry *gce,
 	return (gee);
 }
 
-__thread struct grid_job_metrics *grid_job_metrics;
 __thread const int *grid_reflow_cancel_ptr;
 __thread int grid_reflow_cancelled;
 
@@ -295,17 +294,12 @@ grid_retain_line(struct grid_line *dst, const struct grid_line *src)
 }
 
 static void *
-grid_acquire_payload(void *buffer, size_t used, size_t capacity,
-    uint64_t *copied)
+grid_acquire_payload(void *buffer, size_t used, size_t capacity)
 {
 	void *copy;
 
-	if (xpool_unique(buffer)) {
-		if (grid_job_metrics != NULL)
-			grid_job_metrics->promotions++;
+	if (xpool_unique(buffer))
 		return (buffer);
-	}
-	*copied += used;
 	if (capacity == 0) {
 		xpool_release(buffer);
 		return (NULL);
@@ -319,35 +313,20 @@ grid_acquire_payload(void *buffer, size_t used, size_t capacity,
 static void
 grid_prepare_line(struct grid_line *gl, u_char mask)
 {
-	uint64_t packed = 0, extended = 0;
-
 	mask &= gl->shared;
 	if (mask == 0)
 		return;
 	if (mask & GRID_SHARE_CELLS) {
 		gl->celldata = grid_acquire_payload(gl->celldata,
 		    gl->cellsize * sizeof *gl->celldata,
-		    gl->cellsize * sizeof *gl->celldata, &packed);
+		    gl->cellsize * sizeof *gl->celldata);
 	}
 	if (mask & GRID_SHARE_EXTD) {
 		gl->extddata = grid_acquire_payload(gl->extddata,
 		    gl->extdsize * sizeof *gl->extddata,
-		    gl->extdallocated * sizeof *gl->extddata, &extended);
+		    gl->extdallocated * sizeof *gl->extddata);
 	}
 	gl->shared &= ~mask;
-	if (grid_job_metrics != NULL) {
-		grid_job_metrics->probes += (mask == (GRID_SHARE_CELLS | GRID_SHARE_EXTD)) ? 2 : 1;
-		if (!(gl->job_flags & 1)) {
-			gl->job_flags |= 1;
-			grid_job_metrics->touched++;
-		}
-		if ((packed != 0 || extended != 0) && !(gl->job_flags & 2)) {
-			gl->job_flags |= 2;
-			grid_job_metrics->copied_rows++;
-		}
-		grid_job_metrics->packed_bytes += packed;
-		grid_job_metrics->extended_bytes += extended;
-	}
 }
 
 static void
@@ -1363,8 +1342,6 @@ grid_clear_lines(struct grid *gd, u_int py, u_int ny, u_int bg)
 	for (yy = py; yy < py + ny; yy++) {
 		struct grid_line *gl = grid_edit_line_record(gd, yy);
 
-		if (gl->shared != 0 && grid_job_metrics != NULL)
-			grid_job_metrics->full_clears++;
 		grid_release_line(gl);
 		grid_empty_line(gd, yy, bg);
 	}
