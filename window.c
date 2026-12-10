@@ -66,10 +66,14 @@ static u_int	next_active_point;
 
 struct window_pane_input_data {
 	struct cmdq_item	*item;
+	struct client		*c;
 	u_int			 wp;
 	uint64_t		 spawn_gen;
 	struct client_file	*file;
+	TAILQ_ENTRY(window_pane_input_data) entry;
 };
+static TAILQ_HEAD(, window_pane_input_data) window_pane_inputs =
+    TAILQ_HEAD_INITIALIZER(window_pane_inputs);
 
 static struct window_pane *window_pane_create(struct window *, u_int, u_int,
 		    u_int);
@@ -1653,6 +1657,7 @@ static void
 window_pane_destroy(struct window_pane *wp)
 {
 	pane_actor_destroy(wp);
+	window_pane_cancel_input(wp);
 	window_pane_wait_finish(wp);
 	spawn_editor_finish(wp);
 
@@ -2812,6 +2817,7 @@ window_pane_input_callback(struct client *c, __unused const char *path,
 		c->flags |= CLIENT_EXIT;
 	}
 	if (cdata->file == NULL || closed || error != 0) {
+		TAILQ_REMOVE(&window_pane_inputs, cdata, entry);
 		cmdq_continue(cdata->item);
 		server_client_unref(c);
 		free(cdata);
@@ -2820,6 +2826,25 @@ window_pane_input_callback(struct client *c, __unused const char *path,
 	else
 		input_parse_buffer(wp, buf, len);
 	evbuffer_drain(buffer, len);
+}
+
+void
+window_pane_cancel_input(struct window_pane *wp)
+{
+	struct window_pane_input_data	*cdata, *cdata1;
+
+	if (wp == NULL)
+		return;
+	TAILQ_FOREACH_SAFE(cdata, &window_pane_inputs, entry, cdata1) {
+		if (cdata->wp != wp->id)
+			continue;
+		if (cdata->c != NULL) {
+			cdata->c->retval = 1;
+			cdata->c->flags |= CLIENT_EXIT;
+		}
+		if (cdata->file != NULL)
+			file_cancel(cdata->file);
+	}
 }
 
 int
@@ -2838,12 +2863,14 @@ window_pane_start_input(struct window_pane *wp, struct cmdq_item *item,
 	if (c->session != NULL)
 		return (1);
 
-	cdata = xmalloc(sizeof *cdata);
+	cdata = xcalloc(1, sizeof *cdata);
 	cdata->item = item;
+	cdata->c = c;
 	cdata->wp = wp->id;
 	cdata->spawn_gen = wp->spawn_gen;
-	cdata->file = file_read(c, "-", window_pane_input_callback, cdata);
+	TAILQ_INSERT_TAIL(&window_pane_inputs, cdata, entry);
 	c->references++;
+	cdata->file = file_read(c, "-", window_pane_input_callback, cdata);
 
 	return (0);
 }

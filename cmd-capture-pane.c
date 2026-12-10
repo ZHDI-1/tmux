@@ -502,7 +502,6 @@ cmd_capture_pane_exec(struct cmd *self, struct cmdq_item *item)
 		buf = cmd_capture_pane_history(args, item, wp, &len);
 		pane_actor_release_main(wp);
 	} else {
-		pane_actor_sync_screen(wp, 1);
 		buf = cmd_capture_pane_history(args, item, wp, &len);
 	}
 	if (buf == NULL)

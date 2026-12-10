@@ -582,6 +582,22 @@ text_sizing_checkpoint_count(const struct grid *gd)
 	return (count);
 }
 
+void
+text_sizing_checkpoint_visit_links(const struct grid *gd,
+    void (*cb)(u_int, void *), void *arg)
+{
+	struct sized_text_block	*block;
+
+	if (gd == NULL || gd->sized_text == NULL || cb == NULL)
+		return;
+	TAILQ_FOREACH(block, &gd->sized_text->blocks, entry) {
+		if (block->origin_key < gd->row_first)
+			continue;
+		if (block->style.link != 0)
+			cb(block->style.link, arg);
+	}
+}
+
 int
 text_sizing_checkpoint_encode_grid(struct ckpt_writer *w, u_int term_id,
     uint8_t grid_slot, const struct grid *gd, struct hyperlinks *hl,

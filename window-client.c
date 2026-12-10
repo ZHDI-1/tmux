@@ -344,8 +344,10 @@ window_client_draw(void *modedata, void *itemdata,
 		at = 0;
 
 	screen_write_cursormove(ctx, cx, cy + at, 0);
-	if (wp != NULL)
+	if (wp != NULL) {
+		pane_actor_sync_screen(wp, 0);
 		screen_write_preview(ctx, &wp->base, sx, sy - 2 - lines);
+	}
 
 	if (at != 0)
 		screen_write_cursormove(ctx, cx, cy + 2, 0);

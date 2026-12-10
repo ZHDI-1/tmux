@@ -657,6 +657,7 @@ window_tree_draw_session(struct window_tree_modedata *data, struct session *s,
 			width = each - 1;
 
 		screen_write_cursormove(ctx, cx + offset, cy, 0);
+		pane_actor_sync_screen(w->active, 0);
 		screen_write_preview(ctx, &w->active->base, width, sy);
 
 		format = options_get_string(oo, "tree-mode-preview-format");

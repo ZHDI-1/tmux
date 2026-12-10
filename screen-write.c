@@ -1260,7 +1260,8 @@ screen_write_arm_sync_timer(struct window_pane *wp, uint64_t rem_us)
 			wp->base.mode &= ~MODE_SYNC;
 			wp->sync_deadline_ns = 0;
 			screen_write_sync_flush_dirty(wp);
-			wp->flags |= PANE_REDRAW | PANE_REDRAWSCROLLBAR;
+			if (wp->screen == &wp->base)
+				wp->flags |= PANE_REDRAW | PANE_REDRAWSCROLLBAR;
 		}
 		return;
 	}
@@ -1540,6 +1541,14 @@ screen_write_sync_flush_dirty(struct window_pane *wp)
 
 	if (wp->sync_dirty == NULL)
 		return;
+	if (wp->screen != &wp->base) {
+		/*
+		 * A mode screen (e.g. copy-mode) is displayed; suppress base
+		 * tty writes so mode exit cleanly redraws the base screen.
+		 */
+		screen_write_sync_clear_dirty(wp);
+		return;
+	}
 	if (s->grid->flags & GRID_TEXTSIZING_REDRAW ||
 	    (s->grid->sized_text != NULL && text_sizing_visible(s->grid))) {
 		s->grid->flags &= ~GRID_TEXTSIZING_REDRAW;

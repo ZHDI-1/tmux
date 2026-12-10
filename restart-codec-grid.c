@@ -544,15 +544,51 @@ encode_one_row(struct ckpt_writer *w, struct row_enc_buf *rb,
 	return (ckpt_put_bytes(w, rb->data, rb->len, cause));
 }
 
+struct replay_link_acc {
+	struct hyperlinks	*hl;
+	struct u32_map		*pane_named;
+	uint64_t		*total;
+};
+
+static void
+grid_account_replay_link(struct hyperlinks *hl, u_int inner,
+    struct u32_map *pane_named, uint64_t *total)
+{
+	const char	*id_str = NULL, *uri_str = NULL;
+	int		 is_new = 0;
+
+	if (hl == NULL || inner == 0)
+		return;
+	if (!hyperlinks_get_entry(hl, inner, &id_str, &uri_str))
+		return;
+	if (id_str == NULL || *id_str == '\0') {
+		(*total)++;
+	} else {
+		u32_map_get_or_add(pane_named, inner, &is_new);
+		if (is_new)
+			(*total)++;
+	}
+}
+
+static void
+grid_account_os66_link_cb(u_int inner, void *arg)
+{
+	struct replay_link_acc *acc = arg;
+
+	grid_account_replay_link(acc->hl, inner, acc->pane_named, acc->total);
+}
+
 static int
 encode_one_grid(struct ckpt_writer *w, u_int term_id, uint8_t slot,
-    struct grid *gd, struct hyperlinks *hl, char **cause)
+    struct grid *gd, struct hyperlinks *hl, struct u32_map *pane_named,
+    uint64_t *replay_links, char **cause)
 {
 	struct style_lru	 lru;
 	struct u32_map		 utf8_map, link_map;
 	struct row_enc_buf	 rb;
 	struct grid_row_cell	*row_cells;
 	u_int			 row_cap, total_rows, y, end, blk;
+	size_t			 si;
 
 	total_rows = gd->hsize + gd->sy;
 	if (ckpt_put_u32(w, term_id, cause) != 0 ||
@@ -588,6 +624,15 @@ encode_one_grid(struct ckpt_writer *w, u_int term_id, uint8_t slot,
 		}
 	}
 
+	if (pane_named != NULL && replay_links != NULL && hl != NULL) {
+		for (si = 0; si < link_map.cap; si++) {
+			if (!link_map.slots[si].used)
+				continue;
+			grid_account_replay_link(hl, link_map.slots[si].key,
+			    pane_named, replay_links);
+		}
+	}
+
 	free(row_cells);
 	rb_free(&rb);
 	u32_map_free(&utf8_map);
@@ -608,7 +653,7 @@ encode_grid_section(struct ckpt_writer *w,
 {
 	struct window		*win;
 	struct window_pane	*wp;
-	uint64_t		 count = 0;
+	uint64_t		 count = 0, replay_links = 0;
 
 	RB_FOREACH(win, windows, &windows) {
 		TAILQ_FOREACH(wp, &win->panes, entry) {
@@ -622,18 +667,51 @@ encode_grid_section(struct ckpt_writer *w,
 
 	RB_FOREACH(win, windows, &windows) {
 		TAILQ_FOREACH(wp, &win->panes, entry) {
+			struct u32_map		pane_named;
+			struct replay_link_acc	acc;
+			u_int			cl = 0, ocl = 0;
+
+			u32_map_init(&pane_named);
 			if (encode_one_grid(w, wp->id,
 			    RESTART_GRID_SLOT_PRIMARY, wp->base.grid,
-			    wp->base.hyperlinks, cause) != 0)
+			    wp->base.hyperlinks, &pane_named, &replay_links,
+			    cause) != 0) {
+				u32_map_free(&pane_named);
 				return (-1);
+			}
 			if (wp->base.saved_grid != NULL) {
 				if (encode_one_grid(w, wp->id,
 				    RESTART_GRID_SLOT_ALT,
 				    wp->base.saved_grid, wp->base.hyperlinks,
-				    cause) != 0)
+				    &pane_named, &replay_links, cause) != 0) {
+					u32_map_free(&pane_named);
 					return (-1);
+				}
 			}
+			/* Account non-grid hyperlink replay insertions (TERM/INPT/OS66). */
+			grid_account_replay_link(wp->base.hyperlinks,
+			    wp->base.saved_cell.link, &pane_named,
+			    &replay_links);
+			input_checkpoint_links(wp->ictx, &cl, &ocl);
+			grid_account_replay_link(wp->base.hyperlinks, cl,
+			    &pane_named, &replay_links);
+			grid_account_replay_link(wp->base.hyperlinks, ocl,
+			    &pane_named, &replay_links);
+			acc.hl = wp->base.hyperlinks;
+			acc.pane_named = &pane_named;
+			acc.total = &replay_links;
+			text_sizing_checkpoint_visit_links(wp->base.grid,
+			    grid_account_os66_link_cb, &acc);
+			text_sizing_checkpoint_visit_links(wp->base.saved_grid,
+			    grid_account_os66_link_cb, &acc);
+			u32_map_free(&pane_named);
 		}
+	}
+	if (replay_links > 5000) {
+		xasprintf(cause, "checkpoint hyperlink replay demand (%llu) "
+		    "exceeds 5000 compatibility limit",
+		    (unsigned long long)replay_links);
+		return (-1);
 	}
 	return (0);
 }

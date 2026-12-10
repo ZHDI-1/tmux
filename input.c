@@ -5540,6 +5540,16 @@ input_checkpoint_encode(struct input_ctx *ictx, u_char **out, size_t *outlen)
 	return (0);
 }
 
+void
+input_checkpoint_links(const struct input_ctx *ictx, u_int *cell_link,
+    u_int *old_cell_link)
+{
+	if (cell_link != NULL)
+		*cell_link = ictx != NULL ? ictx->cell.cell.link : 0;
+	if (old_cell_link != NULL)
+		*old_cell_link = ictx != NULL ? ictx->old_cell.cell.link : 0;
+}
+
 struct inpt_rd {
 	const u_char	*p;
 	size_t		 left;

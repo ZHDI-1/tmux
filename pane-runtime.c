@@ -101,6 +101,7 @@ pane_runtime_v2_quiesce_all(struct pane_runtime_quiesce_ctx **out, char **cause)
 				    EV_READ|EV_WRITE);
 			}
 			pane_actor_quiesce_pane(wp);
+			screen_write_stop_sync(wp);
 			idx++;
 		}
 	}

@@ -574,8 +574,11 @@ int	 hyperlinks_get_entry(struct hyperlinks *, u_int, const char **,
 int	 input_checkpoint_encode(struct input_ctx *, u_char **, size_t *);
 int	 input_checkpoint_decode(struct input_ctx *, const u_char *, size_t,
 	     size_t *, char **);
+void	 input_checkpoint_links(const struct input_ctx *, u_int *, u_int *);
 void	 input_export_queued_replies(struct input_ctx *, u_char **, size_t *);
 size_t	 text_sizing_checkpoint_count(const struct grid *);
+void	 text_sizing_checkpoint_visit_links(const struct grid *,
+	     void (*)(u_int, void *), void *);
 int	 text_sizing_checkpoint_encode_grid(struct ckpt_writer *, u_int,
 	     uint8_t, const struct grid *, struct hyperlinks *, char **);
 void	 text_sizing_checkpoint_restore_block(struct grid *, u_int, u_int,

@@ -1338,6 +1338,8 @@ restart_staging_publish(struct restart_staging *st,
 			s->rupper = t->rupper;
 			s->rlower = t->rlower;
 			s->mode = t->mode;
+			if (s->mode & MODE_SYNC)
+				screen_write_start_sync(wp);
 			s->default_mode = t->default_mode;
 			s->saved_cx = t->saved_cx;
 			s->saved_cy = t->saved_cy;
