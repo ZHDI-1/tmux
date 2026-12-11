@@ -33,7 +33,56 @@ struct input_ctx;
 struct evbuffer;
 struct pane_actor;
 struct pane_copy_job;
+struct pane_search_job;
 struct pane_pending_io;
+
+/* Async copy-mode search job kind & cancel masks (P4 background pool). */
+#define PANE_SEARCH_KIND_JUMP		0
+#define PANE_SEARCH_KIND_MARKS		1
+#define PANE_SEARCH_CANCEL_JUMP		(1U << PANE_SEARCH_KIND_JUMP)
+#define PANE_SEARCH_CANCEL_MARKS	(1U << PANE_SEARCH_KIND_MARKS)
+#define PANE_SEARCH_CANCEL_ALL		(PANE_SEARCH_CANCEL_JUMP | \
+					 PANE_SEARCH_CANCEL_MARKS)
+
+struct pane_search_job {
+	/* Scheduling / ownership fields managed by pane-actor.c. */
+	struct pane_actor	*actor;
+	int			 kind;       /* PANE_SEARCH_KIND_* */
+	uint64_t		 token;
+	int			 cancel_req; /* atomic */
+	int			 cancelled;
+	struct pane_search_job	*next;
+	struct pane_search_job	*actor_next;
+
+	/* Immutable inputs captured on Main. */
+	struct grid		*grid;       /* COW-shared backing grid */
+	struct grid		*sgrid;      /* 1-row needle grid */
+	char			*searchstr;
+	u_int			 fx, fy, endline;
+	u_int			 repeat;
+	int			 direction;
+	int			 regex;
+	int			 cis;
+	int			 wrapflag;
+	int			 keys;
+	int			 visible_only;
+	int			 is_incremental;
+	int			 skip_midmark;
+	int			 oldindex;
+	u_int			 saved_cx, saved_cy, saved_oy;
+
+	/* Outputs written exclusively by P4 worker before completion handoff. */
+	int			 found;
+	int			 bad_regex;
+	u_int			 found_px, found_py;
+	u_int			*searchpos;
+	u_int			 searchposcount;
+	u_int			 searchpossize;
+	int			 searchcount;
+	int			 searchmore;
+	int			 stopped;
+	int			 timeout;
+};
 
 /* Actor QoS tiers (Main -> Pool routing). */
 enum pane_qos_tier {
@@ -169,10 +218,17 @@ void	 pane_actor_apply_copy_job(struct pane_copy_job *, struct screen *,
 	     u_int *, u_int *, u_int *, u_int *);
 uint64_t pane_actor_copy_job_token(const struct pane_copy_job *);
 void	 pane_actor_copy_job_free(struct pane_copy_job *);
+int	 pane_actor_submit_search_job(struct window_pane *,
+	     struct pane_search_job *);
+void	 pane_actor_cancel_search_jobs(struct window_pane *, uint32_t);
+void	 pane_actor_search_job_free(struct pane_search_job *);
 
 /* Copy-mode callbacks implemented in window-copy.c. */
 int	 window_copy_actor_finish(struct window_pane *, struct pane_copy_job *);
 void	 window_copy_actor_rollback(struct window_pane *);
+void	 window_copy_search_actor_run(struct pane_search_job *, const int *);
+void	 window_copy_search_actor_finish(struct window_pane *,
+	     struct pane_search_job *);
 
 /* Worker-side hooks called from input.c / image.c during headless parsing. */
 int	 pane_actor_push_se(struct pane_actor *, enum pane_side_effect_type,

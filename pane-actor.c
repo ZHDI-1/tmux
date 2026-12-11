@@ -231,6 +231,10 @@ struct pane_actor {
 	int				 copy_rollback_needed; /* Main only */
 	struct pane_copy_job		*copy_active;       /* ctrl_mutex */
 	struct pane_copy_job		*copy_complete;     /* ctrl_mutex */
+	u_int				 search_jobs_inflight; /* ctrl_mutex */
+	uint64_t			 search_latest_token[2]; /* ctrl_mutex */
+	struct pane_search_job		*search_active;     /* ctrl_mutex */
+	struct pane_search_job		*search_complete[2]; /* ctrl_mutex */
 
 	/* Main-side bookkeeping. */
 	uint32_t			 last_qos_tier;
@@ -349,6 +353,8 @@ struct pane_actor_pool {
 	struct pane_actor	*reflow_head, *reflow_tail;
 	struct pane_copy_job	*copy_head, *copy_tail;
 	u_int			 copy_skip;    /* reflow_mutex: copy fairness guard */
+	struct pane_search_job	*search_head, *search_tail;
+	u_int			 search_streak; /* reflow_mutex: search fairness guard */
 	struct pane_retired_grid *global_retired_grids;
 	u_int			 reflow_running;
 	u_int			 reflow_pending; /* atomic */
@@ -2307,6 +2313,49 @@ pane_actor_run_copy_job(struct pane_copy_job *job)
 	pthread_mutex_unlock(&actor->ctrl_mutex);
 }
 
+/* Execute a copy-mode async search job on a Background Pool worker. */
+static void
+pane_actor_run_search_job(struct pane_search_job *job)
+{
+	struct pane_actor	*actor = job->actor;
+	struct pane_search_job	**link;
+	struct pane_search_job	*to_free = NULL;
+	int			 kind = job->kind;
+
+	pane_worker_time = time(NULL);
+
+	if (!__atomic_load_n(&job->cancel_req, __ATOMIC_ACQUIRE))
+		window_copy_search_actor_run(job, &job->cancel_req);
+	else
+		job->cancelled = 1;
+
+	pthread_mutex_lock(&actor->ctrl_mutex);
+	for (link = &actor->search_active; *link != NULL;
+	    link = &(*link)->actor_next) {
+		if (*link == job) {
+			*link = job->actor_next;
+			job->actor_next = NULL;
+			break;
+		}
+	}
+	if (!job->cancelled &&
+	    !__atomic_load_n(&job->cancel_req, __ATOMIC_ACQUIRE) &&
+	    job->token == actor->search_latest_token[kind]) {
+		to_free = actor->search_complete[kind];
+		actor->search_complete[kind] = job;
+		pane_actor_notify_main(actor);
+	} else {
+		to_free = job;
+	}
+	if (actor->search_jobs_inflight > 0)
+		actor->search_jobs_inflight--;
+	pthread_cond_broadcast(&actor->ctrl_cond);
+	pthread_mutex_unlock(&actor->ctrl_mutex);
+
+	if (to_free != NULL)
+		pane_actor_search_job_free(to_free);
+}
+
 /* Pop one high-priority visible actor (P1 before P2). */
 static struct pane_actor *
 pane_pool_pop_visible(int blocking)
@@ -2503,6 +2552,7 @@ pane_bg_worker_main(void *arg)
 	struct pane_bg_worker	*bw = arg;
 	struct pane_actor	*actor;
 	struct pane_copy_job	*cjob;
+	struct pane_search_job	*sjob;
 	char			 name[16];
 
 	pane_worker_thread = 1;
@@ -2630,6 +2680,7 @@ pane_bg_worker_main(void *arg)
 
 			actor = NULL;
 			cjob = NULL;
+			sjob = NULL;
 			pthread_mutex_lock(&pool.reflow_mutex);
 			if (pool.global_retired_grids != NULL) {
 				rg = pool.global_retired_grids;
@@ -2638,9 +2689,23 @@ pane_bg_worker_main(void *arg)
 				__atomic_sub_fetch(&pool.reflow_pending, 1,
 				    __ATOMIC_ACQ_REL);
 			} else if (pool.reflow_running < max_reflow) {
-				if (pool.copy_head != NULL &&
+				if (pool.search_head != NULL &&
+				    ((pool.copy_head == NULL &&
+				    pool.reflow_head == NULL) ||
+				    pool.search_streak < 2)) {
+					sjob = pool.search_head;
+					pool.search_head = sjob->next;
+					if (pool.search_head == NULL)
+						pool.search_tail = NULL;
+					sjob->next = NULL;
+					pool.search_streak++;
+					pool.reflow_running++;
+					__atomic_sub_fetch(&pool.reflow_pending,
+					    1, __ATOMIC_ACQ_REL);
+				} else if (pool.copy_head != NULL &&
 				    (pool.reflow_head == NULL ||
 				    pool.copy_skip >= 2)) {
+					pool.search_streak = 0;
 					cjob = pool.copy_head;
 					pool.copy_head = cjob->next;
 					if (pool.copy_head == NULL)
@@ -2651,6 +2716,7 @@ pane_bg_worker_main(void *arg)
 					__atomic_sub_fetch(&pool.reflow_pending,
 					    1, __ATOMIC_ACQ_REL);
 				} else if (pool.reflow_head != NULL) {
+					pool.search_streak = 0;
 					actor = pool.reflow_head;
 					pool.reflow_head = actor->reflow_next;
 					if (pool.reflow_head == NULL)
@@ -2797,6 +2863,21 @@ pane_bg_worker_main(void *arg)
 			if (cjob != NULL) {
 				__atomic_store_n(&bw->busy, 1, __ATOMIC_RELAXED);
 				pane_actor_run_copy_job(cjob);
+				__atomic_store_n(&bw->busy, 0, __ATOMIC_RELAXED);
+				pthread_mutex_lock(&pool.reflow_mutex);
+				pool.reflow_running--;
+				pthread_mutex_unlock(&pool.reflow_mutex);
+				if (__atomic_load_n(&pool.reflow_pending,
+				    __ATOMIC_ACQUIRE) != 0) {
+					__atomic_add_fetch(&pool.urgent_epoch,
+					    1, __ATOMIC_ACQ_REL);
+					pane_actor_wake_any_bg();
+				}
+				continue;
+			}
+			if (sjob != NULL) {
+				__atomic_store_n(&bw->busy, 1, __ATOMIC_RELAXED);
+				pane_actor_run_search_job(sjob);
 				__atomic_store_n(&bw->busy, 0, __ATOMIC_RELAXED);
 				pthread_mutex_lock(&pool.reflow_mutex);
 				pool.reflow_running--;
@@ -4585,6 +4666,7 @@ pane_actor_main_process_one(struct pane_actor *actor)
 	struct window_pane		*wp = actor->wp;
 	struct pane_render_frame	*f;
 	struct pane_copy_job		*cjob = NULL;
+	struct pane_search_job		*sjump = NULL, *smarks = NULL;
 
 	/* 1. Drain up to 256 side effects (preserving exact order). */
 	pane_actor_drain_se(wp, actor, 256);
@@ -4624,13 +4706,21 @@ pane_actor_main_process_one(struct pane_actor *actor)
 		pthread_mutex_unlock(&actor->ctrl_mutex);
 	}
 
-	/* 2. Complete any finished copy-mode async resize job. */
+	/* 2. Complete any finished copy-mode async resize or search jobs. */
 	pthread_mutex_lock(&actor->ctrl_mutex);
 	cjob = actor->copy_complete;
 	actor->copy_complete = NULL;
+	sjump = actor->search_complete[PANE_SEARCH_KIND_JUMP];
+	actor->search_complete[PANE_SEARCH_KIND_JUMP] = NULL;
+	smarks = actor->search_complete[PANE_SEARCH_KIND_MARKS];
+	actor->search_complete[PANE_SEARCH_KIND_MARKS] = NULL;
 	pthread_mutex_unlock(&actor->ctrl_mutex);
 	if (cjob != NULL)
 		window_copy_actor_finish(wp, cjob);
+	if (sjump != NULL)
+		window_copy_search_actor_finish(wp, sjump);
+	if (smarks != NULL)
+		window_copy_search_actor_finish(wp, smarks);
 
 	/* 3. Handle completed async live resize (generation-checked!). */
 	if (__atomic_exchange_n(&actor->resize_completed, 0,
@@ -5094,12 +5184,95 @@ pane_actor_free_purged_copy_jobs(struct pane_copy_job *purged)
 	}
 }
 
+/*
+ * Cancel matching in-flight copy-mode search jobs for actor and purge queued
+ * ones directly from pool.search_head so teardown/cancel never stalls behind
+ * unrelated P4 work. Caller holds actor->ctrl_mutex (Level 1).
+ */
+static struct pane_search_job *
+pane_actor_cancel_and_purge_search_locked(struct pane_actor *actor,
+    uint32_t mask, struct pane_search_job **comp_out)
+{
+	struct pane_search_job	*j, *purged = NULL, *comp = NULL;
+	struct pane_search_job	**qlink, **alink;
+	int			 k;
+
+	for (k = 0; k < 2; k++) {
+		if ((mask & (1U << k)) == 0)
+			continue;
+		actor->search_latest_token[k] = 0;
+		if (actor->search_complete[k] != NULL) {
+			actor->search_complete[k]->next = comp;
+			comp = actor->search_complete[k];
+			actor->search_complete[k] = NULL;
+		}
+	}
+	for (j = actor->search_active; j != NULL; j = j->actor_next) {
+		if (mask & (1U << j->kind))
+			__atomic_store_n(&j->cancel_req, 1, __ATOMIC_RELEASE);
+	}
+
+	pthread_mutex_lock(&pool.reflow_mutex);
+	qlink = &pool.search_head;
+	while (*qlink != NULL) {
+		j = *qlink;
+		if (j->actor != actor || (mask & (1U << j->kind)) == 0) {
+			qlink = &j->next;
+			continue;
+		}
+		*qlink = j->next;
+		if (pool.search_tail == j) {
+			pool.search_tail = (qlink == &pool.search_head) ? NULL :
+			    (struct pane_search_job *)((char *)qlink -
+			    offsetof(struct pane_search_job, next));
+		}
+		__atomic_sub_fetch(&pool.reflow_pending, 1, __ATOMIC_ACQ_REL);
+		for (alink = &actor->search_active; *alink != NULL;
+		    alink = &(*alink)->actor_next) {
+			if (*alink == j) {
+				*alink = j->actor_next;
+				j->actor_next = NULL;
+				break;
+			}
+		}
+		if (actor->search_jobs_inflight > 0)
+			actor->search_jobs_inflight--;
+		j->next = purged;
+		purged = j;
+	}
+	pthread_mutex_unlock(&pool.reflow_mutex);
+
+	if (comp_out != NULL)
+		*comp_out = comp;
+	else {
+		while (comp != NULL) {
+			j = comp->next;
+			comp->next = purged;
+			purged = comp;
+			comp = j;
+		}
+	}
+	return (purged);
+}
+
+static void
+pane_actor_free_search_list(struct pane_search_job *list)
+{
+	struct pane_search_job *j;
+
+	while ((j = list) != NULL) {
+		list = j->next;
+		pane_actor_search_job_free(j);
+	}
+}
+
 void
 pane_actor_destroy(struct window_pane *wp)
 {
 	struct pane_actor	*actor = wp != NULL ? wp->actor : NULL;
 	struct pane_actor	**link;
 	struct pane_copy_job	*purged, *comp;
+	struct pane_search_job	*spurged, *scomp = NULL;
 	struct pane_side_effect	 se;
 	int			 tier;
 
@@ -5121,13 +5294,24 @@ pane_actor_destroy(struct window_pane *wp)
 	/* 2. Cancel, purge queued jobs immediately, and wait for any running job. */
 	pthread_mutex_lock(&actor->ctrl_mutex);
 	purged = pane_actor_cancel_and_purge_copy_locked(actor, NULL);
-	while (actor->copy_jobs_inflight > 0)
+	spurged = pane_actor_cancel_and_purge_search_locked(actor,
+	    PANE_SEARCH_CANCEL_ALL, &scomp);
+	while (actor->copy_jobs_inflight > 0 || actor->search_jobs_inflight > 0)
 		pthread_cond_wait(&actor->ctrl_cond, &actor->ctrl_mutex);
 	comp = actor->copy_complete;
 	actor->copy_complete = NULL;
+	for (tier = 0; tier < 2; tier++) {
+		if (actor->search_complete[tier] != NULL) {
+			actor->search_complete[tier]->next = scomp;
+			scomp = actor->search_complete[tier];
+			actor->search_complete[tier] = NULL;
+		}
+	}
 	pthread_mutex_unlock(&actor->ctrl_mutex);
 	pane_actor_free_purged_copy_jobs(purged);
 	pane_actor_copy_job_free(comp);
+	pane_actor_free_search_list(spurged);
+	pane_actor_free_search_list(scomp);
 
 	/* 3. Synchronously remove fd from epoll thread BEFORE freeing actor! */
 	if (actor->epoll_registered) {
@@ -5524,6 +5708,95 @@ pane_actor_copy_job_free(struct pane_copy_job *job)
 }
 
 void
+pane_actor_search_job_free(struct pane_search_job *job)
+{
+	if (job == NULL)
+		return;
+	if (job->grid != NULL) {
+		if (!pane_worker_thread && job->grid->hsize >= 4096 &&
+		    pool.started &&
+		    !__atomic_load_n(&pool.stopping, __ATOMIC_ACQUIRE))
+			pane_actor_retire_grid_async(job->grid);
+		else
+			grid_destroy(job->grid);
+	}
+	if (job->sgrid != NULL)
+		grid_destroy(job->sgrid);
+	free(job->searchstr);
+	free(job->searchpos);
+	free(job);
+}
+
+int
+pane_actor_submit_search_job(struct window_pane *wp,
+    struct pane_search_job *job)
+{
+	struct pane_actor	*actor = wp != NULL ? wp->actor : NULL;
+	struct pane_search_job	*purged, *comp = NULL;
+
+	if (actor == NULL || !pool.started || job == NULL ||
+	    (job->kind != PANE_SEARCH_KIND_JUMP &&
+	    job->kind != PANE_SEARCH_KIND_MARKS))
+		return (0);
+
+	pane_pool_ensure_bg_workers(1);
+	if (__atomic_load_n(&pool.bg_live, __ATOMIC_ACQUIRE) == 0)
+		return (0);
+
+	job->actor = actor;
+	job->next = NULL;
+	job->actor_next = NULL;
+	job->cancel_req = 0;
+	job->cancelled = 0;
+
+	pthread_mutex_lock(&actor->ctrl_mutex);
+	purged = pane_actor_cancel_and_purge_search_locked(actor,
+	    1U << job->kind, &comp);
+	actor->search_latest_token[job->kind] = job->token;
+	job->actor_next = actor->search_active;
+	actor->search_active = job;
+	actor->search_jobs_inflight++;
+	pthread_mutex_unlock(&actor->ctrl_mutex);
+	pane_actor_free_search_list(purged);
+	pane_actor_free_search_list(comp);
+
+	pthread_mutex_lock(&pool.reflow_mutex);
+	if (job->kind == PANE_SEARCH_KIND_JUMP) {
+		/* Interactive cursor jump goes ahead of background marks. */
+		job->next = pool.search_head;
+		pool.search_head = job;
+		if (pool.search_tail == NULL)
+			pool.search_tail = job;
+	} else {
+		if (pool.search_tail != NULL)
+			pool.search_tail->next = job;
+		else
+			pool.search_head = job;
+		pool.search_tail = job;
+	}
+	__atomic_add_fetch(&pool.reflow_pending, 1, __ATOMIC_RELEASE);
+	pthread_mutex_unlock(&pool.reflow_mutex);
+	pane_actor_wake_any_bg();
+	return (1);
+}
+
+void
+pane_actor_cancel_search_jobs(struct window_pane *wp, uint32_t mask)
+{
+	struct pane_actor	*actor = wp != NULL ? wp->actor : NULL;
+	struct pane_search_job	*purged, *comp = NULL;
+
+	if (actor == NULL || mask == 0)
+		return;
+
+	pthread_mutex_lock(&actor->ctrl_mutex);
+	purged = pane_actor_cancel_and_purge_search_locked(actor, mask, &comp);
+	pthread_mutex_unlock(&actor->ctrl_mutex);
+	pane_actor_free_search_list(purged);
+	pane_actor_free_search_list(comp);
+}
+
+void
 pane_actor_apply_copy_job(struct pane_copy_job *job, struct screen *dst,
     u_int *cx, u_int *cy, u_int *mx, u_int *my)
 {
@@ -5786,7 +6059,8 @@ pane_actor_quiesce_pane(struct window_pane *wp)
 {
 	struct pane_actor	*actor = wp->actor;
 	struct pane_copy_job	*purged, *comp;
-	int			 need_resize = 0, had_copy = 0;
+	struct pane_search_job	*spurged, *scomp = NULL;
+	int			 need_resize = 0, had_copy = 0, k;
 
 	if (actor == NULL)
 		return;
@@ -5805,13 +6079,24 @@ pane_actor_quiesce_pane(struct window_pane *wp)
 	/* Cancel, purge queued copy-mode jobs immediately, and wait for running. */
 	pthread_mutex_lock(&actor->ctrl_mutex);
 	purged = pane_actor_cancel_and_purge_copy_locked(actor, &had_copy);
-	while (actor->copy_jobs_inflight > 0)
+	spurged = pane_actor_cancel_and_purge_search_locked(actor,
+	    PANE_SEARCH_CANCEL_ALL, &scomp);
+	while (actor->copy_jobs_inflight > 0 || actor->search_jobs_inflight > 0)
 		pthread_cond_wait(&actor->ctrl_cond, &actor->ctrl_mutex);
 	comp = actor->copy_complete;
 	actor->copy_complete = NULL;
+	for (k = 0; k < 2; k++) {
+		if (actor->search_complete[k] != NULL) {
+			actor->search_complete[k]->next = scomp;
+			scomp = actor->search_complete[k];
+			actor->search_complete[k] = NULL;
+		}
+	}
 	pthread_mutex_unlock(&actor->ctrl_mutex);
 	pane_actor_free_purged_copy_jobs(purged);
 	pane_actor_copy_job_free(comp);
+	pane_actor_free_search_list(spurged);
+	pane_actor_free_search_list(scomp);
 	actor->copy_rollback_needed = had_copy;
 
 	/* Finish synchronized output before resizing or checkpointing. */
@@ -5838,6 +6123,7 @@ pane_actor_quiesce_pool(void)
 	u_int				 i, live;
 	struct pane_actor		*a;
 	struct pane_copy_job		*cjob;
+	struct pane_search_job		*sjob;
 	struct pane_retired_grid	*rg;
 
 	if (!pool.started)
@@ -5891,6 +6177,12 @@ pane_actor_quiesce_pool(void)
 	}
 	pool.copy_tail = NULL;
 	pool.copy_skip = 0;
+	while ((sjob = pool.search_head) != NULL) {
+		pool.search_head = sjob->next;
+		pane_actor_search_job_free(sjob);
+	}
+	pool.search_tail = NULL;
+	pool.search_streak = 0;
 	while ((rg = pool.global_retired_grids) != NULL) {
 		pool.global_retired_grids = rg->next;
 		grid_destroy(rg->grid);
