@@ -155,6 +155,7 @@ struct pane_actor {
 	uint64_t			 last_frame_ns;
 	u_char				*unread_buf;
 	size_t				 unread_off, unread_len, unread_cap;
+	uint32_t			 unread_pipe_gen;
 	int				 eof_seen;      /* atomic */
 	int				 io_errno;
 	int				 sync_flushed;
@@ -1018,6 +1019,8 @@ pane_actor_save_unread(struct pane_actor *actor, const u_char *buf, size_t len)
 	memcpy(actor->unread_buf, buf, len);
 	actor->unread_off = 0;
 	actor->unread_len = len;
+	actor->unread_pipe_gen = __atomic_load_n(&actor->pipe_out_gen,
+	    __ATOMIC_ACQUIRE);
 	__atomic_store_n(&actor->has_unread, 1, __ATOMIC_RELEASE);
 }
 
@@ -1361,6 +1364,12 @@ pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 			break;
 		}
 
+		if (__atomic_load_n(&actor->pty_resize_waiting,
+		    __ATOMIC_ACQUIRE)) {
+			/* Hold PTY reads until Main flushes TIOCSWINSZ. */
+			hit_eagain = 1;
+			break;
+		}
 		if (actor->unread_off < actor->unread_len) {
 			buf = actor->unread_buf + actor->unread_off;
 			len = actor->unread_len - actor->unread_off;
@@ -4414,8 +4423,7 @@ pane_actor_destroy(struct window_pane *wp)
 	}
 	if (wp->pipe_fd != -1 && wp->pipe_out && wp->pipe_event != NULL &&
 	    actor->unread_off < actor->unread_len &&
-	    __atomic_load_n(&actor->pipe_out_gen, __ATOMIC_ACQUIRE) ==
-	    wp->pipe_gen) {
+	    actor->unread_pipe_gen == wp->pipe_gen) {
 		bufferevent_write(wp->pipe_event,
 		    actor->unread_buf + actor->unread_off,
 		    actor->unread_len - actor->unread_off);

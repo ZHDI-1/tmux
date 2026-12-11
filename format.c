@@ -1439,10 +1439,11 @@ format_cb_mouse_word(struct format_tree *ft)
 	{
 		struct screen *snap = pane_actor_capture_snapshot(wp, 0);
 		struct screen *s = snap != NULL ? snap : &wp->base;
-		char *value;
+		char *value = NULL;
 
 		gd = s->grid;
-		value = format_grid_word(gd, x, gd->hsize + y);
+		if (x < gd->sx && y < gd->sy)
+			value = format_grid_word(gd, x, gd->hsize + y);
 		pane_actor_snapshot_free(snap);
 		return (value);
 	}
@@ -1472,10 +1473,11 @@ format_cb_mouse_hyperlink(struct format_tree *ft)
 	{
 		struct screen *snap = pane_actor_capture_snapshot(wp, 0);
 		struct screen *s = snap != NULL ? snap : &wp->base;
-		char *value;
+		char *value = NULL;
 
 		gd = s->grid;
-		value = format_grid_hyperlink(gd, x, gd->hsize + y, s);
+		if (x < gd->sx && y < gd->sy)
+			value = format_grid_hyperlink(gd, x, gd->hsize + y, s);
 		pane_actor_snapshot_free(snap);
 		return (value);
 	}
@@ -1505,10 +1507,11 @@ format_cb_mouse_line(struct format_tree *ft)
 	{
 		struct screen *snap = pane_actor_capture_snapshot(wp, 0);
 		struct screen *s = snap != NULL ? snap : &wp->base;
-		char *value;
+		char *value = NULL;
 
 		gd = s->grid;
-		value = format_grid_line(gd, gd->hsize + y);
+		if (y < gd->sy)
+			value = format_grid_line(gd, gd->hsize + y);
 		pane_actor_snapshot_free(snap);
 		return (value);
 	}

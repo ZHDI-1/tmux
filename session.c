@@ -200,8 +200,9 @@ session_destroy(struct session *s, int notify, const char *from)
 
 	log_debug("session %s destroyed (%s)", s->name, from);
 
-	if (s->curw == NULL)
+	if (s->flags & SESSION_DESTROYED)
 		return;
+	s->flags |= SESSION_DESTROYED;
 	s->curw = NULL;
 
 	RB_REMOVE(sessions, &sessions, s);
