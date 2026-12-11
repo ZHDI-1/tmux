@@ -805,6 +805,37 @@ grid_create(u_int sx, u_int sy, u_int hlimit)
 	return (gd);
 }
 
+/* Compute exact line, cell, and extended-cell counts in O(viewport). */
+void
+grid_byte_stats(const struct grid *gd, u_int *lines_out, uint64_t *cells_out,
+    uint64_t *extd_out)
+{
+	uint64_t	cells, extd;
+	u_int		y;
+
+	if (gd == NULL) {
+		if (lines_out != NULL)
+			*lines_out = 0;
+		if (cells_out != NULL)
+			*cells_out = 0;
+		if (extd_out != NULL)
+			*extd_out = 0;
+		return;
+	}
+	cells = gd->hist_cellsize + gd->spare.cellsize;
+	extd = gd->hist_extdalloc + gd->spare.extdallocated;
+	for (y = 0; y < gd->sy; y++) {
+		cells += gd->viewport[y].cellsize;
+		extd += gd->viewport[y].extdallocated;
+	}
+	if (lines_out != NULL)
+		*lines_out = gd->hsize + gd->sy;
+	if (cells_out != NULL)
+		*cells_out = cells;
+	if (extd_out != NULL)
+		*extd_out = extd;
+}
+
 /* Destroy grid. */
 void
 grid_destroy(struct grid *gd)
@@ -1603,9 +1634,14 @@ grid_clear_cells(struct grid *gd, u_int px, u_int py, u_int nx, u_int ny,
 	u_int			 xx, yy, ox;
 
 	for (yy = py; yy < py + ny; yy++) {
-		if (yy < gd->hsize)
+		u_int	old_cs = 0, old_ea = 0;
+		int	in_hist = (yy < gd->hsize);
+
+		if (in_hist) {
 			gl = grid_rows_edit(gd, yy);
-		else
+			old_cs = gl->cellsize;
+			old_ea = gl->extdallocated;
+		} else
 			gl = grid_edit_line_record(gd, yy);
 		if (px + nx >= gd->sx)
 			gl->flags &= ~GRID_LINE_WRAPPED;
@@ -1625,6 +1661,11 @@ grid_clear_cells(struct grid *gd, u_int px, u_int py, u_int nx, u_int ny,
 		grid_expand_line(gd, gl, px + ox, 8); /* default bg first */
 		for (xx = px; xx < px + ox; xx++)
 			grid_clear_cell(gl, xx, bg, 0);
+		if (in_hist) {
+			gd->hist_cellsize += (uint64_t)gl->cellsize - old_cs;
+			gd->hist_extdalloc += (uint64_t)gl->extdallocated -
+			    old_ea;
+		}
 	}
 	if (gd->dirty != NULL)
 		grid_dirty_mark(gd, px, py, nx, ny);
@@ -2066,7 +2107,23 @@ grid_string_cells_code(const struct grid_cell *lastgc,
 
 	/* Add hyperlink if changed. */
 	if (sc != NULL && sc->hyperlinks != NULL && lastgc->link != gc->link) {
-		if (hyperlinks_get(sc->hyperlinks, gc->link, &uri, &id, NULL)) {
+		if (pane_worker_thread) {
+			char	*uri_copy = NULL, *id_copy = NULL;
+
+			if (hyperlinks_copy_str(sc->hyperlinks, gc->link,
+			    &uri_copy, &id_copy, NULL)) {
+				*has_link = grid_string_cells_add_hyperlink(buf,
+				    len, id_copy != NULL ? id_copy : "",
+				    uri_copy != NULL ? uri_copy : "", flags);
+				free(uri_copy);
+				free(id_copy);
+			} else if (*has_link) {
+				grid_string_cells_add_hyperlink(buf, len, "",
+				    "", flags);
+				*has_link = 0;
+			}
+		} else if (hyperlinks_get(sc->hyperlinks, gc->link, &uri, &id,
+		    NULL)) {
 			*has_link = grid_string_cells_add_hyperlink(buf, len,
 			    id, uri, flags);
 		} else if (*has_link) {
@@ -2083,8 +2140,8 @@ grid_string_line_with_sized_text(const struct grid_line *gl,
     const struct sized_text_line *line, u_int px, u_int nx,
     struct grid_cell **lastgc, int flags, struct screen *s)
 {
-	struct grid_cell	 gc;
-	static struct grid_cell	 lastgc1;
+	struct grid_cell		 gc;
+	static __thread struct grid_cell lastgc1;
 	const char		*data;
 	char			*buf, code[8192];
 	size_t			 len, off, size, codelen;
@@ -2846,6 +2903,8 @@ grid_reflow(struct grid *gd, u_int sx)
 	gd->row_tail_block = target->row_tail_block;
 	gd->row_first = target->row_first;
 	gd->hsize = target->hsize;
+	gd->hist_cellsize = target->hist_cellsize;
+	gd->hist_extdalloc = target->hist_extdalloc;
 	gd->hscrolled = rf.hscrolled < gd->hsize ? rf.hscrolled : gd->hsize;
 	gd->viewport = target->viewport;
 	gd->viewport_base = target->viewport_base;
@@ -3001,7 +3060,7 @@ grid_in_set(struct grid *gd, u_int px, u_int py, const char *set)
 const char *
 grid_line_flags_string(int flags)
 {
-	static char	s[128];
+	static __thread char	s[128];
 
 	*s = '\0';
 	if (flags & GRID_LINE_WRAPPED)
@@ -3034,7 +3093,7 @@ grid_line_flags_string(int flags)
 const char *
 grid_cell_flags_string(int flags)
 {
-	static char	s[128];
+	static __thread char	s[128];
 
 	*s = '\0';
 	if (flags & GRID_FLAG_FG256)
@@ -3065,7 +3124,7 @@ grid_cell_flags_string(int flags)
 const char *
 grid_cell_attr_string(int attr)
 {
-	static char	s[256];
+	static __thread char	s[256];
 
 	*s = '\0';
 	if (attr & GRID_ATTR_CHARSET)

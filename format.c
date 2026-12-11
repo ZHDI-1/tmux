@@ -1077,29 +1077,19 @@ static void *
 format_cb_history_bytes(struct format_tree *ft)
 {
 	struct window_pane	*wp = ft->wp;
-	struct screen		*snap, *s;
-	struct grid		*gd;
 	const struct grid_line	*gl;
-	size_t			 size = 0;
-	u_int			 i;
+	uint64_t		 cells, extd;
+	size_t			 size;
+	u_int			 lines;
 	char			*value;
 
 	if (wp == NULL)
 		return (NULL);
-	snap = pane_actor_capture_snapshot(wp, 1);
-	s = snap != NULL ? snap : &wp->base;
-	gd = s->grid;
+	pane_actor_history_stats(wp, &lines, &cells, &extd);
+	size = (size_t)cells * sizeof *gl->celldata +
+	    (size_t)extd * sizeof *gl->extddata +
+	    (size_t)lines * sizeof *gl;
 
-	for (i = 0; i < gd->hsize + gd->sy; i++) {
-		gl = grid_get_line(gd, i);
-		size += gl->cellsize * sizeof *gl->celldata;
-		size += gl->extdallocated * sizeof *gl->extddata;
-	}
-	size += gd->spare.cellsize * sizeof *gl->celldata;
-	size += gd->spare.extdallocated * sizeof *gl->extddata;
-	size += (gd->hsize + gd->sy) * sizeof *gl;
-
-	pane_actor_snapshot_free(snap);
 	xasprintf(&value, "%zu", size);
 	return (value);
 }
@@ -1109,31 +1099,18 @@ static void *
 format_cb_history_all_bytes(struct format_tree *ft)
 {
 	struct window_pane	*wp = ft->wp;
-	struct screen		*snap, *s;
-	struct grid		*gd;
 	const struct grid_line	*gl;
-	u_int			 i, lines, cells = 0, extended_cells = 0;
+	uint64_t		 cells, extd;
+	u_int			 lines;
 	char			*value;
 
 	if (wp == NULL)
 		return (NULL);
-	snap = pane_actor_capture_snapshot(wp, 1);
-	s = snap != NULL ? snap : &wp->base;
-	gd = s->grid;
-
-	lines = gd->hsize + gd->sy;
-	for (i = 0; i < lines; i++) {
-		gl = grid_get_line(gd, i);
-		cells += gl->cellsize;
-		extended_cells += gl->extdallocated;
-	}
-
-	cells += gd->spare.cellsize;
-	extended_cells += gd->spare.extdallocated;
-	pane_actor_snapshot_free(snap);
-	xasprintf(&value, "%u,%zu,%u,%zu,%u,%zu", lines,
-	    lines * sizeof *gl, cells, cells * sizeof *gl->celldata,
-	    extended_cells, extended_cells * sizeof *gl->extddata);
+	pane_actor_history_stats(wp, &lines, &cells, &extd);
+	xasprintf(&value, "%u,%zu,%llu,%zu,%llu,%zu", lines,
+	    (size_t)lines * sizeof *gl, (unsigned long long)cells,
+	    (size_t)cells * sizeof *gl->celldata, (unsigned long long)extd,
+	    (size_t)extd * sizeof *gl->extddata);
 	return (value);
 }
 

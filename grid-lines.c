@@ -322,6 +322,8 @@ grid_rows_append(struct grid *gd, const struct grid_line *gl)
 	leaf->line[slot] = *gl;
 	__atomic_store_n(&leaf->occupied, occupied | bit, __ATOMIC_RELEASE);
 	gd->hsize++;
+	gd->hist_cellsize += gl->cellsize;
+	gd->hist_extdalloc += gl->extdallocated;
 
 	/* Under sustained scrolling the idle timer may fall behind. Reclaim
 	 * two nodes for each appended block, covering a leaf and its share
@@ -408,11 +410,19 @@ void
 grid_rows_trim(struct grid *gd, u_int n)
 {
 	uint64_t end = gd->row_first + n;
+	struct grid_row_cursor cur = { 0 };
+	const struct grid_line *gl;
+	u_int y;
 
 	if (n == gd->hsize) {
 		grid_rows_release(gd);
 		gd->hsize = 0;
 	} else {
+		for (y = 0; y < n; y++) {
+			gl = grid_rows_read(gd, &cur, y);
+			gd->hist_cellsize -= gl->cellsize;
+			gd->hist_extdalloc -= gl->extdallocated;
+		}
 		if ((end >> ROW_SHIFT) != (gd->row_first >> ROW_SHIFT)) {
 			row_erase(&gd->rows, gd->row_first & ~(uint64_t)ROW_MASK,
 			    end & ~(uint64_t)ROW_MASK, gd->row_private_tree);
@@ -428,16 +438,28 @@ grid_rows_pop(struct grid *gd, u_int n)
 {
 	uint64_t end = gd->row_first + gd->hsize;
 	uint64_t keep = end - n;
+	struct grid_row_cursor cur = { 0 };
+	const struct grid_line *gl;
+	u_int y;
 
 	if (n == 0)
 		return;
 	if (n == gd->hsize)
 		grid_rows_release(gd);
-	else if (((end - 1) >> ROW_SHIFT) != ((keep - 1) >> ROW_SHIFT)) {
-		row_erase(&gd->rows, (keep + ROW_MASK) & ~(uint64_t)ROW_MASK,
-		    (end + ROW_MASK) & ~(uint64_t)ROW_MASK, gd->row_private_tree);
-		gd->row_tail = NULL;
-		gd->row_read.valid = 0;
+	else {
+		for (y = gd->hsize - n; y < gd->hsize; y++) {
+			gl = grid_rows_read(gd, &cur, y);
+			gd->hist_cellsize -= gl->cellsize;
+			gd->hist_extdalloc -= gl->extdallocated;
+		}
+		if (((end - 1) >> ROW_SHIFT) != ((keep - 1) >> ROW_SHIFT)) {
+			row_erase(&gd->rows,
+			    (keep + ROW_MASK) & ~(uint64_t)ROW_MASK,
+			    (end + ROW_MASK) & ~(uint64_t)ROW_MASK,
+			    gd->row_private_tree);
+			gd->row_tail = NULL;
+			gd->row_read.valid = 0;
+		}
 	}
 	gd->hsize -= n;
 	gd->row_clear_wrap = 0;
@@ -454,6 +476,8 @@ grid_rows_share(struct grid *dst, struct grid *src)
 	dst->row_first = src->row_first;
 	dst->row_clear_wrap = src->row_clear_wrap;
 	dst->hsize = src->hsize;
+	dst->hist_cellsize = src->hist_cellsize;
+	dst->hist_extdalloc = src->hist_extdalloc;
 }
 
 void
@@ -465,4 +489,6 @@ grid_rows_release(struct grid *gd)
 	gd->row_tail = NULL;
 	gd->row_read.valid = 0;
 	gd->row_clear_wrap = 0;
+	gd->hist_cellsize = 0;
+	gd->hist_extdalloc = 0;
 }

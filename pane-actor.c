@@ -163,6 +163,10 @@ struct pane_actor_pub_meta {
 	int		is_alt;
 	uint64_t	bytes_received;
 	uint64_t	scroll_generation;
+	uint64_t	hist_seq;
+	u_int		hist_lines;
+	uint64_t	hist_cells;
+	uint64_t	hist_extd;
 };
 
 struct pane_actor {
@@ -355,6 +359,7 @@ struct pane_actor_pool {
 	u_int			 copy_skip;    /* reflow_mutex: copy fairness guard */
 	struct pane_search_job	*search_head, *search_tail;
 	u_int			 search_streak; /* reflow_mutex: search fairness guard */
+	struct pane_capture_job	*capture_head, *capture_tail; /* reflow_mutex */
 	struct pane_retired_grid *global_retired_grids;
 	u_int			 reflow_running;
 	u_int			 reflow_pending; /* atomic */
@@ -365,6 +370,7 @@ struct pane_actor_pool {
 	int			 main_event_added;
 	pthread_mutex_t		 main_ready_mutex;
 	struct pane_actor	*main_ready_head, *main_ready_tail;
+	struct pane_capture_job	*capture_complete_head, *capture_complete_tail;
 	struct pane_actor	*main_q_head[3], *main_q_tail[3];
 	u_int			 main_skip[3]; /* Main only: P2/P3 starvation guard */
 	int			 main_notified_efd; /* atomic */
@@ -1090,7 +1096,17 @@ pane_actor_screen_free_partial(struct screen *s)
 static void
 pane_actor_update_pub_meta(struct pane_actor *actor, uint64_t bytes_delta)
 {
-	struct screen *s = &actor->live_screen;
+	struct screen	*s = &actor->live_screen;
+	uint64_t	 cells, extd, seq;
+	u_int		 lines;
+
+	grid_byte_stats(s->grid, &lines, &cells, &extd);
+	seq = __atomic_load_n(&actor->pub_meta.hist_seq, __ATOMIC_RELAXED);
+	__atomic_store_n(&actor->pub_meta.hist_seq, seq + 1, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&actor->pub_meta.hist_lines, lines, __ATOMIC_RELEASE);
+	__atomic_store_n(&actor->pub_meta.hist_cells, cells, __ATOMIC_RELEASE);
+	__atomic_store_n(&actor->pub_meta.hist_extd, extd, __ATOMIC_RELEASE);
+	__atomic_store_n(&actor->pub_meta.hist_seq, seq + 2, __ATOMIC_RELEASE);
 
 	__atomic_store_n(&actor->pub_meta.hsize, s->grid->hsize,
 	    __ATOMIC_RELEASE);
@@ -2356,6 +2372,37 @@ pane_actor_run_search_job(struct pane_search_job *job)
 		pane_actor_search_job_free(to_free);
 }
 
+/* Execute a pool-level async capture-pane job on a Background Pool worker. */
+static void
+pane_actor_run_capture_job(struct pane_capture_job *job)
+{
+	pane_worker_time = time(NULL);
+
+	if (!__atomic_load_n(&pool.stopping, __ATOMIC_ACQUIRE))
+		cmd_capture_pane_actor_run(job, &pool.stopping);
+	else
+		job->cancelled = 1;
+
+	/* Free the isolated COW snapshot right here on the worker thread. */
+	if (job->snap != NULL) {
+		pane_actor_screen_free_partial(job->snap);
+		job->snap = NULL;
+	}
+
+	pthread_mutex_lock(&pool.main_ready_mutex);
+	job->next = NULL;
+	if (pool.capture_complete_tail != NULL)
+		pool.capture_complete_tail->next = job;
+	else
+		pool.capture_complete_head = job;
+	pool.capture_complete_tail = job;
+	pthread_mutex_unlock(&pool.main_ready_mutex);
+
+	if (__atomic_exchange_n(&pool.main_notified_efd, 1,
+	    __ATOMIC_ACQ_REL) == 0)
+		pane_notify_poke(&pool.main_notify);
+}
+
 /* Pop one high-priority visible actor (P1 before P2). */
 static struct pane_actor *
 pane_pool_pop_visible(int blocking)
@@ -2553,6 +2600,7 @@ pane_bg_worker_main(void *arg)
 	struct pane_actor	*actor;
 	struct pane_copy_job	*cjob;
 	struct pane_search_job	*sjob;
+	struct pane_capture_job	*capjob;
 	char			 name[16];
 
 	pane_worker_thread = 1;
@@ -2681,6 +2729,7 @@ pane_bg_worker_main(void *arg)
 			actor = NULL;
 			cjob = NULL;
 			sjob = NULL;
+			capjob = NULL;
 			pthread_mutex_lock(&pool.reflow_mutex);
 			if (pool.global_retired_grids != NULL) {
 				rg = pool.global_retired_grids;
@@ -2691,6 +2740,7 @@ pane_bg_worker_main(void *arg)
 			} else if (pool.reflow_running < max_reflow) {
 				if (pool.search_head != NULL &&
 				    ((pool.copy_head == NULL &&
+				    pool.capture_head == NULL &&
 				    pool.reflow_head == NULL) ||
 				    pool.search_streak < 2)) {
 					sjob = pool.search_head;
@@ -2703,7 +2753,8 @@ pane_bg_worker_main(void *arg)
 					__atomic_sub_fetch(&pool.reflow_pending,
 					    1, __ATOMIC_ACQ_REL);
 				} else if (pool.copy_head != NULL &&
-				    (pool.reflow_head == NULL ||
+				    ((pool.reflow_head == NULL &&
+				    pool.capture_head == NULL) ||
 				    pool.copy_skip >= 2)) {
 					pool.search_streak = 0;
 					cjob = pool.copy_head;
@@ -2715,6 +2766,19 @@ pane_bg_worker_main(void *arg)
 					pool.reflow_running++;
 					__atomic_sub_fetch(&pool.reflow_pending,
 					    1, __ATOMIC_ACQ_REL);
+				} else if (pool.capture_head != NULL &&
+				    (pool.reflow_head == NULL ||
+				    pool.copy_skip >= 1)) {
+					pool.search_streak = 0;
+					capjob = pool.capture_head;
+					pool.capture_head = capjob->next;
+					if (pool.capture_head == NULL)
+						pool.capture_tail = NULL;
+					capjob->next = NULL;
+					pool.copy_skip = 0;
+					pool.reflow_running++;
+					__atomic_sub_fetch(&pool.reflow_pending,
+					    1, __ATOMIC_ACQ_REL);
 				} else if (pool.reflow_head != NULL) {
 					pool.search_streak = 0;
 					actor = pool.reflow_head;
@@ -2722,10 +2786,33 @@ pane_bg_worker_main(void *arg)
 					if (pool.reflow_head == NULL)
 						pool.reflow_tail = NULL;
 					actor->reflow_next = NULL;
-					if (pool.copy_head != NULL)
+					if (pool.copy_head != NULL ||
+					    pool.capture_head != NULL)
 						pool.copy_skip++;
 					else
 						pool.copy_skip = 0;
+					pool.reflow_running++;
+					__atomic_sub_fetch(&pool.reflow_pending,
+					    1, __ATOMIC_ACQ_REL);
+				} else if (pool.copy_head != NULL) {
+					pool.search_streak = 0;
+					cjob = pool.copy_head;
+					pool.copy_head = cjob->next;
+					if (pool.copy_head == NULL)
+						pool.copy_tail = NULL;
+					cjob->next = NULL;
+					pool.copy_skip = 0;
+					pool.reflow_running++;
+					__atomic_sub_fetch(&pool.reflow_pending,
+					    1, __ATOMIC_ACQ_REL);
+				} else if (pool.capture_head != NULL) {
+					pool.search_streak = 0;
+					capjob = pool.capture_head;
+					pool.capture_head = capjob->next;
+					if (pool.capture_head == NULL)
+						pool.capture_tail = NULL;
+					capjob->next = NULL;
+					pool.copy_skip = 0;
 					pool.reflow_running++;
 					__atomic_sub_fetch(&pool.reflow_pending,
 					    1, __ATOMIC_ACQ_REL);
@@ -2878,6 +2965,21 @@ pane_bg_worker_main(void *arg)
 			if (sjob != NULL) {
 				__atomic_store_n(&bw->busy, 1, __ATOMIC_RELAXED);
 				pane_actor_run_search_job(sjob);
+				__atomic_store_n(&bw->busy, 0, __ATOMIC_RELAXED);
+				pthread_mutex_lock(&pool.reflow_mutex);
+				pool.reflow_running--;
+				pthread_mutex_unlock(&pool.reflow_mutex);
+				if (__atomic_load_n(&pool.reflow_pending,
+				    __ATOMIC_ACQUIRE) != 0) {
+					__atomic_add_fetch(&pool.urgent_epoch,
+					    1, __ATOMIC_ACQ_REL);
+					pane_actor_wake_any_bg();
+				}
+				continue;
+			}
+			if (capjob != NULL) {
+				__atomic_store_n(&bw->busy, 1, __ATOMIC_RELAXED);
+				pane_actor_run_capture_job(capjob);
 				__atomic_store_n(&bw->busy, 0, __ATOMIC_RELAXED);
 				pthread_mutex_lock(&pool.reflow_mutex);
 				pool.reflow_running--;
@@ -4866,6 +4968,7 @@ pane_actor_main_drain_cb(__unused int fd, __unused short events,
     __unused void *arg)
 {
 	struct pane_actor	*list, *actor, *next;
+	struct pane_capture_job	*cap_list, *capjob;
 	uint64_t		 t0 = mono_ns();
 	int			 tier, more = 0;
 	int			 ran_tier[3] = { 0, 0, 0 };
@@ -4885,11 +4988,19 @@ pane_actor_main_drain_cb(__unused int fd, __unused short events,
 		    pane_poller_thread_name(), strerror(err), err);
 	}
 
-	/* Steal newly notified actors into Main's 3 QoS buckets. */
+	/* Steal newly notified actors + completed async captures into Main. */
 	pthread_mutex_lock(&pool.main_ready_mutex);
 	list = pool.main_ready_head;
 	pool.main_ready_head = pool.main_ready_tail = NULL;
+	cap_list = pool.capture_complete_head;
+	pool.capture_complete_head = pool.capture_complete_tail = NULL;
 	pthread_mutex_unlock(&pool.main_ready_mutex);
+
+	while ((capjob = cap_list) != NULL) {
+		cap_list = capjob->next;
+		capjob->next = NULL;
+		cmd_capture_pane_actor_finish(capjob, 0);
+	}
 
 	for (actor = list; actor != NULL; actor = next) {
 		uint32_t t = __atomic_load_n(&actor->qos_tier,
@@ -5797,6 +5908,49 @@ pane_actor_cancel_search_jobs(struct window_pane *wp, uint32_t mask)
 }
 
 void
+pane_actor_capture_job_free(struct pane_capture_job *job)
+{
+	if (job == NULL)
+		return;
+	if (job->snap != NULL) {
+		if (pane_worker_thread)
+			pane_actor_screen_free_partial(job->snap);
+		else
+			pane_actor_snapshot_free(job->snap);
+		job->snap = NULL;
+	}
+	free(job->bufname);
+	free(job->out_buf);
+	free(job);
+}
+
+int
+pane_actor_submit_capture_job(struct pane_capture_job *job)
+{
+	if (job == NULL || !pool.started ||
+	    __atomic_load_n(&pool.stopping, __ATOMIC_ACQUIRE))
+		return (0);
+
+	pane_pool_ensure_bg_workers(1);
+	if (__atomic_load_n(&pool.bg_live, __ATOMIC_ACQUIRE) == 0)
+		return (0);
+
+	job->next = NULL;
+	job->cancelled = 0;
+
+	pthread_mutex_lock(&pool.reflow_mutex);
+	if (pool.capture_tail != NULL)
+		pool.capture_tail->next = job;
+	else
+		pool.capture_head = job;
+	pool.capture_tail = job;
+	__atomic_add_fetch(&pool.reflow_pending, 1, __ATOMIC_RELEASE);
+	pthread_mutex_unlock(&pool.reflow_mutex);
+	pane_actor_wake_any_bg();
+	return (1);
+}
+
+void
 pane_actor_apply_copy_job(struct pane_copy_job *job, struct screen *dst,
     u_int *cx, u_int *cy, u_int *mx, u_int *my)
 {
@@ -5878,6 +6032,45 @@ pane_actor_history_size(const struct window_pane *wp)
 	    __atomic_load_n(&a->state, __ATOMIC_ACQUIRE) != PA_MAIN_OWNED)
 		return (__atomic_load_n(&a->pub_meta.hsize, __ATOMIC_ACQUIRE));
 	return (wp != NULL && wp->base.grid != NULL ? wp->base.grid->hsize : 0);
+}
+
+void
+pane_actor_history_stats(const struct window_pane *wp, u_int *lines_out,
+    uint64_t *cells_out, uint64_t *extd_out)
+{
+	const struct pane_actor *a = wp != NULL ? wp->actor : NULL;
+
+	if (a != NULL &&
+	    __atomic_load_n(&a->state, __ATOMIC_ACQUIRE) != PA_MAIN_OWNED) {
+		uint64_t s1, s2, cells, extd;
+		u_int lines;
+
+		for (;;) {
+			s1 = __atomic_load_n(&a->pub_meta.hist_seq,
+			    __ATOMIC_ACQUIRE);
+			if (s1 & 1)
+				continue;
+			lines = __atomic_load_n(&a->pub_meta.hist_lines,
+			    __ATOMIC_ACQUIRE);
+			cells = __atomic_load_n(&a->pub_meta.hist_cells,
+			    __ATOMIC_ACQUIRE);
+			extd = __atomic_load_n(&a->pub_meta.hist_extd,
+			    __ATOMIC_ACQUIRE);
+			s2 = __atomic_load_n(&a->pub_meta.hist_seq,
+			    __ATOMIC_SEQ_CST);
+			if (s1 == s2)
+				break;
+		}
+		if (lines_out != NULL)
+			*lines_out = lines;
+		if (cells_out != NULL)
+			*cells_out = cells;
+		if (extd_out != NULL)
+			*extd_out = extd;
+		return;
+	}
+	grid_byte_stats(wp != NULL ? wp->base.grid : NULL, lines_out,
+	    cells_out, extd_out);
 }
 
 int
@@ -6124,6 +6317,7 @@ pane_actor_quiesce_pool(void)
 	struct pane_actor		*a;
 	struct pane_copy_job		*cjob;
 	struct pane_search_job		*sjob;
+	struct pane_capture_job		*capjob;
 	struct pane_retired_grid	*rg;
 
 	if (!pool.started)
@@ -6183,6 +6377,18 @@ pane_actor_quiesce_pool(void)
 	}
 	pool.search_tail = NULL;
 	pool.search_streak = 0;
+	while ((capjob = pool.capture_head) != NULL) {
+		pool.capture_head = capjob->next;
+		capjob->next = NULL;
+		cmd_capture_pane_actor_finish(capjob, 1);
+	}
+	pool.capture_tail = NULL;
+	while ((capjob = pool.capture_complete_head) != NULL) {
+		pool.capture_complete_head = capjob->next;
+		capjob->next = NULL;
+		cmd_capture_pane_actor_finish(capjob, 1);
+	}
+	pool.capture_complete_tail = NULL;
 	while ((rg = pool.global_retired_grids) != NULL) {
 		pool.global_retired_grids = rg->next;
 		grid_destroy(rg->grid);

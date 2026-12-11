@@ -33,8 +33,6 @@ static char	*cmd_capture_pane_append(char *, size_t *, size_t *, const char *,
 		     size_t);
 static char	*cmd_capture_pane_pending(struct args *, struct window_pane *,
 		     size_t *);
-static char	*cmd_capture_pane_history(struct args *, struct cmdq_item *,
-		     struct window_pane *, size_t *);
 static char	*cmd_capture_pane_hyperlinks(const struct grid_line *,
 		     struct screen *, u_int *, u_int *, size_t *);
 
@@ -102,7 +100,7 @@ cmd_capture_pane_cell(struct screen *s, const struct grid_line *gl,
 	struct grid_cell gc;
 	char *line, *data, *link, *linkid, *f, *b, *u;
 	char			 c[UTF8_SIZE + 1];
-	const char		*uri, *iid;
+	char			*uri = NULL, *iid = NULL;
 	u_int			 flags;
 
 	grid_line_get_cell(gl, xx, &gc);
@@ -111,12 +109,14 @@ cmd_capture_pane_cell(struct screen *s, const struct grid_line *gl,
 	c[gc.data.size] = '\0';
 	utf8_stravis(&data, c, VIS_OCTAL|VIS_CSTYLE|VIS_TAB|VIS_NL);
 
-	if (gc.link != 0 && hyperlinks_get(hl, gc.link, &uri, &iid, NULL)) {
-		xasprintf(&link, "%s", uri);
+	if (gc.link != 0 && hyperlinks_copy_str(hl, gc.link, &uri, &iid, NULL)) {
+		xasprintf(&link, "%s", uri != NULL ? uri : "NONE");
 		if (iid != NULL && *iid != '\0')
 			xasprintf(&linkid, "%s", iid);
 		else
 			xasprintf(&linkid, "NONE");
+		free(uri);
+		free(iid);
 	} else {
 		xasprintf(&link, "NONE");
 		xasprintf(&linkid, "NONE");
@@ -148,7 +148,8 @@ cmd_capture_pane_cell(struct screen *s, const struct grid_line *gl,
 }
 
 static char *
-cmd_capture_pane_grid(struct screen *s, size_t *len)
+cmd_capture_pane_grid(struct screen *s, size_t *len, const int *cancel_ptr,
+    int *cancelled_out)
 {
 	size_t capacity = 1;
 	struct grid		*gd = s->grid;
@@ -165,6 +166,14 @@ cmd_capture_pane_grid(struct screen *s, size_t *len)
 	free(line);
 
 	for (yy = 0; yy < total; yy++) {
+		if (cancel_ptr != NULL && (yy & 255) == 0 &&
+		    __atomic_load_n(cancel_ptr, __ATOMIC_ACQUIRE)) {
+			if (cancelled_out != NULL)
+				*cancelled_out = 1;
+			free(buf);
+			*len = 0;
+			return (NULL);
+		}
 		gl = grid_read_line(gd, &reader, yy);
 		if (yy < gd->hsize)
 			snprintf(p, sizeof p, "-");
@@ -244,7 +253,7 @@ cmd_capture_pane_hyperlinks(const struct grid_line *gl, struct screen *s,
 {
 	size_t capacity = 1;
 	struct grid_cell	 gc;
-	const char		*uri;
+	char			*uri = NULL;
 	char			*line = xstrdup("");
 	u_int			 i, j;
 
@@ -264,46 +273,279 @@ cmd_capture_pane_hyperlinks(const struct grid_line *gl, struct screen *s,
 		if (j != *nlinks)
 			continue;
 
-		if (!hyperlinks_get(s->hyperlinks, gc.link, &uri, NULL, NULL))
+		if (!hyperlinks_copy_str(s->hyperlinks, gc.link, &uri, NULL,
+		    NULL))
 			continue;
 
-		if (*nlinks == screen_size_x(s))
+		if (*nlinks == screen_size_x(s)) {
+			free(uri);
 			break;
+		}
 		links[(*nlinks)++] = gc.link;
 
 		if (*len != 0)
 			line = cmd_capture_pane_append(line, len, &capacity, " ", 1);
-		line = cmd_capture_pane_append(line, len, &capacity, uri, strlen(uri));
+		if (uri != NULL)
+			line = cmd_capture_pane_append(line, len, &capacity, uri,
+			    strlen(uri));
+		free(uri);
+		uri = NULL;
 	}
 	return (line);
 }
 
 static char *
-cmd_capture_pane_history(struct args *args, struct cmdq_item *item,
-    struct window_pane *wp, size_t *len)
+cmd_capture_pane_format_history(struct screen *s, u_int top, u_int bottom,
+    int join_lines, int number_lines, int flags, int show_flags, int show_time,
+    int hyperlinks, size_t *len, const int *cancel_ptr, int *cancelled_out)
 {
-	size_t capacity = 0;
-	struct grid			*gd;
-	const struct grid_line		*gl;
-	struct grid_row_cursor reader = { 0 };
+	size_t			 capacity = 0, linelen;
+	struct grid		*gd = s->grid;
+	const struct grid_line	*gl;
+	struct grid_row_cursor	 reader = { 0 };
+	struct grid_cell	*gc = NULL;
+	u_int			*links = NULL, nlinks = 0, i, sx = screen_size_x(s);
+	char			*buf = NULL, *line, b[64], *cp;
+	int			 n;
+
+	if (hyperlinks)
+		links = xreallocarray(NULL, gd->sx, sizeof *links);
+
+	for (i = top; i <= bottom; i++) {
+		if (cancel_ptr != NULL && ((i - top) & 255) == 0 &&
+		    __atomic_load_n(cancel_ptr, __ATOMIC_ACQUIRE)) {
+			if (cancelled_out != NULL)
+				*cancelled_out = 1;
+			free(links);
+			free(buf);
+			*len = 0;
+			return (NULL);
+		}
+		gl = grid_read_line(gd, &reader, i);
+		if (hyperlinks) {
+			line = cmd_capture_pane_hyperlinks(gl, s, links,
+			    &nlinks, &linelen);
+		} else {
+			if (gd->sized_text != NULL) {
+				line = grid_string_line_with_sized_text(gl,
+				    text_sizing_line_at(gd, i), 0, sx, &gc,
+				    flags, s);
+			} else
+				line = grid_string_line(gl, 0, sx, &gc, flags, s);
+			linelen = strlen(line);
+		}
+		if (hyperlinks && linelen == 0) {
+			free(line);
+			continue;
+		}
+
+		if (number_lines) {
+			if (i >= gd->hsize)
+				n = i - gd->hsize;
+			else
+				n = (int)i - (int)gd->hsize;
+			n = snprintf(b, sizeof b, "%d ", n);
+			if (n >= 0)
+				buf = cmd_capture_pane_append(buf, len,
+				    &capacity, b, n);
+		}
+		if (show_time) {
+			n = snprintf(b, sizeof b, "%llu ",
+			    (unsigned long long)grid_line_time(gl));
+			if (n >= 0)
+				buf = cmd_capture_pane_append(buf, len,
+				    &capacity, b, n);
+		}
+		if (show_flags) {
+			cp = b;
+			*cp = '\0';
+
+			if (gl->flags & GRID_LINE_DEAD)
+				*cp++ = 'D';
+			if (gl->flags & GRID_LINE_HYPERLINK)
+				*cp++ = 'H';
+			if (gl->flags & GRID_LINE_START_OUTPUT)
+				*cp++ = 'O';
+			if (gl->flags & GRID_LINE_START_PROMPT)
+				*cp++ = 'P';
+			if (gl->flags & GRID_LINE_WRAPPED)
+				*cp++ = 'W';
+			if (gl->flags & GRID_LINE_EXTENDED)
+				*cp++ = 'X';
+			if (b == cp)
+				*cp++ = '-';
+			*cp++ = ' ';
+			*cp = '\0';
+			buf = cmd_capture_pane_append(buf, len, &capacity, b,
+			    strlen(b));
+		}
+		buf = cmd_capture_pane_append(buf, len, &capacity, line,
+		    linelen);
+
+		if (!join_lines || !(gl->flags & GRID_LINE_WRAPPED))
+			buf[(*len)++] = '\n';
+
+		free(line);
+	}
+	free(links);
+	if (buf == NULL)
+		buf = xstrdup("");
+	return (buf);
+}
+
+/* Execute large capture-pane formatting off-Main on an M-pool P4 worker. */
+void
+cmd_capture_pane_actor_run(struct pane_capture_job *job, const int *cancel_ptr)
+{
+	job->out_len = 0;
+	if (job->dump_grid) {
+		job->out_buf = cmd_capture_pane_grid(job->snap, &job->out_len,
+		    cancel_ptr, &job->cancelled);
+	} else {
+		job->out_buf = cmd_capture_pane_format_history(job->snap,
+		    job->top, job->bottom, job->join_lines, job->number_lines,
+		    job->flags, job->show_flags, job->show_time,
+		    job->hyperlinks, &job->out_len, cancel_ptr,
+		    &job->cancelled);
+	}
+}
+
+/* Complete an async capture-pane job on Main and resume its cmdq_item. */
+void
+cmd_capture_pane_actor_finish(struct pane_capture_job *job, int cancelled)
+{
+	struct cmdq_item	*item = job->item;
+	struct client		*c = cmdq_get_client(item);
+	char			*cause;
+
+	if (!cancelled && !job->cancelled && job->out_buf != NULL) {
+		if (job->print_stdout) {
+			if (job->out_len > 0 &&
+			    job->out_buf[job->out_len - 1] == '\n')
+				job->out_len--;
+			if (c != NULL && (~c->flags & CLIENT_DEAD) &&
+			    file_can_print(c)) {
+				file_print_buffer(c, job->out_buf,
+				    job->out_len);
+				file_print(c, "\n");
+			} else if (c == NULL || (~c->flags & CLIENT_DEAD))
+				cmdq_error(item, "can't write to client");
+		} else {
+			if (paste_set(job->out_buf, job->out_len, job->bufname,
+			    &cause) != 0) {
+				cmdq_error(item, "%s", cause);
+				free(cause);
+			} else {
+				/* Paste buffer took ownership of out_buf. */
+				job->out_buf = NULL;
+			}
+		}
+	}
+	cmdq_continue(item);
+	pane_actor_capture_job_free(job);
+}
+
+static enum cmd_retval
+cmd_capture_pane_finish_buf(struct args *args, struct cmdq_item *item,
+    char *buf, size_t len)
+{
+	struct client	*c = cmdq_get_client(item);
+	const char	*bufname;
+	char		*cause;
+
+	if (args_has(args, 'p')) {
+		if (len > 0 && buf[len - 1] == '\n')
+			len--;
+		if (!file_can_print(c)) {
+			cmdq_error(item, "can't write to client");
+			free(buf);
+			return (CMD_RETURN_ERROR);
+		}
+		file_print_buffer(c, buf, len);
+		file_print(c, "\n");
+		free(buf);
+	} else {
+		bufname = NULL;
+		if (args_has(args, 'b'))
+			bufname = args_get(args, 'b');
+
+		if (paste_set(buf, len, bufname, &cause) != 0) {
+			cmdq_error(item, "%s", cause);
+			free(cause);
+			free(buf);
+			return (CMD_RETURN_ERROR);
+		}
+	}
+	return (CMD_RETURN_NORMAL);
+}
+
+static enum cmd_retval
+cmd_capture_pane_exec(struct cmd *self, struct cmdq_item *item)
+{
+	struct args			*args = cmd_get_args(self);
+	struct client			*c = cmdq_get_client(item);
+	struct window_pane		*wp = cmdq_get_target(item)->wp;
 	struct screen			*s, *snap = NULL;
-	struct grid_cell		*gc = NULL;
+	struct grid			*gd;
 	struct window_mode_entry	*wme;
-	int				 n, join_lines, number_lines, flags = 0;
-	int				 show_flags, show_time, hyperlinks;
-	int				 S_dash = 0, E_dash = 0;
+	struct pane_capture_job		*job;
+	const char			*Sflag, *Eflag, *bufname;
+	char				*buf, *causeS = NULL, *causeE = NULL;
 	long long			 nS = 0, nE = 0;
-	u_int				*links = NULL, nlinks = 0;
-	u_int				 i, sx, top, bottom, tmp;
-	char				*causeS = NULL, *causeE = NULL;
-	char				*buf = NULL, *line, b[64], *cp;
-	const char			*Sflag, *Eflag;
-	size_t				 linelen;
+	u_int				 top, bottom, tmp;
+	size_t				 len = 0;
+	int				 S_dash = 0, E_dash = 0;
+	int				 join_lines, number_lines, flags = 0;
+	int				 show_flags, show_time, hyperlinks;
+
+	if (cmd_get_entry(self) == &cmd_clear_history_entry) {
+		window_pane_reset_mode_all(wp);
+		if (!pane_actor_clear_history(wp, args_has(args, 'H'))) {
+			grid_clear_history(wp->base.grid);
+			if (args_has(args, 'H'))
+				screen_reset_hyperlinks(wp->screen);
+		}
+		server_redraw_window(wp->window);
+		return (CMD_RETURN_NORMAL);
+	}
+
+	if (args_has(args, 'R')) {
+		snap = pane_actor_capture_snapshot(wp, 1);
+		s = snap != NULL ? snap : &wp->base;
+		if (snap != NULL && s->grid->hsize + s->grid->sy >= 4096) {
+			if (args_has(args, 'p') && !file_can_print(c)) {
+				pane_actor_snapshot_free(snap);
+				cmdq_error(item, "can't write to client");
+				return (CMD_RETURN_ERROR);
+			}
+			job = xcalloc(1, sizeof *job);
+			job->item = item;
+			job->print_stdout = args_has(args, 'p');
+			bufname = args_has(args, 'b') ? args_get(args, 'b') :
+			    NULL;
+			if (bufname != NULL)
+				job->bufname = xstrdup(bufname);
+			job->snap = snap;
+			job->dump_grid = 1;
+			if (pane_actor_submit_capture_job(job))
+				return (CMD_RETURN_WAIT);
+			job->snap = NULL;
+			pane_actor_capture_job_free(job);
+		}
+		buf = cmd_capture_pane_grid(s, &len, NULL, NULL);
+		pane_actor_snapshot_free(snap);
+		return (cmd_capture_pane_finish_buf(args, item, buf, len));
+	}
+
+	if (args_has(args, 'P') && !args_has(args, 'H')) {
+		buf = cmd_capture_pane_pending(args, wp, &len);
+		if (buf == NULL)
+			return (CMD_RETURN_ERROR);
+		return (cmd_capture_pane_finish_buf(args, item, buf, len));
+	}
 
 	/*
-	 * Expand -S and -E format bounds BEFORE selecting gd = wp->base.grid,
-	 * because formats like #{history_bytes} may re-sync the pane actor and
-	 * replace wp->base.grid on the Main thread.
+	 * Expand -S and -E format bounds BEFORE selecting target screen.
 	 */
 	Sflag = args_get(args, 'S');
 	if (Sflag != NULL && strcmp(Sflag, "-") == 0)
@@ -319,12 +561,6 @@ cmd_capture_pane_history(struct args *args, struct cmdq_item *item,
 		nE = args_strtonum_and_expand(args, 'E', INT_MIN, SHRT_MAX,
 		    item, &causeE);
 
-	/*
-	 * Choose the target screen AFTER expanding -S/-E (formats like
-	 * #{history_bytes} or #{cursor_character} may sync wp->base). Only
-	 * request full history from the actor when reading wp->base and bounds
-	 * reach above the viewport or a resize is pending.
-	 */
 	if (args_has(args, 'a')) {
 		int had_alt = 0;
 
@@ -333,7 +569,6 @@ cmd_capture_pane_history(struct args *args, struct cmdq_item *item,
 			s = snap;
 			gd = s->grid;
 		} else if (had_alt == -1) {
-			/* Main-owned pane (no active actor). */
 			gd = wp->base.saved_grid;
 			s = &wp->base;
 		} else {
@@ -345,14 +580,15 @@ cmd_capture_pane_history(struct args *args, struct cmdq_item *item,
 			free(causeE);
 			if (!args_has(args, 'q')) {
 				cmdq_error(item, "no alternate screen");
-				return (NULL);
+				return (CMD_RETURN_ERROR);
 			}
-			return (xstrdup(""));
+			return (cmd_capture_pane_finish_buf(args, item,
+			    xstrdup(""), 0));
 		}
 	} else if (args_has(args, 'M') &&
 	    (wme = TAILQ_FIRST(&wp->modes)) != NULL &&
 	    wme->mode->get_screen != NULL) {
-		s = wme->mode->get_screen (wme);
+		s = wme->mode->get_screen(wme);
 		gd = s->grid;
 	} else {
 		int need_hist = S_dash || (causeS == NULL && nS < 0) ||
@@ -362,7 +598,6 @@ cmd_capture_pane_history(struct args *args, struct cmdq_item *item,
 		s = snap != NULL ? snap : &wp->base;
 		gd = s->grid;
 	}
-	sx = screen_size_x(s);
 
 	if (S_dash)
 		top = 0;
@@ -411,138 +646,39 @@ cmd_capture_pane_history(struct args *args, struct cmdq_item *item,
 	show_flags = args_has(args, 'F');
 	show_time = args_has(args, 'I');
 	hyperlinks = args_has(args, 'H');
-	if (hyperlinks)
-		links = xreallocarray(NULL, gd->sx, sizeof *links);
 
-	for (i = top; i <= bottom; i++) {
-		gl = grid_read_line(gd, &reader, i);
-		if (hyperlinks) {
-			line = cmd_capture_pane_hyperlinks(gl, s, links,
-			    &nlinks, &linelen);
-		} else {
-			if (gd->sized_text != NULL) {
-				line = grid_string_line_with_sized_text(gl,
-				    text_sizing_line_at(gd, i), 0, sx, &gc,
-				    flags, s);
-			} else
-				line = grid_string_line(gl, 0, sx, &gc, flags, s);
-			linelen = strlen(line);
-		}
-		if (hyperlinks && linelen == 0) {
-			free(line);
-			continue;
-		}
-
-		if (number_lines) {
-			if (i >= gd->hsize)
-				n = i - gd->hsize;
-			else
-				n = (int)i - (int)gd->hsize;
-			n = snprintf(b, sizeof b, "%d ", n);
-			if (n >= 0)
-				buf = cmd_capture_pane_append(buf, len, &capacity, b, n);
-		}
-		if (show_time) {
-			n = snprintf(b, sizeof b, "%llu ",
-			    (unsigned long long)grid_line_time(gl));
-			if (n >= 0)
-				buf = cmd_capture_pane_append(buf, len, &capacity, b, n);
-		}
-		if (show_flags) {
-			cp = b;
-			*cp = '\0';
-
-			if (gl->flags & GRID_LINE_DEAD)
-				*cp++ = 'D';
-			if (gl->flags & GRID_LINE_HYPERLINK)
-				*cp++ = 'H';
-			if (gl->flags & GRID_LINE_START_OUTPUT)
-				*cp++ = 'O';
-			if (gl->flags & GRID_LINE_START_PROMPT)
-				*cp++ = 'P';
-			if (gl->flags & GRID_LINE_WRAPPED)
-				*cp++ = 'W';
-			if (gl->flags & GRID_LINE_EXTENDED)
-				*cp++ = 'X';
-			if (b == cp)
-				*cp++ = '-';
-			*cp++ = ' ';
-			*cp = '\0';
-			buf = cmd_capture_pane_append(buf, len, &capacity, b, strlen (b));
-		}
-		buf = cmd_capture_pane_append(buf, len, &capacity, line, linelen);
-
-		if (!join_lines || !(gl->flags & GRID_LINE_WRAPPED))
-			buf[(*len)++] = '\n';
-
-		free(line);
-	}
-	free(links);
-	pane_actor_snapshot_free(snap);
-	if (buf == NULL)
-		buf = xstrdup("");
-	return (buf);
-}
-
-static enum cmd_retval
-cmd_capture_pane_exec(struct cmd *self, struct cmdq_item *item)
-{
-	struct args		*args = cmd_get_args(self);
-	struct client		*c = cmdq_get_client(item);
-	struct window_pane	*wp = cmdq_get_target(item)->wp;
-	char			*buf, *cause;
-	const char		*bufname;
-	size_t			 len;
-
-	if (cmd_get_entry(self) == &cmd_clear_history_entry) {
-		window_pane_reset_mode_all(wp);
-		if (!pane_actor_clear_history(wp, args_has(args, 'H'))) {
-			grid_clear_history(wp->base.grid);
-			if (args_has(args, 'H'))
-				screen_reset_hyperlinks(wp->screen);
-		}
-		server_redraw_window(wp->window);
-		return (CMD_RETURN_NORMAL);
-	}
-
-	len = 0;
-	if (args_has(args, 'R')) {
-		struct screen *snap = pane_actor_capture_snapshot(wp, 1);
-
-		buf = cmd_capture_pane_grid(snap != NULL ? snap : &wp->base,
-		    &len);
-		pane_actor_snapshot_free(snap);
-	} else if (args_has(args, 'P') && !args_has(args, 'H')) {
-		buf = cmd_capture_pane_pending(args, wp, &len);
-	} else {
-		buf = cmd_capture_pane_history(args, item, wp, &len);
-	}
-	if (buf == NULL)
-		return (CMD_RETURN_ERROR);
-
-	if (args_has(args, 'p')) {
-		if (len > 0 && buf[len - 1] == '\n')
-			len--;
-		if (!file_can_print(c)) {
+	/* Offload large history serialization (>= 4096 rows) to M-pool P4. */
+	if (snap != NULL && bottom - top + 1 >= 4096) {
+		if (args_has(args, 'p') && !file_can_print(c)) {
+			pane_actor_snapshot_free(snap);
 			cmdq_error(item, "can't write to client");
-			free(buf);
 			return (CMD_RETURN_ERROR);
 		}
-		file_print_buffer(c, buf, len);
-		file_print(c, "\n");
-		free(buf);
-	} else {
-		bufname = NULL;
-		if (args_has(args, 'b'))
-			bufname = args_get(args, 'b');
-
-		if (paste_set(buf, len, bufname, &cause) != 0) {
-			cmdq_error(item, "%s", cause);
-			free(cause);
-			free(buf);
-			return (CMD_RETURN_ERROR);
-		}
+		job = xcalloc(1, sizeof *job);
+		job->item = item;
+		job->print_stdout = args_has(args, 'p');
+		bufname = args_has(args, 'b') ? args_get(args, 'b') : NULL;
+		if (bufname != NULL)
+			job->bufname = xstrdup(bufname);
+		job->snap = snap;
+		job->dump_grid = 0;
+		job->top = top;
+		job->bottom = bottom;
+		job->join_lines = join_lines;
+		job->number_lines = number_lines;
+		job->flags = flags;
+		job->show_flags = show_flags;
+		job->show_time = show_time;
+		job->hyperlinks = hyperlinks;
+		if (pane_actor_submit_capture_job(job))
+			return (CMD_RETURN_WAIT);
+		job->snap = NULL;
+		pane_actor_capture_job_free(job);
 	}
 
-	return (CMD_RETURN_NORMAL);
+	buf = cmd_capture_pane_format_history(s, top, bottom, join_lines,
+	    number_lines, flags, show_flags, show_time, hyperlinks, &len,
+	    NULL, NULL);
+	pane_actor_snapshot_free(snap);
+	return (cmd_capture_pane_finish_buf(args, item, buf, len));
 }

@@ -225,8 +225,8 @@ colour_dim(int c, u_int dim)
 const char *
 colour_tostring(int c)
 {
-	static char	s[32];
-	u_char		r, g, b;
+	static __thread char	s[32];
+	u_char			r, g, b;
 
 	if (c == -1)
 		return ("none");

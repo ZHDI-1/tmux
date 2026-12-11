@@ -1109,6 +1109,8 @@ struct grid {
 	uint64_t		 row_tail_block;
 	int			 row_clear_wrap;
 	int			 row_private_tree;
+	uint64_t		 hist_cellsize;
+	uint64_t		 hist_extdalloc;
 	struct grid_line	 spare; /* arrays from one discarded line */
 	struct sized_text_store	*sized_text;
 #ifdef ENABLE_IMAGES
@@ -3803,6 +3805,7 @@ int	 grid_cells_equal(const struct grid_cell *, const struct grid_cell *);
 int	 grid_cells_look_equal(const struct grid_cell *,
 	     const struct grid_cell *);
 struct grid *grid_create(u_int, u_int, u_int);
+void	 grid_byte_stats(const struct grid *, u_int *, uint64_t *, uint64_t *);
 void	 grid_destroy(struct grid *);
 void	 grid_free_lines(struct grid *, u_int, u_int);
 void	 grid_release_viewport_lines(struct grid *, u_int, u_int);
@@ -4640,6 +4643,8 @@ u_int	 		 hyperlinks_put(struct hyperlinks *, const char *,
 			     const char *);
 int			 hyperlinks_get(struct hyperlinks *, u_int,
 			     const char **, const char **, const char **);
+int			 hyperlinks_copy_str(struct hyperlinks *, u_int,
+			     char **, char **, char **);
 struct hyperlinks	*hyperlinks_init(void);
 struct hyperlinks	*hyperlinks_copy(struct hyperlinks *);
 void			 hyperlinks_reset(struct hyperlinks *);

@@ -34,7 +34,35 @@ struct evbuffer;
 struct pane_actor;
 struct pane_copy_job;
 struct pane_search_job;
+struct pane_capture_job;
 struct pane_pending_io;
+struct cmdq_item;
+
+/* Async large capture-pane formatting job (pool-level P4 background queue). */
+struct pane_capture_job {
+	int			 cancelled;
+	struct pane_capture_job	*next;
+
+	/* Main-side completion context (never dereferenced on worker!). */
+	struct cmdq_item	*item;
+	int			 print_stdout;
+	char			*bufname;
+
+	/* Immutable inputs captured on Main (owned exclusively by job). */
+	struct screen		*snap;
+	int			 dump_grid;
+	u_int			 top, bottom;
+	int			 join_lines;
+	int			 number_lines;
+	int			 flags;
+	int			 show_flags;
+	int			 show_time;
+	int			 hyperlinks;
+
+	/* Outputs written exclusively by P4 worker before handoff to Main. */
+	char			*out_buf;
+	size_t			 out_len;
+};
 
 /* Async copy-mode search job kind & cancel masks (P4 background pool). */
 #define PANE_SEARCH_KIND_JUMP		0
@@ -195,6 +223,8 @@ void	 pane_actor_refresh_visibility(void);
 void	 pane_actor_refresh_config(struct window_pane *);
 void	 pane_actor_refresh_all_configs(void);
 u_int	 pane_actor_history_size(const struct window_pane *);
+void	 pane_actor_history_stats(const struct window_pane *, u_int *,
+	     uint64_t *, uint64_t *);
 int	 pane_actor_is_alternate(const struct window_pane *);
 int	 pane_actor_screen_mode(const struct window_pane *);
 int	 pane_actor_base_mode(const struct window_pane *);
@@ -222,13 +252,17 @@ int	 pane_actor_submit_search_job(struct window_pane *,
 	     struct pane_search_job *);
 void	 pane_actor_cancel_search_jobs(struct window_pane *, uint32_t);
 void	 pane_actor_search_job_free(struct pane_search_job *);
+int	 pane_actor_submit_capture_job(struct pane_capture_job *);
+void	 pane_actor_capture_job_free(struct pane_capture_job *);
 
-/* Copy-mode callbacks implemented in window-copy.c. */
+/* Copy-mode & async capture callbacks implemented in window-copy.c / cmd-capture-pane.c. */
 int	 window_copy_actor_finish(struct window_pane *, struct pane_copy_job *);
 void	 window_copy_actor_rollback(struct window_pane *);
 void	 window_copy_search_actor_run(struct pane_search_job *, const int *);
 void	 window_copy_search_actor_finish(struct window_pane *,
 	     struct pane_search_job *);
+void	 cmd_capture_pane_actor_run(struct pane_capture_job *, const int *);
+void	 cmd_capture_pane_actor_finish(struct pane_capture_job *, int);
 
 /* Worker-side hooks called from input.c / image.c during headless parsing. */
 int	 pane_actor_push_se(struct pane_actor *, enum pane_side_effect_type,

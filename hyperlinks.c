@@ -692,6 +692,34 @@ hyperlinks_get(struct hyperlinks *hl, u_int inner, const char **uri_out,
 	    external_id_out));
 }
 
+/* Thread-safe copy-out hyperlink lookup (copies strings under hl->lock). */
+int
+hyperlinks_copy_str(struct hyperlinks *hl, u_int inner, char **uri_out,
+    char **internal_id_out, char **external_id_out)
+{
+	struct hyperlinks_uri	find, *hlu;
+	int			found = 0;
+
+	if (hl == NULL || inner == 0)
+		return (0);
+	find.inner = inner;
+
+	pthread_mutex_lock(&hl->lock);
+	hlu = RB_FIND(hyperlinks_by_inner_tree, &hl->by_inner, &find);
+	if (hlu != NULL) {
+		if (uri_out != NULL)
+			*uri_out = hlu->uri != NULL ? xstrdup(hlu->uri) : NULL;
+		if (internal_id_out != NULL)
+			*internal_id_out = hlu->internal_id != NULL ?
+			    xstrdup(hlu->internal_id) : NULL;
+		if (external_id_out != NULL)
+			*external_id_out = xstrdup(hlu->external_id);
+		found = 1;
+	}
+	pthread_mutex_unlock(&hl->lock);
+	return (found);
+}
+
 /* Initialize hyperlink set. */
 struct hyperlinks *
 hyperlinks_init(void)
