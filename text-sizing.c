@@ -257,24 +257,38 @@ void
 text_sizing_copy(struct grid *dst, u_int dy, struct grid *src, u_int sy,
     u_int ny)
 {
-	struct sized_text_block *block;
-	u_int y, start, end;
+	struct sized_text_line	 needle = { .key = src->row_first + sy };
+	struct sized_text_line	*line;
+	struct sized_text_span	*span;
+	struct sized_text_block	*block;
+	uint64_t		 end_key = needle.key + ny;
+	u_int			 y, start, end;
 
-	TAILQ_FOREACH(block, &src->sized_text->blocks, entry) {
-		y = block->origin_key - src->row_first;
-		start = y > sy ? y : sy;
-		end = y + block->meta.s;
-		if (end > sy + ny)
-			end = sy + ny;
-		if (start >= end)
-			continue;
-		if (start == y && end == y + block->meta.s) {
-			text_sizing_add(dst, block->x, dy + y - sy, block->bx,
-			    &block->meta, &block->style, block->text,
-			    block->text_len);
-		} else {
-			grid_clear_cells(dst, block->x, dy + start - sy,
-			    block->bx, end - start, block->style.bg);
+	if (src->sized_text == NULL || ny == 0)
+		return;
+	/* Walk only overlapping rows via the RB-tree index (Codex B12). */
+	for (line = RB_NFIND(sized_text_lines, &src->sized_text->lines,
+	    &needle); line != NULL && line->key < end_key;
+	    line = RB_NEXT(sized_text_lines, &src->sized_text->lines, line)) {
+		TAILQ_FOREACH(span, &line->spans, entry) {
+			block = span->block;
+			y = block->origin_key - src->row_first;
+			start = y > sy ? y : sy;
+			/* Process each block once on its first overlapping row. */
+			if (line->key != src->row_first + start)
+				continue;
+			end = y + block->meta.s;
+			if (end > sy + ny)
+				end = sy + ny;
+			if (start == y && end == y + block->meta.s) {
+				text_sizing_add(dst, block->x, dy + y - sy,
+				    block->bx, &block->meta, &block->style,
+				    block->text, block->text_len);
+			} else {
+				grid_clear_cells(dst, block->x,
+				    dy + start - sy, block->bx, end - start,
+				    block->style.bg);
+			}
 		}
 	}
 }

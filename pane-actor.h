@@ -56,13 +56,12 @@ enum pane_actor_state {
 /* Deferred Class-(d) barrier kinds suspended inside input_ctx until Main runs. */
 enum input_barrier_kind {
 	INPUT_BARRIER_NONE          = 0,
-	INPUT_BARRIER_OSC           = 1, /* OSC 4/10/11/52/104/110/111 or OSC 66 w/ images */
-	INPUT_BARRIER_DCS           = 2, /* Sixel or DCS tmux passthrough */
-	INPUT_BARRIER_APC           = 3, /* Kitty APC G */
-	INPUT_BARRIER_RIS           = 4, /* ESC c full reset */
-	INPUT_BARRIER_CSI_SM_PRIV   = 5, /* CSI ? 47/1047/1049 h (multi-param from idx) */
-	INPUT_BARRIER_CSI_RM_PRIV   = 6, /* CSI ? 47/1047/1049 l (multi-param from idx) */
-	INPUT_BARRIER_CSI_DSR_THEME = 7, /* CSI ? 996 n */
+	INPUT_BARRIER_OSC           = 1, /* OSC 4/10/11/52/104/110/111 */
+	INPUT_BARRIER_DCS           = 2, /* DCS tmux passthrough */
+	INPUT_BARRIER_RIS           = 3, /* ESC c full reset */
+	INPUT_BARRIER_CSI_SM_PRIV   = 4, /* CSI ? 47/1047/1049 h (multi-param from idx) */
+	INPUT_BARRIER_CSI_RM_PRIV   = 5, /* CSI ? 47/1047/1049 l (multi-param from idx) */
+	INPUT_BARRIER_CSI_DSR_THEME = 6, /* CSI ? 996 n */
 };
 
 /* Ordered asynchronous side effects pushed from PaneActor to Main. */
@@ -170,11 +169,16 @@ void	 window_copy_actor_rollback(struct window_pane *);
 int	 pane_actor_submit_copy_job(struct pane_actor *, struct screen *,
 	     u_int, u_int, u_int, u_int, uint64_t);
 
-/* Worker-side hooks called from input.c during headless actor parsing. */
+/* Worker-side hooks called from input.c / image.c during headless parsing. */
 int	 pane_actor_push_se(struct pane_actor *, enum pane_side_effect_type,
 	     uint32_t, int, time_t, const void *, size_t);
 void	 pane_actor_get_config(struct pane_actor *, struct pane_actor_config *);
 void	 pane_actor_note_sync_mode(struct pane_actor *, int);
+#ifdef ENABLE_IMAGES
+void	 pane_actor_notify_image_evict(void);
+void	 input_prune_evicted_images(struct input_ctx *);
+int	 input_has_kitty_images(const struct input_ctx *);
+#endif
 
 /* Input parser actor entry points implemented in input.c. */
 size_t	 input_actor_parse(struct input_ctx *, struct pane_actor *,

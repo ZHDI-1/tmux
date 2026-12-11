@@ -513,7 +513,7 @@ sixel_parse(const char *buf, size_t len, u_int p2, u_int xpixel, u_int ypixel)
 	}
 
 	si = xcalloc(1, sizeof *si);
-	si->limit = options_get_number(global_options, "image-size-limit");
+	si->limit = image_get_size_limit();
 	si->xpixel = xpixel;
 	si->ypixel = ypixel;
 	si->p2 = p2;
@@ -1228,7 +1228,7 @@ sixel_make_image(struct image *im, u_int cx, u_int cy, u_int csx, u_int csy,
 	    sy > SIXEL_HEIGHT_LIMIT) {
 		return (NULL);
 	}
-	limit = options_get_number(global_options, "image-size-limit");
+	limit = image_get_size_limit();
 	if (sx * sy > limit / 4)
 		return (NULL);
 
@@ -1320,7 +1320,7 @@ sixel_collect_images(void)
 	struct sixel_item	*cache, *next;
 
 	TAILQ_FOREACH_SAFE(cache, &sixel_cache, entry, next) {
-		if (image_find(cache->id) == NULL)
+		if (!image_exists(cache->id))
 			sixel_remove_cache(cache);
 	}
 }

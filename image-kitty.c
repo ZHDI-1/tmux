@@ -80,12 +80,7 @@ struct kitty_state {
 	size_t				 allocated;
 
 	TAILQ_HEAD(kitty_image_maps, kitty_image_map)	 images;
-	TAILQ_ENTRY(kitty_state)	 entry;
 };
-TAILQ_HEAD(kitty_states, kitty_state);
-
-/* Kitty input states holding uploaded images. */
-static struct kitty_states kitty_states = TAILQ_HEAD_INITIALIZER(kitty_states);
 
 /* Map a Kitty placement ID to an image ID. */
 struct kitty_placement_map {
@@ -95,10 +90,11 @@ struct kitty_placement_map {
 	TAILQ_ENTRY(kitty_placement_map)	entry;
 };
 
-/* Map a Kitty image ID to an image ID and its placements. */
+/* Map a Kitty image ID to an image and its placements. */
 struct kitty_image_map {
 	u_int					kitty_id;
 	u_int					image_id;
+	struct image				*image;
 	TAILQ_HEAD(, kitty_placement_map)	placements;
 
 	TAILQ_ENTRY(kitty_image_map)		entry;
@@ -254,7 +250,7 @@ kitty_get_upload(struct tty *tty, struct kitty_image_cache *entry,
 
 	width = (uint64_t)ig->sx * entry->xpixel;
 	height = (uint64_t)ig->sy * entry->ypixel;
-	limit = options_get_number(global_options, "image-size-limit");
+	limit = image_get_size_limit();
 	if (width > UINT_MAX ||
 	    height > UINT_MAX ||
 	    width * height > limit / 4) {
@@ -429,7 +425,7 @@ kitty_get_image(struct tty *tty, struct image_rect *rect)
 		    entry->x != x ||
 		    entry->y != y ||
 		    !kitty_same_geometry(&entry->geom, ig) ||
-		    image_find(entry->image_id) != NULL) {
+		    image_exists(entry->image_id)) {
 			continue;
 		}
 		TAILQ_FOREACH(kpl, &entry->placements, entry)
@@ -705,11 +701,11 @@ kitty_free_stale_images(struct tty *tty)
 
 	if (ko != NULL) {
 		TAILQ_FOREACH_SAFE(entry, &ko->images, entry, next) {
-			if (image_find(entry->source_id) == NULL) {
+			if (!image_exists(entry->source_id)) {
 				TAILQ_REMOVE(&ko->images, entry, entry);
 				kitty_free_entry(tty, entry, 1);
 				ko->changed = 1;
-			} else if (image_find(entry->image_id) == NULL &&
+			} else if (!image_exists(entry->image_id) &&
 			    !TAILQ_EMPTY(&entry->placements)) {
 				while (!TAILQ_EMPTY(&entry->placements)) {
 					kpl = TAILQ_FIRST(&entry->placements);
@@ -730,8 +726,8 @@ kitty_trim_cache(struct tty *tty)
 	u_int				 count;
 	uint64_t			 size;
 
-	count = options_get_number(global_options, "image-total-count-limit");
-	size = options_get_number(global_options, "image-total-size-limit");
+	count = image_get_total_count_limit();
+	size = image_get_total_size_limit();
 	TAILQ_FOREACH_SAFE(entry, &ko->images, entry, next) {
 		if (ko->count <= count && ko->size <= size)
 			break;
@@ -766,7 +762,7 @@ kitty_upload(struct tty *tty, struct kitty_upload_cache *upload)
 {
 	struct kitty_output		*ko = tty->image_data;
 	struct kitty_upload_geom	*ug = &upload->geom;
-	struct image			*im = image_find(ug->image_id);
+	struct image			*im = image_find_ref(ug->image_id);
 	char				 s[128], e[4097];
 	const char			*compression = "";
 	u_char				*p, *row, *p0, *pixels, *c;
@@ -777,11 +773,17 @@ kitty_upload(struct tty *tty, struct kitty_upload_cache *upload)
 	uLongf				 csize;
 	int				 elen, status;
 
+	if (im == NULL)
+		return (0);
 	/* Bound each upload rectangle by the terminal dimension limit. */
-	if (w > KITTY_MAX_DIMENSION || h > KITTY_MAX_DIMENSION)
+	if (w > KITTY_MAX_DIMENSION || h > KITTY_MAX_DIMENSION) {
+		image_free(im);
 		return (0);
-	if ((uint64_t)w * h > SIZE_MAX / 4)
+	}
+	if ((uint64_t)w * h > SIZE_MAX / 4) {
+		image_free(im);
 		return (0);
+	}
 	stride = w * 4;
 	total = stride * h;
 
@@ -806,6 +808,7 @@ kitty_upload(struct tty *tty, struct kitty_upload_cache *upload)
 			memcpy(row + x * 4, p0, 4);
 		}
 	}
+	image_free(im);
 
 	upload->size = total;
 	ko->size += total;
@@ -1152,44 +1155,55 @@ kitty_free_state(void *state)
 
 	if (ks == NULL)
 		return;
-	TAILQ_REMOVE(&kitty_states, ks, entry);
 	while ((map = TAILQ_FIRST(&ks->images)) != NULL) {
 		TAILQ_REMOVE(&ks->images, map, entry);
 		while ((kpl = TAILQ_FIRST(&map->placements)) != NULL) {
 			TAILQ_REMOVE(&map->placements, kpl, entry);
 			free(kpl);
 		}
-		image_free(image_find(map->image_id));
+		image_free(map->image);
 		free(map);
 	}
 	free(ks->data);
 	free(ks);
 }
 
-/* Remove a Kitty image. */
+/* Prune evicted image mappings from one pane's Kitty input state. */
 void
-kitty_remove_image(struct image *im)
+kitty_prune_evicted(void *state)
 {
-	struct kitty_state		*ks;
+	struct kitty_state		*ks = state;
 	struct kitty_image_map		*map, *next;
 	struct kitty_placement_map	*kpl, *kpl1;
-	u_int				 id = image_get_id(im);
 
-	TAILQ_FOREACH(ks, &kitty_states, entry) {
-		TAILQ_FOREACH_SAFE(map, &ks->images, entry, next) {
-			TAILQ_FOREACH_SAFE(kpl, &map->placements, entry, kpl1) {
-				if (map->image_id != id && kpl->image_id != id)
-					continue;
+	if (ks == NULL)
+		return;
+	TAILQ_FOREACH_SAFE(map, &ks->images, entry, next) {
+		if (image_is_evicted(map->image)) {
+			TAILQ_REMOVE(&ks->images, map, entry);
+			while ((kpl = TAILQ_FIRST(&map->placements)) != NULL) {
 				TAILQ_REMOVE(&map->placements, kpl, entry);
 				free(kpl);
 			}
-			if (map->image_id != id)
-				continue;
-			TAILQ_REMOVE(&ks->images, map, entry);
-			image_free(im);
+			image_free(map->image);
 			free(map);
+			continue;
+		}
+		TAILQ_FOREACH_SAFE(kpl, &map->placements, entry, kpl1) {
+			if (!image_exists(kpl->image_id)) {
+				TAILQ_REMOVE(&map->placements, kpl, entry);
+				free(kpl);
+			}
 		}
 	}
+}
+
+int
+kitty_has_images(void *state)
+{
+	struct kitty_state	*ks = state;
+
+	return (ks != NULL && !TAILQ_EMPTY(&ks->images));
 }
 
 /* Find an image mapping by Kitty image ID. */
@@ -1212,20 +1226,19 @@ kitty_image_map_set(struct kitty_state *ks, struct screen_write_ctx *ctx,
 {
 	struct kitty_image_map		*map;
 	struct kitty_placement_map	*kpl;
-	struct image			*old;
 
 	if (id == 0)
 		return (NULL);
 	map = kitty_image_map_find(ks, id);
 	if (map != NULL) {
-		old = image_find(map->image_id);
-		image_set_order_id(im, image_get_order_id(old));
+		if (!image_is_evicted(map->image))
+			image_set_order_id(im, image_get_order_id(map->image));
 		while ((kpl = TAILQ_FIRST(&map->placements)) != NULL) {
 			TAILQ_REMOVE(&map->placements, kpl, entry);
 			image_clear(ctx, kpl->image_id);
 			free(kpl);
 		}
-		image_free(image_find(map->image_id));
+		image_free(map->image);
 	} else {
 		map = xcalloc(1, sizeof *map);
 		map->kitty_id = id;
@@ -1233,6 +1246,7 @@ kitty_image_map_set(struct kitty_state *ks, struct screen_write_ctx *ctx,
 		TAILQ_INSERT_HEAD(&ks->images, map, entry);
 	}
 	image_ref(im);
+	map->image = im;
 	map->image_id = image_get_id(im);
 	return (map);
 }
@@ -1247,7 +1261,7 @@ kitty_placement_map_set(struct screen_write_ctx *ctx,
 	if (map == NULL)
 		return;
 	TAILQ_FOREACH_SAFE(kpl, &map->placements, entry, kpl1) {
-		if (image_find(kpl->image_id) == NULL) {
+		if (!image_exists(kpl->image_id)) {
 			TAILQ_REMOVE(&map->placements, kpl, entry);
 			free(kpl);
 			continue;
@@ -1322,7 +1336,7 @@ kitty_delete_images(struct kitty_state *ks, struct screen_write_ctx *ctx)
 		if (!release || removed == 0 || !TAILQ_EMPTY(&map->placements))
 			continue;
 		TAILQ_REMOVE(&ks->images, map, entry);
-		image_free(image_find(map->image_id));
+		image_free(map->image);
 		free(map);
 	}
 	if (ctx->wp != NULL)
@@ -1336,7 +1350,7 @@ kitty_append_data(struct kitty_state *ks, const u_char *data, size_t size)
 	u_char	*d;
 	size_t	 dsize, allocated, limit;
 
-	limit = options_get_number(global_options, "image-size-limit");
+	limit = image_get_size_limit();
 	if (size > limit || ks->size > limit)
 		return (-1);
 
@@ -1468,7 +1482,7 @@ kitty_place_image(struct image *src, struct kitty_state *ks, u_int xpixel,
 		ig.scaled_width = (double)ig.sx * xpixel - ig.canvas_xoff;
 		ig.scaled_height = (double)ig.sy * ypixel - ig.canvas_yoff;
 	}
-	limit = options_get_number(global_options, "image-size-limit");
+	limit = image_get_size_limit();
 	if (ig.sx > USHRT_MAX ||
 	    ig.sy > USHRT_MAX ||
 	    ig.sx * ig.sy > limit)
@@ -1487,11 +1501,10 @@ kitty_place_image(struct image *src, struct kitty_state *ks, u_int xpixel,
 
 /* Parse and reply to a Kitty graphics sequence. */
 void
-kitty_parse_input(struct input_ctx *ictx, struct window_pane *wp,
-    struct screen_write_ctx *ctx, u_int bg, void **state, const u_char *buf,
+kitty_parse_input(struct input_ctx *ictx, struct screen_write_ctx *ctx,
+    u_int bg, void **state, u_int xpixel, u_int ypixel, const u_char *buf,
     size_t len)
 {
-	struct window		*w = wp->window;
 	struct kitty_state	*ks = *state;
 	struct kitty_state	 cks = { .action = 't' };
 	struct image_geom	 ig = { 0 };
@@ -1511,9 +1524,9 @@ kitty_parse_input(struct input_ctx *ictx, struct window_pane *wp,
 	if (ks == NULL) {
 		ks = xcalloc(1, sizeof *ks);
 		TAILQ_INIT(&ks->images);
-		TAILQ_INSERT_TAIL(&kitty_states, ks, entry);
 		*state = ks;
 	}
+	kitty_prune_evicted(ks);
 
 	found = memchr(buf, ';', len);
 	if (found == NULL) {
@@ -1610,14 +1623,14 @@ kitty_parse_input(struct input_ctx *ictx, struct window_pane *wp,
 	/* Place an image which was uploaded earlier. */
 	if (ks->action == 'p') {
 		map = kitty_image_map_find(ks, ks->image_id);
-		if (map == NULL) {
+		if (map == NULL || image_is_evicted(map->image)) {
 			m = "ENOENT";
 			goto out;
 		}
-		src = image_find(map->image_id);
+		src = map->image;
 		image_ref(src);
 
-		im = kitty_place_image(src, ks, w->xpixel, w->ypixel);
+		im = kitty_place_image(src, ks, xpixel, ypixel);
 		if (im == NULL)
 			goto out;
 		goto place;
@@ -1626,7 +1639,7 @@ kitty_parse_input(struct input_ctx *ictx, struct window_pane *wp,
 	/* Decode the completed transfer into RGBA pixels. */
 	if (ks->compression != 'o' && ks->compression != 'z')
 		goto out;
-	limit = options_get_number(global_options, "image-size-limit");
+	limit = image_get_size_limit();
 	switch (ks->format) {
 	case 24:
 	case 32:
@@ -1642,8 +1655,8 @@ kitty_parse_input(struct input_ctx *ictx, struct window_pane *wp,
 	if (p == NULL)
 		goto out;
 
-	cw = (w->xpixel == 0 ? 8 : w->xpixel);
-	ch = (w->ypixel == 0 ? 16 : w->ypixel);
+	cw = (xpixel == 0 ? 8 : xpixel);
+	ch = (ypixel == 0 ? 16 : ypixel);
 	image_size_in_cells(ks->width, ks->height, cw, ch, &sx, &sy);
 	cw *= sx;
 	ch *= sy;
@@ -1664,7 +1677,7 @@ kitty_parse_input(struct input_ctx *ictx, struct window_pane *wp,
 	}
 
 	if (ks->action == 'T') {
-		im = kitty_place_image(src, ks, w->xpixel, w->ypixel);
+		im = kitty_place_image(src, ks, xpixel, ypixel);
 		if (im == NULL)
 			goto out;
 	}
@@ -1703,7 +1716,7 @@ kitty_checkpoint_count(void *state)
 	if (ks == NULL)
 		return (0);
 	TAILQ_FOREACH(map, &ks->images, entry) {
-		if (map->kitty_id == 0 || image_find(map->image_id) == NULL)
+		if (map->kitty_id == 0 || image_is_evicted(map->image))
 			continue;
 		count++;
 	}
@@ -1723,11 +1736,11 @@ kitty_checkpoint_encode(struct ckpt_writer *w, u_int term_id, void *state,
 		return (0);
 	/* Emit in reverse order so restore insert-head preserves order. */
 	TAILQ_FOREACH_REVERSE(map, &ks->images, kitty_image_maps, entry) {
-		if (map->kitty_id == 0 || image_find(map->image_id) == NULL)
+		if (map->kitty_id == 0 || image_is_evicted(map->image))
 			continue;
 		pcount = 0;
 		TAILQ_FOREACH(kpl, &map->placements, entry) {
-			if (image_find(kpl->image_id) != NULL)
+			if (image_exists(kpl->image_id))
 				pcount++;
 		}
 		if (ckpt_put_u32(w, term_id, cause) != 0 ||
@@ -1736,7 +1749,7 @@ kitty_checkpoint_encode(struct ckpt_writer *w, u_int term_id, void *state,
 		    ckpt_put_varint(w, pcount, cause) != 0)
 			return (-1);
 		TAILQ_FOREACH(kpl, &map->placements, entry) {
-			if (image_find(kpl->image_id) == NULL)
+			if (!image_exists(kpl->image_id))
 				continue;
 			if (ckpt_put_u32(w, kpl->kitty_id, cause) != 0 ||
 			    ckpt_put_u32(w, kpl->image_id, cause) != 0)
@@ -1761,7 +1774,6 @@ kitty_checkpoint_restore(void **state, u_int kitty_id, struct image *root_im,
 	if (ks == NULL) {
 		ks = xcalloc(1, sizeof *ks);
 		TAILQ_INIT(&ks->images);
-		TAILQ_INSERT_TAIL(&kitty_states, ks, entry);
 		*state = ks;
 	}
 	map = kitty_image_map_find(ks, kitty_id);
@@ -1769,6 +1781,7 @@ kitty_checkpoint_restore(void **state, u_int kitty_id, struct image *root_im,
 		return;
 	map = xcalloc(1, sizeof *map);
 	map->kitty_id = kitty_id;
+	map->image = root_im;
 	map->image_id = image_get_id(root_im);
 	TAILQ_INIT(&map->placements);
 	image_ref(root_im);

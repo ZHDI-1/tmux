@@ -104,10 +104,17 @@ struct image_rect {
 };
 
 /* image.c */
+void		 image_refresh_limits(void);
+size_t		 image_get_size_limit(void);
+size_t		 image_get_total_size_limit(void);
+u_int		 image_get_total_count_limit(void);
+uint64_t	 image_get_evict_epoch(void);
+int		 image_is_evicted(const struct image *);
+int		 image_exists(u_int);
+struct image	*image_find_ref(u_int);
 struct image	*image_create(enum image_type, struct image_geom *, u_char *);
 struct image	*image_create_with_parent(enum image_type, struct image *,
 		     struct image_geom *, size_t, u_char *);
-struct image	*image_find(u_int);
 u_int		 image_get_id(struct image *);
 u_int		 image_get_order_id(struct image *);
 void		 image_set_order_id(struct image *, u_int);
@@ -145,7 +152,8 @@ void		 image_grid_reflow_line(struct grid *, u_int, u_int);
 void		 image_grid_reflow_finish(struct grid *);
 void		 image_grid_free_line(struct grid *, u_int);
 void		 image_grid_free(struct grid *);
-void		 image_grid_remove_all(struct image *);
+int		 image_grid_visible(struct grid *);
+int		 image_grid_prune_evicted(struct grid *);
 void		 image_grid_move_cells(struct grid *, u_int, u_int, u_int,
 		     u_int);
 struct image_saved *image_grid_save_lines(struct grid *, u_int, u_int, u_int,
@@ -215,11 +223,12 @@ void		 kitty_redraw_start(struct tty *, u_int, u_int, u_int, u_int);
 void		 kitty_redraw_finish(struct tty *);
 void		 kitty_scroll(struct tty *, u_int, u_int, u_int, u_int, int);
 void		 kitty_free_output_state(struct tty *, int);
-void		 kitty_parse_input(struct input_ctx *, struct window_pane *,
-		     struct screen_write_ctx *, u_int, void **, const u_char *,
-		     size_t);
+void		 kitty_parse_input(struct input_ctx *,
+		     struct screen_write_ctx *, u_int, void **, u_int, u_int,
+		     const u_char *, size_t);
 void		 kitty_free_state(void *);
-void		 kitty_remove_image(struct image *);
+void		 kitty_prune_evicted(void *);
+int		 kitty_has_images(void *);
 
 #endif /* ENABLE_IMAGES */
 

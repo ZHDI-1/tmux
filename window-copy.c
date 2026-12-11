@@ -1260,7 +1260,7 @@ window_copy_resize(struct window_mode_entry *wme, u_int sx, u_int sy)
 		data->resize_token = 0;
 		return;
 	}
-	if (!data->viewmode && grid_worker_eligible(gd) && gd->hsize >= 4096 &&
+	if (!data->viewmode && gd->hsize >= 4096 &&
 	    gd->sx != sx && pane_actor_resize_copy(wme->wp))
 		return;
 	window_copy_resize_now(wme, sx, sy);
@@ -6398,6 +6398,15 @@ window_copy_redraw_lines(struct window_mode_entry *wme, u_int py, u_int ny)
 
 #ifdef ENABLE_IMAGES
 	window_copy_update_image_refresh(data);
+	if (!data->image_refresh && window_copy_visible_has_images(data)) {
+		screen_write_start_pane(&ctx, wp, s);
+		window_copy_write_lines(wme, &ctx, py, ny);
+		screen_write_cursormove(&ctx,
+		    window_copy_cursor_offset(wme, data->cx), data->cy, 0);
+		screen_write_stop(&ctx);
+		wp->flags |= PANE_REDRAWSCROLLBAR;
+		return;
+	}
 #endif
 
 	/*

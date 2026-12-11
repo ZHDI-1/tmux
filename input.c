@@ -3594,8 +3594,15 @@ input_dcs_dispatch(struct input_ctx *ictx)
 	if (ictx->actor != NULL) {
 #ifdef ENABLE_IMAGES
 		if (buf[0] == 'q' && ictx->interm_len == 0) {
-			ictx->barrier_kind = INPUT_BARRIER_DCS;
-			ictx->actor_paused = 1;
+			if (input_split(ictx) != 0)
+				return (0);
+			p2 = input_get(ictx, 1, 0, 0);
+			if (p2 == -1)
+				p2 = 0;
+			si = sixel_parse(buf, len, p2, ictx->actor_cfg.xpixel,
+			    ictx->actor_cfg.ypixel);
+			if (si != NULL)
+				sixel_write(sctx, si, ictx->cell.cell.bg);
 			return (0);
 		}
 #endif
@@ -3751,13 +3758,6 @@ input_exit_osc(struct input_ctx *ictx)
 		input_osc_12(ictx, p);
 		break;
 	case 66:
-#ifdef ENABLE_IMAGES
-		if (ictx->actor != NULL && sctx->s->grid->images != NULL) {
-			ictx->barrier_kind = INPUT_BARRIER_OSC;
-			ictx->actor_paused = 1;
-			return;
-		}
-#endif
 		input_osc_66(ictx, p);
 		break;
 	case 112:
@@ -3946,13 +3946,15 @@ input_exit_apc(struct input_ctx *ictx)
 #ifdef ENABLE_IMAGES
 	if (len > 1 && buf[0] == 'G') {
 		if (ictx->actor != NULL) {
-			ictx->barrier_kind = INPUT_BARRIER_APC;
-			ictx->actor_paused = 1;
+			kitty_parse_input(ictx, sctx, ictx->cell.cell.bg,
+			    &ictx->kitty_state, ictx->actor_cfg.xpixel,
+			    ictx->actor_cfg.ypixel, buf, len);
 			return;
 		}
 		if (wp != NULL) {
-			kitty_parse_input(ictx, wp, sctx, ictx->cell.cell.bg,
-			    &ictx->kitty_state, buf, len);
+			kitty_parse_input(ictx, sctx, ictx->cell.cell.bg,
+			    &ictx->kitty_state, wp->window->xpixel,
+			    wp->window->ypixel, buf, len);
 			return;
 		}
 	}
@@ -4880,9 +4882,6 @@ input_actor_run_barrier(struct window_pane *wp)
 		break;
 	case INPUT_BARRIER_DCS:
 		input_dcs_dispatch(ictx);
-		break;
-	case INPUT_BARRIER_APC:
-		input_exit_apc(ictx);
 		break;
 	case INPUT_BARRIER_RIS:
 		if (wp->program_state != NULL) {
@@ -5908,5 +5907,18 @@ input_kitty_state_ptr(struct input_ctx *ictx)
 	if (ictx == NULL)
 		return (NULL);
 	return (&ictx->kitty_state);
+}
+
+void
+input_prune_evicted_images(struct input_ctx *ictx)
+{
+	if (ictx != NULL && ictx->kitty_state != NULL)
+		kitty_prune_evicted(ictx->kitty_state);
+}
+
+int
+input_has_kitty_images(const struct input_ctx *ictx)
+{
+	return (ictx != NULL && kitty_has_images(ictx->kitty_state));
 }
 #endif

@@ -1492,6 +1492,12 @@ options_push_changes(struct options *oo, const char *name)
 		    options_get_number(global_options, name) != 0);
 	if (strcmp(name, "input-buffer-size") == 0)
 		input_set_buffer_size(options_get_number(global_options, name));
+#ifdef ENABLE_IMAGES
+	if (strcmp(name, "image-size-limit") == 0 ||
+	    strcmp(name, "image-total-size-limit") == 0 ||
+	    strcmp(name, "image-total-count-limit") == 0)
+		image_refresh_limits();
+#endif
 	if (strcmp(name, "scroll-on-clear") == 0 ||
 	    strcmp(name, "extended-keys") == 0 ||
 	    strcmp(name, "set-clipboard") == 0 ||

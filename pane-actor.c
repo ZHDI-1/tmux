@@ -86,6 +86,9 @@ struct pane_render_frame {
 	uint64_t		 frame_seq;
 	struct grid_line	*viewport;
 	struct sized_text_store	*sized_text;
+#ifdef ENABLE_IMAGES
+	struct image_store	*images;
+#endif
 	int			 full_redraw;
 };
 
@@ -153,6 +156,10 @@ struct pane_actor {
 	int				 io_errno;
 	int				 sync_flushed;
 	int				 viewport_dirty;
+#ifdef ENABLE_IMAGES
+	int				 has_images;    /* atomic */
+	uint64_t			 evict_epoch;   /* worker-side last pruned */
+#endif
 
 	/* Resize coordination. */
 	struct event			 resize_timer;      /* Main only */
@@ -297,6 +304,9 @@ struct pane_actor_pool {
 	struct pane_actor	*main_q_head[3], *main_q_tail[3];
 	u_int			 main_skip[3]; /* Main only: P2/P3 starvation guard */
 	int			 main_notified_efd; /* atomic */
+#ifdef ENABLE_IMAGES
+	int			 image_evict_pending; /* atomic */
+#endif
 
 	/* Main-only actor registry & visibility epoch. */
 	struct pane_actor	*all_actors;
@@ -593,6 +603,15 @@ pane_actor_frame_free(struct pane_render_frame *f)
 		tmp.sized_text = f->sized_text;
 		text_sizing_free(&tmp);
 	}
+#ifdef ENABLE_IMAGES
+	if (f->images != NULL) {
+		struct grid tmp;
+
+		memset(&tmp, 0, sizeof tmp);
+		tmp.images = f->images;
+		image_grid_free(&tmp);
+	}
+#endif
 	free(f);
 }
 
@@ -650,6 +669,18 @@ pane_actor_build_frame(struct pane_actor *actor)
 		text_sizing_copy(&tmp, 0, gd, gd->hsize, gd->sy);
 		f->sized_text = tmp.sized_text;
 	}
+#ifdef ENABLE_IMAGES
+	/* Only copy image placements if actually present in the visible viewport. */
+	if (gd->images != NULL && image_grid_visible(gd)) {
+		struct grid tmp;
+
+		memset(&tmp, 0, sizeof tmp);
+		tmp.sx = gd->sx;
+		tmp.sy = gd->sy;
+		image_grid_duplicate_lines(&tmp, 0, gd, gd->hsize, gd->sy);
+		f->images = tmp.images;
+	}
+#endif
 	return (f);
 }
 
@@ -719,6 +750,11 @@ pane_actor_build_screen_snapshot(struct screen *src, int want_history)
 		    text_sizing_visible(src->grid))
 			text_sizing_copy(dst->grid, 0, src->grid,
 			    src->grid->hsize, src->grid->sy);
+#ifdef ENABLE_IMAGES
+		if (src->grid->images != NULL && image_grid_visible(src->grid))
+			image_grid_duplicate_lines(dst->grid, 0, src->grid,
+			    src->grid->hsize, src->grid->sy);
+#endif
 	}
 	dst->hyperlinks = hyperlinks_copy(src->hyperlinks);
 	if (src->tabs != NULL) {
@@ -1034,6 +1070,21 @@ pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 		actor->sync_deadline_ns = 0;
 		actor->sync_flushed = 1;
 	}
+#ifdef ENABLE_IMAGES
+	{
+		uint64_t ev_ep = image_get_evict_epoch();
+
+		if (actor->evict_epoch != ev_ep) {
+			actor->evict_epoch = ev_ep;
+			if (image_grid_prune_evicted(actor->live_screen.grid))
+				actor->viewport_dirty = 1;
+			if (actor->live_screen.saved_grid != NULL)
+				image_grid_prune_evicted(
+				    actor->live_screen.saved_grid);
+			input_prune_evicted_images(actor->ictx);
+		}
+	}
+#endif
 
 	pane_actor_get_config(actor, &cfg);
 	scroll_on_clear = cfg.scroll_on_clear;
@@ -1110,14 +1161,12 @@ pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 			/*
 			 * Adaptive Visible Fast-Lane demotion: keep bulk-flood
 			 * visible panes on the V pool across transient small
-			 * reads for a 20 ms hysteresis window, unless Sixel or
-			 * Kitty image headers arrive; demote cleanly back to
-			 * Main once the burst has subsided.
+			 * reads for a 20 ms hysteresis window; demote cleanly
+			 * back to Main once the burst has subsided.
 			 */
 			if (tier <= PANE_QOS_VISIBLE && total_bytes == 0 &&
 			    len < 4096) {
 				ssize_t n2;
-				int is_img;
 
 				do
 					n2 = read(actor->pty_fd,
@@ -1126,10 +1175,8 @@ pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 				while (n2 == -1 && errno == EINTR);
 				if (n2 > 0)
 					len += (size_t)n2;
-				is_img = (len >= 2 && buf[0] == '\033' &&
-				    (buf[1] == 'P' || buf[1] == '_'));
-				if (len < 4096 && (is_img ||
-				    actor->last_flood_ns == 0 ||
+				if (len < 4096 &&
+				    (actor->last_flood_ns == 0 ||
 				    now - actor->last_flood_ns >=
 				    20000000ULL)) {
 					pane_actor_save_unread(actor, buf, len);
@@ -1188,6 +1235,13 @@ pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 	now = mono_ns();
 	if (tier <= PANE_QOS_VISIBLE && total_bytes >= 4096)
 		actor->last_flood_ns = now;
+#ifdef ENABLE_IMAGES
+	__atomic_store_n(&actor->has_images,
+	    (actor->live_screen.grid->images != NULL ||
+	    (actor->live_screen.saved_grid != NULL &&
+	    actor->live_screen.saved_grid->images != NULL) ||
+	    input_has_kitty_images(actor->ictx)) ? 1 : 0, __ATOMIC_RELEASE);
+#endif
 	pane_actor_update_pub_meta(actor, total_bytes, now);
 	pane_actor_update_deadline(actor);
 
@@ -1393,6 +1447,9 @@ pane_actor_run_live_reflow(struct pane_actor *actor)
 		if (!cancelled) {
 			struct grid *old_grid = s->grid;
 
+#ifdef ENABLE_IMAGES
+			image_grid_resize_width(work.grid, sx);
+#endif
 			s->grid = work.grid;
 			s->cx = work.cx;
 			s->cy = work.cy;
@@ -1526,9 +1583,13 @@ pane_actor_run_copy_job(struct pane_copy_job *job)
 		if (grid_reflow_cancelled ||
 		    __atomic_load_n(&job->cancel_req, __ATOMIC_ACQUIRE))
 			job->cancelled = 1;
-		else if (reflow)
+		else if (reflow) {
+#ifdef ENABLE_IMAGES
+			image_grid_resize_width(s->grid, job->sx);
+#endif
 			grid_unwrap_position(s->grid, &job->mapped_x,
 			    &job->mapped_y, wx, wy);
+		}
 	} else {
 		job->cancelled = 1;
 	}
@@ -2492,8 +2553,7 @@ pane_actor_eligible_for_pool(struct window_pane *wp)
 		return (0);
 	if (wp->actor->main_hold_depth != 0)
 		return (0);
-	if (!grid_worker_eligible(wp->base.grid) ||
-	    wp->base.sel != NULL)
+	if (wp->base.sel != NULL)
 		return (0);
 	if (__atomic_load_n(&wp->actor->eof_seen, __ATOMIC_ACQUIRE) ||
 	    wp->actor->eof_delivered)
@@ -2566,6 +2626,16 @@ pane_actor_move_screen_to_actor(struct window_pane *wp,
 	if (live->grid->sized_text != NULL && text_sizing_visible(live->grid))
 		text_sizing_copy(shell_gd, 0, live->grid, live->grid->hsize,
 		    live->grid->sy);
+#ifdef ENABLE_IMAGES
+	if (live->grid->images != NULL && image_grid_visible(live->grid))
+		image_grid_duplicate_lines(shell_gd, 0, live->grid,
+		    live->grid->hsize, live->grid->sy);
+	__atomic_store_n(&actor->has_images,
+	    (live->grid->images != NULL ||
+	    (live->saved_grid != NULL && live->saved_grid->images != NULL) ||
+	    input_has_kitty_images(wp->ictx)) ? 1 : 0, __ATOMIC_RELEASE);
+	actor->evict_epoch = image_get_evict_epoch();
+#endif
 
 	base->grid = shell_gd;
 	base->saved_grid = NULL;
@@ -2798,6 +2868,10 @@ pane_actor_apply_frame(struct window_pane *wp, struct pane_render_frame *f)
 		 */
 		if (gd->sized_text != NULL)
 			text_sizing_free(gd);
+#ifdef ENABLE_IMAGES
+		if (gd->images != NULL)
+			image_grid_free(gd);
+#endif
 		if (gd->rows != NULL) {
 			/* Drop any temporary COW history snapshot from sync_screen! */
 			grid_rows_release(gd);
@@ -2821,6 +2895,10 @@ pane_actor_apply_frame(struct window_pane *wp, struct pane_render_frame *f)
 
 	gd->sized_text = f->sized_text;
 	f->sized_text = NULL;
+#ifdef ENABLE_IMAGES
+	gd->images = f->images;
+	f->images = NULL;
+#endif
 
 	base->cx = f->cx;
 	base->cy = f->cy;
@@ -3013,6 +3091,14 @@ pane_actor_acquire_main_internal(struct window_pane *wp, int for_destroy,
 			input_actor_restore_main(actor->ictx);
 			actor->ictx = NULL;
 		}
+#ifdef ENABLE_IMAGES
+		if (!for_destroy) {
+			image_grid_prune_evicted(wp->base.grid);
+			if (wp->base.saved_grid != NULL)
+				image_grid_prune_evicted(wp->base.saved_grid);
+			input_prune_evicted_images(wp->ictx);
+		}
+#endif
 	}
 
 	if (for_destroy) {
@@ -3453,6 +3539,57 @@ pane_actor_main_process_one(struct pane_actor *actor)
 	}
 }
 
+#ifdef ENABLE_IMAGES
+/* Notify Main that global image eviction occurred (callable from any thread). */
+void
+pane_actor_notify_image_evict(void)
+{
+	if (!pool.started)
+		return;
+	__atomic_store_n(&pool.image_evict_pending, 1, __ATOMIC_RELEASE);
+	if (__atomic_exchange_n(&pool.main_notified_efd, 1,
+	    __ATOMIC_ACQ_REL) == 0)
+		pane_notify_poke(&pool.main_notify);
+}
+
+/* Sweep evicted image tombstones on Main and nudge idle image-bearing actors. */
+static void
+pane_actor_handle_image_evict(void)
+{
+	struct client		*c;
+	struct window_pane	*wp;
+	struct pane_actor	*a;
+
+	TAILQ_FOREACH(c, &clients, entry)
+		image_tty_free(&c->tty, 1);
+
+	RB_FOREACH(wp, window_pane_tree, &all_window_panes) {
+		a = wp->actor;
+		if (a == NULL || __atomic_load_n(&a->state,
+		    __ATOMIC_ACQUIRE) == PA_MAIN_OWNED) {
+			image_grid_prune_evicted(wp->base.grid);
+			if (wp->base.saved_grid != NULL)
+				image_grid_prune_evicted(wp->base.saved_grid);
+			input_prune_evicted_images(wp->ictx);
+		} else {
+			/* Prune Main's display shell immediately. */
+			image_grid_prune_evicted(wp->base.grid);
+			if (__atomic_load_n(&a->has_images, __ATOMIC_ACQUIRE)) {
+				uint32_t exp = PA_IDLE;
+
+				if (__atomic_compare_exchange_n(&a->state, &exp,
+				    PA_QUEUED, 0, __ATOMIC_SEQ_CST,
+				    __ATOMIC_RELAXED))
+					pane_actor_enqueue(a, 0);
+			}
+		}
+	}
+
+	TAILQ_FOREACH(c, &clients, entry)
+		server_redraw_client(c);
+}
+#endif
+
 /*
  * Unified Main Coordinator Drain Pass (1 shared eventfd, 350us hard budget).
  * Strictly serves P1 Focused -> P2 Visible -> P3 Background (cross-tick RR).
@@ -3468,6 +3605,11 @@ pane_actor_main_drain_cb(__unused int fd, __unused short events,
 
 	pane_notify_drain(&pool.main_notify);
 	__atomic_store_n(&pool.main_notified_efd, 0, __ATOMIC_SEQ_CST);
+
+#ifdef ENABLE_IMAGES
+	if (__atomic_exchange_n(&pool.image_evict_pending, 0, __ATOMIC_ACQ_REL))
+		pane_actor_handle_image_evict();
+#endif
 
 	/*
 	 * If the epoll dispatcher exited unexpectedly, return all pool-owned
@@ -3591,6 +3733,10 @@ pane_actor_refresh_visibility(void)
 	uint64_t		 epoch;
 	u_int			 vis_count = 0;
 
+#ifdef ENABLE_IMAGES
+	if (__atomic_exchange_n(&pool.image_evict_pending, 0, __ATOMIC_ACQ_REL))
+		pane_actor_handle_image_evict();
+#endif
 	if (pool.all_actors == NULL)
 		return;
 	epoch = ++pool.vis_epoch;
@@ -3679,9 +3825,7 @@ int
 pane_actor_maybe_promote_visible(struct window_pane *wp, struct evbuffer *buf)
 {
 	struct pane_actor	*actor = wp != NULL ? wp->actor : NULL;
-	u_char			 hdr[64];
-	size_t			 len, scan, i;
-	ev_ssize_t		 copied;
+	size_t			 len;
 
 	if (actor == NULL || buf == NULL || !pool.started ||
 	    actor->main_hold_depth != 0)
@@ -3694,22 +3838,11 @@ pane_actor_maybe_promote_visible(struct window_pane *wp, struct evbuffer *buf)
 	if (len < 4096)
 		return (0);
 	if (wp->fd == -1 || wp->ictx == NULL ||
-	    !grid_worker_eligible(wp->base.grid) ||
 	    SCREEN_IS_ALTERNATE(&wp->base) || wp->base.sel != NULL ||
 	    (wp->base.mode & MODE_SYNC) || !TAILQ_EMPTY(&wp->modes) ||
 	    __atomic_load_n(&actor->eof_seen, __ATOMIC_ACQUIRE) ||
 	    actor->eof_delivered)
 		return (0);
-
-	/* Keep Sixel (\033P) and Kitty (\033_G) image bursts on Main for exact single-draw. */
-	scan = len < sizeof hdr ? len : sizeof hdr;
-	copied = evbuffer_copyout(buf, hdr, scan);
-	if (copied < 0)
-		return (0);
-	for (i = 0; i + 1 < (size_t)copied; i++) {
-		if (hdr[i] == '\033' && (hdr[i + 1] == 'P' || hdr[i + 1] == '_'))
-			return (0);
-	}
 
 	pane_pool_ensure_vis_workers(1);
 	if (__atomic_load_n(&pool.bg_live, __ATOMIC_ACQUIRE) == 0 ||
@@ -4184,7 +4317,7 @@ pane_actor_submit_copy_job(struct pane_actor *actor, struct screen *src,
 	struct pane_copy_job	*job, *purged;
 	size_t			 tabs_size;
 
-	if (actor == NULL || !pool.started || !grid_worker_eligible(src->grid))
+	if (actor == NULL || !pool.started)
 		return (0);
 
 	/* Ensure at least 1 background worker exists for P4 copy reflow. */

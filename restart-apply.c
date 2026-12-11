@@ -1379,6 +1379,9 @@ restart_staging_publish(struct restart_staging *st,
 	utf8_update_width_cache();
 	utf8_set_variation_selector_always_wide(options_get_number(
 	    global_options, "variation-selector-always-wide"));
+#ifdef ENABLE_IMAGES
+	image_refresh_limits();
+#endif
 	input_set_buffer_size(options_get_number(global_options,
 	    "input-buffer-size"));
 

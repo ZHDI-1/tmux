@@ -1086,16 +1086,6 @@ struct grid {
 #endif
 };
 
-static inline int
-grid_worker_eligible(const struct grid *gd)
-{
-#ifdef ENABLE_IMAGES
-	return (gd->images == NULL);
-#else
-	return (1);
-#endif
-}
-
 /* Opt-in allocator and radix accounting for isolated measurements. */
 extern int grid_memory_enabled;
 struct grid_memory {
