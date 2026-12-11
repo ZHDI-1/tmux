@@ -48,7 +48,7 @@ LLVMFuzzerTestOneInput(const u_char *data, size_t size)
 	wp->fd = open("/dev/null", O_WRONLY);
 	if (wp->fd == -1)
 		errx(1, "open(\"/dev/null\") failed");
-	wp->event = bufferevent_new(wp->fd, NULL, NULL, NULL, NULL);
+	window_pane_pty_tx_open(wp, 0);
 
 	input_parse_buffer(wp, (u_char *)data, size);
 	while (cmdq_next(NULL) != 0)

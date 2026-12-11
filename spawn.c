@@ -341,10 +341,7 @@ spawn_pane(struct spawn_context *sc, char **cause)
 			return (NULL);
 		}
 		pane_actor_destroy(sc->wp0);
-		if (sc->wp0->event != NULL) {
-			bufferevent_free(sc->wp0->event);
-			sc->wp0->event = NULL;
-		}
+		window_pane_pty_tx_close(sc->wp0);
 		if (sc->wp0->fd != -1) {
 			window_pane_utmp_remove(sc->wp0);
 			close(sc->wp0->fd);
@@ -515,9 +512,7 @@ spawn_pane(struct spawn_context *sc, char **cause)
 			if (new_wp->ictx == NULL)
 				new_wp->ictx = input_init(new_wp,
 				    &new_wp->palette);
-			if (new_wp->pipe_event != NULL)
-				bufferevent_disable(new_wp->pipe_event,
-				    EV_READ);
+			window_pane_pipe_disable_read(new_wp);
 		}
 		sigprocmask(SIG_SETMASK, &oldset, NULL);
 		environ_free(child);
@@ -638,8 +633,8 @@ complete:
 			server_client_remove_pane(new_wp);
 			layout_close_pane(new_wp);
 			window_remove_pane(w, new_wp);
-		} else if (new_wp->pipe_event != NULL) {
-			bufferevent_disable(new_wp->pipe_event, EV_READ);
+		} else {
+			window_pane_pipe_disable_read(new_wp);
 		}
 		environ_free(child);
 		return (NULL);

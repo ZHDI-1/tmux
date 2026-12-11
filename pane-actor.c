@@ -168,6 +168,8 @@ struct pane_actor_pub_meta {
 struct pane_actor {
 	/* Immutable / Main-setup fields. */
 	struct window_pane		*wp;       /* Main ONLY; never deref on worker */
+	struct pane_tx_chan		*pty_tx;   /* Thread-safe leaf-locked PTY TX */
+	struct pane_tx_chan		*pipe_tx;  /* Thread-safe leaf-locked pipe TX */
 	int				 pty_fd;
 	uint32_t			 preferred_worker;
 
@@ -177,6 +179,8 @@ struct pane_actor {
 	uint32_t			 pause_req;
 	uint32_t			 pipe_out_gen;  /* 0=off, >0=active pipe-pane -O gen */
 	uint32_t			 main_notified;
+	uint32_t			 main_reply_barrier;    /* atomic: pending reply SEs */
+	uint32_t			 main_requests_pending; /* atomic: ictx->request_count */
 	int				 cancel_resize;
 	int				 has_unread;    /* atomic */
 	uint64_t			 deadline_ms;   /* Earliest ground/sync deadline */
@@ -258,6 +262,7 @@ struct pane_actor {
 	u_int				 se_head, se_tail, se_cap;
 	size_t				 se_payload_bytes;  /* ctrl_mutex */
 	int				 se_parked;         /* atomic + ctrl_mutex */
+	int				 pipe_parked;       /* atomic + ctrl_mutex */
 	int				 alt_layout_waiting;/* atomic + ctrl_mutex */
 	int				 activity_pending;  /* atomic */
 
@@ -443,6 +448,7 @@ pane_actor_rearm_epoll(struct pane_actor *actor)
 	if (actor->pty_fd < 0 ||
 	    __atomic_load_n(&actor->eof_seen, __ATOMIC_ACQUIRE) ||
 	    __atomic_load_n(&actor->se_parked, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&actor->pipe_parked, __ATOMIC_ACQUIRE) ||
 	    __atomic_load_n(&actor->alt_layout_waiting, __ATOMIC_ACQUIRE) ||
 	    __atomic_load_n(&actor->live_resize_pending, __ATOMIC_ACQUIRE) ||
 	    __atomic_load_n(&actor->pty_resize_waiting, __ATOMIC_ACQUIRE))
@@ -602,6 +608,47 @@ pane_actor_note_alt_transition(struct pane_actor *actor, int enter,
 	if (wait_layout)
 		__atomic_store_n(&actor->alt_layout_waiting, 1,
 		    __ATOMIC_RELEASE);
+}
+
+void
+pane_actor_reply_barrier_inc(struct pane_actor *actor)
+{
+	__atomic_add_fetch(&actor->main_reply_barrier, 1, __ATOMIC_ACQ_REL);
+}
+
+int
+pane_actor_must_queue_reply(struct pane_actor *actor)
+{
+	return (__atomic_load_n(&actor->main_reply_barrier, __ATOMIC_ACQUIRE) !=
+	    0 ||
+	    __atomic_load_n(&actor->main_requests_pending, __ATOMIC_ACQUIRE) !=
+	    0);
+}
+
+void
+pane_actor_write_pty_direct(struct pane_actor *actor, const void *data,
+    size_t len)
+{
+	int need_arm = 0, need_err = 0;
+
+	window_pane_tx_write(actor->pty_tx, data, len, &need_arm, &need_err,
+	    NULL, NULL);
+	if (need_arm || need_err) {
+		(void)pane_actor_push_se(actor, SE_PTY_TX_EVENT,
+		    (need_arm ? SE_TX_ARM : 0U) | (need_err ? SE_TX_ERROR : 0U),
+		    0, pane_worker_time, NULL, 0);
+		pane_actor_notify_main(actor);
+	}
+}
+
+void
+pane_actor_set_requests_pending(struct window_pane *wp, u_int count)
+{
+	struct pane_actor *actor = wp != NULL ? wp->actor : NULL;
+
+	if (actor != NULL)
+		__atomic_store_n(&actor->main_requests_pending,
+		    (uint32_t)count, __ATOMIC_RELEASE);
 }
 
 static void
@@ -1525,7 +1572,8 @@ pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 	uint32_t		 tier, preq;
 	uint64_t		 t0, now, max_ns;
 	size_t			 max_bytes, total_bytes = 0;
-	int			 hit_eagain = 0, hit_alt_wait = 0, se_full = 0;
+	int			 hit_eagain = 0, hit_alt_wait = 0;
+	int			 se_full = 0, pipe_full = 0;
 
 	pane_worker_time = time(NULL);
 
@@ -1636,6 +1684,11 @@ pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 			se_full = 1;
 			break;
 		}
+		if (__atomic_load_n(&actor->pipe_parked, __ATOMIC_ACQUIRE)) {
+			/* Parked on slow pipe-pane -O consumer backpressure. */
+			pipe_full = 1;
+			break;
+		}
 
 		if (__atomic_load_n(&actor->pty_resize_waiting,
 		    __ATOMIC_ACQUIRE)) {
@@ -1693,9 +1746,26 @@ pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 			    __ATOMIC_ACQUIRE);
 
 			actor->viewport_dirty = 1;
-			if (pgen != 0 && pane_actor_push_se(actor, SE_PIPE_DATA,
-			    pgen, 0, pane_worker_time, buf, used))
-				se_full = 1;
+			if (pgen != 0) {
+				int need_arm = 0, need_err = 0;
+				uint32_t err_gen = 0;
+				size_t buffered = 0;
+
+				window_pane_tx_write(actor->pipe_tx, buf, used,
+				    &need_arm, &need_err, &err_gen, &buffered);
+				if (need_arm || need_err) {
+					if (pane_actor_push_se(actor,
+					    SE_PIPE_TX_EVENT,
+					    (need_arm ? SE_TX_ARM : 0U) |
+					    (need_err ? SE_TX_ERROR : 0U),
+					    (int)err_gen, pane_worker_time,
+					    NULL, 0))
+						se_full = 1;
+					pane_actor_notify_main(actor);
+				}
+				if (buffered >= PANE_SE_HIGH_BYTES)
+					pipe_full = 1;
+			}
 		}
 
 		if (from_unread) {
@@ -1719,6 +1789,8 @@ pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 			se_full = 1;
 			break;
 		}
+		if (pipe_full)
+			break;
 
 		now = mono_ns();
 		if (now - t0 >= max_ns)
@@ -1803,7 +1875,7 @@ pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 	}
 
 	/* Apply hard-watermark reclaim before locking ctrl_mutex. */
-	if (!hit_alt_wait && !se_full && !hit_eagain &&
+	if (!hit_alt_wait && !se_full && !pipe_full && !hit_eagain &&
 	    !__atomic_load_n(&actor->eof_seen, __ATOMIC_ACQUIRE) &&
 	    tier >= PANE_QOS_BACKGROUND &&
 	    grid_rows_retired_count() >= PANE_RETIRED_HARD) {
@@ -1858,6 +1930,27 @@ pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 			__atomic_store_n(&actor->state, PA_QUEUED,
 			    __ATOMIC_SEQ_CST);
 			pane_actor_notify_main(actor);
+			pane_actor_enqueue(actor, 0);
+		}
+	} else if (pipe_full) {
+		if (window_pane_tx_pending(actor->pipe_tx) >=
+		    PANE_SE_LOW_BYTES) {
+			if (__atomic_load_n(&actor->live_resize_pending,
+			    __ATOMIC_ACQUIRE))
+				__atomic_store_n(&actor->resize_read_held, 1,
+				    __ATOMIC_RELEASE);
+			__atomic_store_n(&actor->pipe_parked, 1,
+			    __ATOMIC_RELEASE);
+			__atomic_store_n(&actor->state, PA_IDLE,
+			    __ATOMIC_SEQ_CST);
+			if (preq & PAUSE_MAIN_URGENT)
+				pthread_cond_broadcast(&actor->ctrl_cond);
+			pane_actor_notify_main(actor);
+		} else {
+			__atomic_store_n(&actor->pipe_parked, 0,
+			    __ATOMIC_RELEASE);
+			__atomic_store_n(&actor->state, PA_QUEUED,
+			    __ATOMIC_SEQ_CST);
 			pane_actor_enqueue(actor, 0);
 		}
 	} else if (__atomic_load_n(&actor->live_resize_pending,
@@ -1935,6 +2028,7 @@ pane_actor_run_live_reflow(struct pane_actor *actor)
 			pthread_cond_broadcast(&actor->ctrl_cond);
 		} else if (actor->unread_off < actor->unread_len &&
 		    !__atomic_load_n(&actor->se_parked, __ATOMIC_ACQUIRE) &&
+		    !__atomic_load_n(&actor->pipe_parked, __ATOMIC_ACQUIRE) &&
 		    !__atomic_load_n(&actor->alt_layout_waiting,
 		    __ATOMIC_ACQUIRE) &&
 		    !__atomic_load_n(&actor->pty_resize_waiting,
@@ -2108,6 +2202,7 @@ pane_actor_run_live_reflow(struct pane_actor *actor)
 			pthread_cond_broadcast(&actor->ctrl_cond);
 	} else if (actor->unread_off < actor->unread_len &&
 	    !__atomic_load_n(&actor->se_parked, __ATOMIC_ACQUIRE) &&
+	    !__atomic_load_n(&actor->pipe_parked, __ATOMIC_ACQUIRE) &&
 	    !__atomic_load_n(&actor->alt_layout_waiting, __ATOMIC_ACQUIRE) &&
 	    !__atomic_load_n(&actor->pty_resize_waiting, __ATOMIC_ACQUIRE)) {
 		/* Unparsed suffix remains in memory: resume parsing promptly. */
@@ -2655,6 +2750,8 @@ pane_bg_worker_main(void *arg)
 				} else if (vp_actor->unread_off <
 				    vp_actor->unread_len &&
 				    !__atomic_load_n(&vp_actor->se_parked,
+				    __ATOMIC_ACQUIRE) &&
+				    !__atomic_load_n(&vp_actor->pipe_parked,
 				    __ATOMIC_ACQUIRE) &&
 				    !__atomic_load_n(
 				    &vp_actor->alt_layout_waiting,
@@ -3369,6 +3466,7 @@ pane_actor_handover_to_pool(struct window_pane *wp)
 
 	__atomic_store_n(&actor->pause_req, 0, __ATOMIC_RELEASE);
 	__atomic_store_n(&actor->se_parked, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&actor->pipe_parked, 0, __ATOMIC_RELEASE);
 	__atomic_store_n(&actor->alt_layout_waiting, 0, __ATOMIC_RELEASE);
 	__atomic_store_n(&actor->pty_resize_waiting, 0, __ATOMIC_RELEASE);
 	has_unread = (actor->unread_off < actor->unread_len) ||
@@ -3420,6 +3518,7 @@ pane_actor_handle_alt_layout(struct window_pane *wp, struct pane_actor *actor,
 		if (__atomic_load_n(&actor->state, __ATOMIC_SEQ_CST) ==
 		    PA_IDLE &&
 		    !__atomic_load_n(&actor->se_parked, __ATOMIC_ACQUIRE) &&
+		    !__atomic_load_n(&actor->pipe_parked, __ATOMIC_ACQUIRE) &&
 		    !__atomic_load_n(&actor->live_resize_pending,
 		    __ATOMIC_ACQUIRE) &&
 		    !__atomic_load_n(&actor->pty_resize_waiting,
@@ -3460,14 +3559,17 @@ pane_actor_drain_se(struct window_pane *wp, struct pane_actor *actor,
 	while ((max_items == 0 || done < max_items) &&
 	    pane_actor_pop_se(actor, &se)) {
 		done++;
-		if (se.type == SE_PIPE_DATA) {
-			if (wp->pipe_fd != -1 && wp->pipe_out &&
-			    wp->pipe_event != NULL && se.flags == wp->pipe_gen &&
-			    se.len != 0) {
-				const u_char *pdata = se.payload != NULL ?
-				    se.payload : se.inline_buf;
-				bufferevent_write(wp->pipe_event, pdata, se.len);
-			}
+		if (se.type == SE_PTY_TX_EVENT) {
+			if (se.flags & SE_TX_ARM)
+				window_pane_pty_tx_arm(wp);
+			if (se.flags & SE_TX_ERROR)
+				window_pane_pty_tx_error(wp);
+		} else if (se.type == SE_PIPE_TX_EVENT) {
+			if (se.flags & SE_TX_ARM)
+				window_pane_pipe_tx_arm(wp);
+			if ((se.flags & SE_TX_ERROR) &&
+			    (uint32_t)se.status == wp->pipe_gen)
+				window_pane_pipe_error(wp);
 		} else if (se.type == SE_ALT_LAYOUT) {
 			pane_actor_handle_alt_layout(wp, actor, se.flags);
 		} else if (se.type == SE_EOF) {
@@ -3475,6 +3577,9 @@ pane_actor_drain_se(struct window_pane *wp, struct pane_actor *actor,
 		} else {
 			input_actor_apply_se(wp, &se);
 		}
+		if (se.flags & SE_FLAG_REPLY_BARRIER)
+			__atomic_sub_fetch(&actor->main_reply_barrier, 1,
+			    __ATOMIC_ACQ_REL);
 		pane_actor_se_free_fields(&se);
 	}
 
@@ -3787,6 +3892,7 @@ pane_actor_stop_to_main(struct window_pane *wp, int for_destroy,
 			pane_actor_wake_any_bg();
 	}
 	__atomic_store_n(&actor->se_parked, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&actor->pipe_parked, 0, __ATOMIC_RELEASE);
 	__atomic_store_n(&actor->alt_layout_waiting, 0, __ATOMIC_RELEASE);
 	__atomic_store_n(&actor->live_resize_pending, 0, __ATOMIC_RELEASE);
 	__atomic_store_n(&actor->resize_read_held, 0, __ATOMIC_RELEASE);
@@ -4063,6 +4169,8 @@ pane_actor_exec_cmd(struct window_pane *wp, struct pane_actor_cmd *cmd)
 				}
 				if (actor->unread_off < actor->unread_len &&
 				    !__atomic_load_n(&actor->se_parked,
+				    __ATOMIC_ACQUIRE) &&
+				    !__atomic_load_n(&actor->pipe_parked,
 				    __ATOMIC_ACQUIRE) &&
 				    !__atomic_load_n(&actor->alt_layout_waiting,
 				    __ATOMIC_ACQUIRE) &&
@@ -4398,6 +4506,8 @@ retry:
 				    __ATOMIC_SEQ_CST);
 				if (!__atomic_load_n(&actor->se_parked,
 				    __ATOMIC_ACQUIRE) &&
+				    !__atomic_load_n(&actor->pipe_parked,
+				    __ATOMIC_ACQUIRE) &&
 				    !__atomic_load_n(&actor->alt_layout_waiting,
 				    __ATOMIC_ACQUIRE) &&
 				    !__atomic_load_n(&actor->live_resize_pending,
@@ -4497,7 +4607,9 @@ pane_actor_main_process_one(struct pane_actor *actor)
 				if ((pending_res ?
 				    !__atomic_load_n(&actor->cancel_resize,
 				    __ATOMIC_ACQUIRE) :
-				    (!__atomic_load_n(
+				    (!__atomic_load_n(&actor->pipe_parked,
+				    __ATOMIC_ACQUIRE) &&
+				    !__atomic_load_n(
 				    &actor->alt_layout_waiting,
 				    __ATOMIC_ACQUIRE) &&
 				    !__atomic_load_n(&actor->pty_resize_waiting,
@@ -4879,6 +4991,8 @@ pane_actor_start(struct window_pane *wp)
 	tier = pane_actor_compute_tier(wp);
 	actor = xcalloc(1, sizeof *actor);
 	actor->wp = wp;
+	actor->pty_tx = &wp->pty_tx;
+	actor->pipe_tx = &wp->pipe_tx;
 	actor->pty_fd = wp->fd;
 	actor->preferred_worker = pool.rr_assign++;
 	actor->state = PA_MAIN_OWNED;
@@ -5065,25 +5179,18 @@ pane_actor_destroy(struct window_pane *wp)
 	if (pool.active_panes > 0)
 		pool.active_panes--;
 
-	while (pane_actor_pop_se(actor, &se)) {
-		if (se.type == SE_PIPE_DATA && wp->pipe_fd != -1 &&
-		    wp->pipe_out && wp->pipe_event != NULL &&
-		    se.flags == wp->pipe_gen && se.len != 0) {
-			const u_char *pdata = se.payload != NULL ?
-			    se.payload : se.inline_buf;
-
-			bufferevent_write(wp->pipe_event, pdata, se.len);
-		}
+	while (pane_actor_pop_se(actor, &se))
 		pane_actor_se_free_fields(&se);
-	}
-	if (wp->pipe_fd != -1 && wp->pipe_out && wp->pipe_event != NULL &&
+	if (wp->pipe_fd != -1 && wp->pipe_out &&
 	    actor->unread_off < actor->unread_len &&
 	    actor->unread_pipe_gen == wp->pipe_gen) {
-		bufferevent_write(wp->pipe_event,
+		window_pane_write_pipe(wp,
 		    actor->unread_buf + actor->unread_off,
 		    actor->unread_len - actor->unread_off);
 		actor->unread_off = actor->unread_len = 0;
 	}
+	if (wp->pipe_fd != -1 && wp->pipe_out)
+		window_pane_pipe_tx_arm(wp);
 	pane_actor_frame_free(__atomic_exchange_n(&actor->pending_frame, NULL,
 	    __ATOMIC_ACQ_REL));
 	pane_actor_screen_free_partial(actor->sync_snapshot);
@@ -5102,6 +5209,39 @@ pane_actor_set_pipe_out(struct window_pane *wp, uint32_t gen)
 
 	if (actor != NULL)
 		__atomic_store_n(&actor->pipe_out_gen, gen, __ATOMIC_RELEASE);
+}
+
+void
+pane_actor_pipe_unpark(struct window_pane *wp)
+{
+	struct pane_actor *actor = wp != NULL ? wp->actor : NULL;
+
+	if (actor == NULL ||
+	    !__atomic_load_n(&actor->pipe_parked, __ATOMIC_ACQUIRE))
+		return;
+	if (window_pane_tx_pending(&wp->pipe_tx) >= PANE_SE_LOW_BYTES)
+		return;
+
+	pthread_mutex_lock(&actor->ctrl_mutex);
+	if (__atomic_load_n(&actor->pipe_parked, __ATOMIC_RELAXED) &&
+	    window_pane_tx_pending(&wp->pipe_tx) < PANE_SE_LOW_BYTES) {
+		uint32_t exp = PA_IDLE;
+		int pending_res = __atomic_load_n(&actor->live_resize_pending,
+		    __ATOMIC_ACQUIRE);
+
+		__atomic_store_n(&actor->pipe_parked, 0, __ATOMIC_RELEASE);
+		if ((pending_res ?
+		    !__atomic_load_n(&actor->cancel_resize, __ATOMIC_ACQUIRE) :
+		    (!__atomic_load_n(&actor->se_parked, __ATOMIC_ACQUIRE) &&
+		    !__atomic_load_n(&actor->alt_layout_waiting,
+		    __ATOMIC_ACQUIRE) &&
+		    !__atomic_load_n(&actor->pty_resize_waiting,
+		    __ATOMIC_ACQUIRE))) &&
+		    __atomic_compare_exchange_n(&actor->state, &exp, PA_QUEUED,
+		    0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+			pane_actor_enqueue(actor, pending_res ? 1 : 0);
+	}
+	pthread_mutex_unlock(&actor->ctrl_mutex);
 }
 
 int
@@ -5275,6 +5415,7 @@ pane_actor_pty_resize_flushed(struct window_pane *wp)
 		    __ATOMIC_ACQUIRE) &&
 		    !__atomic_load_n(&actor->alt_layout_waiting,
 		    __ATOMIC_ACQUIRE) &&
+		    !__atomic_load_n(&actor->pipe_parked, __ATOMIC_ACQUIRE) &&
 		    !__atomic_load_n(&actor->se_parked, __ATOMIC_ACQUIRE)) {
 			if (actor->unread_off < actor->unread_len) {
 				uint32_t exp = PA_IDLE;
