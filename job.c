@@ -27,9 +27,13 @@
 #include <string.h>
 #include <unistd.h>
 
-#if defined(HAVE_POSIX_SPAWN_FILE_ACTIONS_ADDCHDIR_NP) && \
-    defined(HAVE_POSIX_SPAWN_FILE_ACTIONS_ADDCLOSEFROM_NP)
+#ifdef HAVE_SPAWN_H
 #include <spawn.h>
+#endif
+
+#if defined(HAVE_POSIX_SPAWN_FILE_ACTIONS_ADDCHDIR_NP) && \
+    (defined(HAVE_POSIX_SPAWN_FILE_ACTIONS_ADDCLOSEFROM_NP) || \
+     defined(POSIX_SPAWN_CLOEXEC_DEFAULT))
 #define JOB_HAVE_SPAWN
 #endif
 
@@ -102,9 +106,15 @@ job_spawn_shell(pid_t *pid, const char *shell, char *argv0, const char *cmd,
 	err = posix_spawnattr_setsigdefault(&attributes, &defaults);
 	if (err == 0)
 		err = posix_spawnattr_setsigmask(&attributes, mask);
-	if (err == 0)
-		err = posix_spawnattr_setflags(&attributes,
-		    POSIX_SPAWN_SETSIGMASK|POSIX_SPAWN_SETSIGDEF);
+	if (err == 0) {
+		short	spawn_flags = POSIX_SPAWN_SETSIGMASK |
+		    POSIX_SPAWN_SETSIGDEF;
+#if !defined(HAVE_POSIX_SPAWN_FILE_ACTIONS_ADDCLOSEFROM_NP) && \
+    defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
+		spawn_flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+#endif
+		err = posix_spawnattr_setflags(&attributes, spawn_flags);
+	}
 	if (err != 0)
 		goto done;
 
@@ -128,9 +138,11 @@ job_spawn_shell(pid_t *pid, const char *shell, char *argv0, const char *cmd,
 		else if (err == 0)
 			err = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO,
 			    _PATH_DEVNULL, O_RDWR, 0);
+#ifdef HAVE_POSIX_SPAWN_FILE_ACTIONS_ADDCLOSEFROM_NP
 		if (err == 0)
 			err = posix_spawn_file_actions_addclosefrom_np(&actions,
 			    STDERR_FILENO + 1);
+#endif
 		if (err == 0) {
 			count = 0;
 			for (entry = environ_first(env); entry != NULL;

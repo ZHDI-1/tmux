@@ -30,20 +30,10 @@
 #include <unistd.h>
 
 #include "tmux.h"
+#include "io256-platform.h"
 #include "pane-actor.h"
+#include "pane-poller.h"
 #include "pane-runtime.h"
-
-#if defined(HAVE_SYS_EPOLL_H) && defined(HAVE_SYS_EVENTFD_H) && \
-    defined(HAVE_EPOLL_CREATE1) && defined(HAVE_EVENTFD)
-#define PANE_ACTOR_EPOLL_BACKEND 1
-#include <sys/epoll.h>
-#include <sys/eventfd.h>
-#ifdef __linux__
-#include <sys/prctl.h>
-#endif
-#else
-#define PANE_ACTOR_EPOLL_BACKEND 0
-#endif
 
 /* Global exported TLS & runtime state (shared with grid/xpool/log/hyperlinks). */
 int			 grid_memory_enabled;
@@ -57,8 +47,6 @@ pane_actors_init_grid_memory(void)
 
 	grid_memory_enabled = (val != NULL && strcmp(val, "1") == 0);
 }
-
-#if PANE_ACTOR_EPOLL_BACKEND
 
 #define PANE_VIS_MAX		16U
 #define PANE_BG_MAX		32U
@@ -271,14 +259,13 @@ struct pane_actor_pool {
 	u_int			 active_panes; /* Main only */
 	u_int			 rr_assign;    /* Main only */
 
-	/* Epoll dispatcher thread. */
-	int			 epoll_fd;
-	int			 epoll_wake_efd;
+	/* Poller dispatcher thread (epoll / kqueue / poll). */
+	struct pane_poller	 poller;
 	pthread_t		 epoll_thread;
 	pthread_mutex_t		 epoll_cmd_mutex;
 	pthread_cond_t		 epoll_cmd_cond;
 	struct epoll_cmd	*epoll_cmd_head, *epoll_cmd_tail;
-	struct pane_actor	*epoll_actors; /* epoll thread private list */
+	struct pane_actor	*epoll_actors; /* poller thread private list */
 	u_int			 active_deadlines; /* atomic */
 
 	/* Visible fast-lane pool (P1 / P2 ONLY). */
@@ -301,8 +288,8 @@ struct pane_actor_pool {
 	u_int			 reflow_running;
 	u_int			 reflow_pending; /* atomic */
 
-	/* Main notification channel (1 shared eventfd + 3 QoS drain buckets). */
-	int			 main_efd;
+	/* Main notification channel (1 shared notify fd + 3 QoS drain buckets). */
+	struct pane_notify	 main_notify;
 	struct event		 main_event;
 	int			 main_event_added;
 	pthread_mutex_t		 main_ready_mutex;
@@ -349,44 +336,6 @@ mono_ms(void)
 	return (mono_ns() / 1000000ULL);
 }
 
-static void
-pane_actor_set_cloexec(int fd)
-{
-	int flags;
-
-	if (fd < 0)
-		return;
-	flags = fcntl(fd, F_GETFD);
-	if (flags != -1 && !(flags & FD_CLOEXEC))
-		(void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
-}
-
-static void
-pane_actor_efd_poke(int efd)
-{
-	uint64_t one = 1;
-	ssize_t n;
-
-	if (efd < 0)
-		return;
-	do
-		n = write(efd, &one, sizeof one);
-	while (n == -1 && errno == EINTR);
-}
-
-static void
-pane_actor_efd_drain(int efd)
-{
-	uint64_t val;
-	ssize_t n;
-
-	if (efd < 0)
-		return;
-	do
-		n = read(efd, &val, sizeof val);
-	while (n == -1 && errno == EINTR);
-}
-
 static int
 pane_actor_spawn_thread(pthread_t *tid, void *(*fn)(void *), void *arg)
 {
@@ -403,7 +352,7 @@ pane_actor_spawn_thread(pthread_t *tid, void *(*fn)(void *), void *arg)
 static void
 pane_actor_wake_epoll(void)
 {
-	pane_actor_efd_poke(pool.epoll_wake_efd);
+	pane_poller_wake(&pool.poller);
 }
 
 static void
@@ -428,19 +377,14 @@ pane_actor_wake_any_bg(void)
 static void
 pane_actor_rearm_epoll(struct pane_actor *actor)
 {
-	struct epoll_event ev;
-
-	if (pool.epoll_fd < 0 || actor->pty_fd < 0 ||
+	if (actor->pty_fd < 0 ||
 	    __atomic_load_n(&actor->eof_seen, __ATOMIC_ACQUIRE) ||
 	    __atomic_load_n(&actor->read_paused, __ATOMIC_ACQUIRE) ||
 	    __atomic_load_n(&actor->se_parked, __ATOMIC_ACQUIRE) ||
 	    __atomic_load_n(&actor->live_resize_pending, __ATOMIC_ACQUIRE) ||
 	    __atomic_load_n(&actor->pty_resize_waiting, __ATOMIC_ACQUIRE))
 		return;
-	memset(&ev, 0, sizeof ev);
-	ev.events = EPOLLIN | EPOLLONESHOT;
-	ev.data.ptr = actor;
-	(void)epoll_ctl(pool.epoll_fd, EPOLL_CTL_MOD, actor->pty_fd, &ev);
+	(void)pane_poller_rearm_oneshot(&pool.poller, actor->pty_fd, actor);
 }
 
 /*
@@ -625,7 +569,7 @@ pane_actor_notify_main(struct pane_actor *actor)
 
 	if (__atomic_exchange_n(&pool.main_notified_efd, 1,
 	    __ATOMIC_ACQ_REL) == 0)
-		pane_actor_efd_poke(pool.main_efd);
+		pane_notify_poke(&pool.main_notify);
 }
 
 /* Free a viewport-only render frame (callable from either Main or Worker). */
@@ -1699,13 +1643,8 @@ pane_vis_worker_main(void *arg)
 	char			 name[16];
 
 	pane_worker_thread = 1;
-#ifdef __linux__
 	snprintf(name, sizeof name, "tmux-v%u", vw->id);
-	prctl(PR_SET_NAME, name, 0, 0, 0);
-#else
-	(void)vw;
-	(void)name;
-#endif
+	io256_set_thread_name(name);
 
 	for (;;) {
 		actor = pane_pool_pop_visible(1);
@@ -1816,12 +1755,8 @@ pane_bg_worker_main(void *arg)
 	char			 name[16];
 
 	pane_worker_thread = 1;
-#ifdef __linux__
 	snprintf(name, sizeof name, "tmux-b%u", bw->id);
-	prctl(PR_SET_NAME, name, 0, 0, 0);
-#else
-	(void)name;
-#endif
+	io256_set_thread_name(name);
 
 	{
 	u_int p3_streak = 0, vis_streak = 0;
@@ -2126,12 +2061,11 @@ pane_bg_worker_main(void *arg)
 	return (NULL);
 }
 
-/* Process pending synchronous ADD/DEL commands inside the epoll thread. */
+/* Process pending synchronous ADD/DEL commands inside the poller thread. */
 static void
 pane_epoll_process_cmds(void)
 {
 	struct epoll_cmd	*cmd;
-	struct epoll_event	 ev;
 	struct pane_actor	**link;
 
 	pthread_mutex_lock(&pool.epoll_cmd_mutex);
@@ -2142,11 +2076,8 @@ pane_epoll_process_cmds(void)
 		pthread_mutex_unlock(&pool.epoll_cmd_mutex);
 
 		if (cmd->type == EPOLL_CMD_ADD) {
-			memset(&ev, 0, sizeof ev);
-			ev.events = 0; /* Armed via rearm_epoll once PA_IDLE. */
-			ev.data.ptr = cmd->actor;
-			if (epoll_ctl(pool.epoll_fd, EPOLL_CTL_ADD,
-			    cmd->actor->pty_fd, &ev) == 0) {
+			if (pane_poller_add_disabled(&pool.poller,
+			    cmd->actor->pty_fd, cmd->actor) == 0) {
 				cmd->actor->bp_deferred = 0;
 				cmd->actor->epoll_next = pool.epoll_actors;
 				pool.epoll_actors = cmd->actor;
@@ -2155,8 +2086,7 @@ pane_epoll_process_cmds(void)
 				cmd->ret = -1;
 			}
 		} else if (cmd->type == EPOLL_CMD_DEL) {
-			(void)epoll_ctl(pool.epoll_fd, EPOLL_CTL_DEL,
-			    cmd->actor->pty_fd, NULL);
+			pane_poller_del(&pool.poller, cmd->actor->pty_fd);
 			cmd->actor->bp_deferred = 0;
 			for (link = &pool.epoll_actors; *link != NULL;
 			    link = &(*link)->epoll_next) {
@@ -2176,16 +2106,14 @@ pane_epoll_process_cmds(void)
 	pthread_mutex_unlock(&pool.epoll_cmd_mutex);
 }
 
-/* Dedicated lightweight epoll dispatcher thread (1 thread total). */
+/* Dedicated lightweight poller dispatcher thread (1 thread total). */
 static void *
 pane_epoll_thread_main(__unused void *arg)
 {
-	struct epoll_event	events[128];
-	int			n, i, timeout_ms, have_bp = 0;
+	void			*ready[128];
+	int			 n, i, timeout_ms, have_bp = 0;
 
-#ifdef __linux__
-	prctl(PR_SET_NAME, "tmux-epoll", 0, 0, 0);
-#endif
+	io256_set_thread_name(pane_poller_thread_name());
 
 	for (;;) {
 		pane_epoll_process_cmds();
@@ -2215,11 +2143,9 @@ pane_epoll_thread_main(__unused void *arg)
 			timeout_ms = 100;
 		else
 			timeout_ms = -1;
-		n = epoll_wait(pool.epoll_fd, events, nitems(events),
+		n = pane_poller_wait(&pool.poller, ready, nitems(ready),
 		    timeout_ms);
 		if (n < 0) {
-			if (errno == EINTR)
-				continue;
 			__atomic_store_n(&pool.epoll_failed, 1,
 			    __ATOMIC_RELEASE);
 			break;
@@ -2228,13 +2154,11 @@ pane_epoll_thread_main(__unused void *arg)
 			break;
 
 		for (i = 0; i < n; i++) {
-			struct pane_actor *actor = events[i].data.ptr;
+			struct pane_actor *actor = ready[i];
 			uint32_t exp = PA_IDLE;
 
-			if (actor == NULL) {
-				pane_actor_efd_drain(pool.epoll_wake_efd);
+			if (actor == NULL)
 				continue;
-			}
 			/* Hard retired-memory watermark backpressure on P3 (no spin!). */
 			if (__atomic_load_n(&actor->qos_tier,
 			    __ATOMIC_RELAXED) >= PANE_QOS_BACKGROUND &&
@@ -2293,7 +2217,7 @@ pane_epoll_thread_main(__unused void *arg)
 
 	if (__atomic_load_n(&pool.epoll_failed, __ATOMIC_ACQUIRE) &&
 	    !__atomic_load_n(&pool.stopping, __ATOMIC_ACQUIRE))
-		pane_actor_efd_poke(pool.main_efd);
+		pane_notify_poke(&pool.main_notify);
 	return (NULL);
 }
 
@@ -2372,7 +2296,6 @@ pane_pool_ensure_bg_workers(u_int want)
 static int
 pane_pool_ensure_started(void)
 {
-	struct epoll_event	ev;
 	u_int			i;
 
 	if (!pool.initialized)
@@ -2381,30 +2304,10 @@ pane_pool_ensure_started(void)
 		return (1);
 
 	pool.stopping = 0;
-	pool.epoll_fd = epoll_create1(EPOLL_CLOEXEC);
-	if (pool.epoll_fd == -1)
+	if (pane_poller_open(&pool.poller) != 0)
 		return (0);
-	pool.epoll_wake_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-	pool.main_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-	if (pool.epoll_wake_efd == -1 || pool.main_efd == -1) {
-		if (pool.epoll_wake_efd != -1)
-			close(pool.epoll_wake_efd);
-		if (pool.main_efd != -1)
-			close(pool.main_efd);
-		close(pool.epoll_fd);
-		pool.epoll_fd = pool.epoll_wake_efd = pool.main_efd = -1;
-		return (0);
-	}
-
-	memset(&ev, 0, sizeof ev);
-	ev.events = EPOLLIN;
-	ev.data.ptr = NULL;
-	if (epoll_ctl(pool.epoll_fd, EPOLL_CTL_ADD, pool.epoll_wake_efd,
-	    &ev) != 0) {
-		close(pool.epoll_wake_efd);
-		close(pool.main_efd);
-		close(pool.epoll_fd);
-		pool.epoll_fd = pool.epoll_wake_efd = pool.main_efd = -1;
+	if (pane_notify_open(&pool.main_notify) != 0) {
+		pane_poller_close(&pool.poller);
 		return (0);
 	}
 
@@ -2416,13 +2319,11 @@ pane_pool_ensure_started(void)
 	for (i = 0; i < PANE_VIS_MAX; i++)
 		pool.vis[i].started = 0;
 
-	event_set(&pool.main_event, pool.main_efd, EV_READ | EV_PERSIST,
-	    pane_actor_main_drain_cb, NULL);
+	event_set(&pool.main_event, pane_notify_read_fd(&pool.main_notify),
+	    EV_READ | EV_PERSIST, pane_actor_main_drain_cb, NULL);
 	if (event_add(&pool.main_event, NULL) != 0) {
-		close(pool.epoll_wake_efd);
-		close(pool.main_efd);
-		close(pool.epoll_fd);
-		pool.epoll_fd = pool.epoll_wake_efd = pool.main_efd = -1;
+		pane_notify_close(&pool.main_notify);
+		pane_poller_close(&pool.poller);
 		return (0);
 	}
 	pool.main_event_added = 1;
@@ -2434,10 +2335,8 @@ pane_pool_ensure_started(void)
 		__atomic_store_n(&pool.epoll_live, 0, __ATOMIC_RELEASE);
 		event_del(&pool.main_event);
 		pool.main_event_added = 0;
-		close(pool.epoll_wake_efd);
-		close(pool.main_efd);
-		close(pool.epoll_fd);
-		pool.epoll_fd = pool.epoll_wake_efd = pool.main_efd = -1;
+		pane_notify_close(&pool.main_notify);
+		pane_poller_close(&pool.poller);
 		return (0);
 	}
 	pool.epoll_started = 1;
@@ -2462,9 +2361,8 @@ pane_actors_init(void)
 	if (pool.initialized)
 		return;
 	memset(&pool, 0, sizeof pool);
-	pool.epoll_fd = -1;
-	pool.epoll_wake_efd = -1;
-	pool.main_efd = -1;
+	pane_poller_init_empty(&pool.poller);
+	pane_notify_init_empty(&pool.main_notify);
 
 	pane_actors_init_grid_memory();
 
@@ -2605,7 +2503,7 @@ pane_actor_eligible_for_pool_buf(struct window_pane *wp,
 		return (0);
 	}
 	if (!grid_worker_eligible(wp->base.grid) ||
-	    wp->base.sel != NULL || log_get_level() != 0)
+	    wp->base.sel != NULL)
 		return (0);
 	if (__atomic_load_n(&wp->actor->eof_seen, __ATOMIC_ACQUIRE) ||
 	    wp->actor->eof_delivered)
@@ -3579,7 +3477,7 @@ pane_actor_main_drain_cb(__unused int fd, __unused short events,
 	int			 tier, more = 0;
 	int			 ran_tier[3] = { 0, 0, 0 };
 
-	pane_actor_efd_drain(pool.main_efd);
+	pane_notify_drain(&pool.main_notify);
 	__atomic_store_n(&pool.main_notified_efd, 0, __ATOMIC_SEQ_CST);
 
 	/*
@@ -3685,7 +3583,7 @@ out:
 	}
 	if (more && __atomic_exchange_n(&pool.main_notified_efd, 1,
 	    __ATOMIC_ACQ_REL) == 0)
-		pane_actor_efd_poke(pool.main_efd);
+		pane_notify_poke(&pool.main_notify);
 }
 
 /*
@@ -3823,7 +3721,7 @@ pane_actor_maybe_promote_visible(struct window_pane *wp, struct evbuffer *buf)
 	    SCREEN_IS_ALTERNATE(&wp->base) || wp->base.sel != NULL ||
 	    (wp->base.mode & MODE_SYNC) || !TAILQ_EMPTY(&wp->modes) ||
 	    __atomic_load_n(&actor->eof_seen, __ATOMIC_ACQUIRE) ||
-	    actor->eof_delivered || log_get_level() != 0)
+	    actor->eof_delivered)
 		return (0);
 	if (buf != wp->input && EVBUFFER_LENGTH(wp->input) != 0)
 		return (0);
@@ -4082,34 +3980,39 @@ pane_actor_set_read(struct window_pane *wp, int on)
 		return;
 	}
 
-	__atomic_store_n(&actor->read_paused, !on, __ATOMIC_RELEASE);
-	st = __atomic_load_n(&actor->state, __ATOMIC_ACQUIRE);
+	{
+		int prev_paused = __atomic_exchange_n(&actor->read_paused, !on,
+		    __ATOMIC_ACQ_REL);
 
-	/* Dynamic pipe-pane or Control Mode attach: switch back to Main. */
-	if (st != PA_MAIN_OWNED && !window_pane_io_direct(wp)) {
-		pane_actor_acquire_main(wp);
-		pane_actor_release_main(wp); /* Flushes unread_buf & enables EV_READ */
-		if (!on && wp->event != NULL)
-			bufferevent_disable(wp->event, EV_READ);
-		return;
-	}
+		st = __atomic_load_n(&actor->state, __ATOMIC_ACQUIRE);
 
-	if (st == PA_MAIN_OWNED) {
-		if (on && pane_actor_eligible_for_pool(wp) &&
-		    pane_actor_handover_to_pool(wp, NULL))
-			return;
-		if (wp->event != NULL) {
-			if (on)
-				bufferevent_enable(wp->event, EV_READ);
-			else
+		/* Dynamic pipe-pane or Control Mode attach: switch back to Main. */
+		if (st != PA_MAIN_OWNED && !window_pane_io_direct(wp)) {
+			pane_actor_acquire_main(wp);
+			pane_actor_release_main(wp); /* Flushes unread_buf & enables EV_READ */
+			if (!on && wp->event != NULL)
 				bufferevent_disable(wp->event, EV_READ);
+			return;
 		}
-		return;
-	}
 
-	if (on && st == PA_IDLE &&
-	    !__atomic_load_n(&actor->se_parked, __ATOMIC_ACQUIRE))
-		pane_actor_rearm_epoll(actor);
+		if (st == PA_MAIN_OWNED) {
+			if (on && pane_actor_eligible_for_pool(wp) &&
+			    pane_actor_handover_to_pool(wp, NULL))
+				return;
+			if (wp->event != NULL) {
+				if (on)
+					bufferevent_enable(wp->event, EV_READ);
+				else
+					bufferevent_disable(wp->event, EV_READ);
+			}
+			return;
+		}
+
+		/* Only rearm on an actual pause -> resume transition (Codex B3). */
+		if (on && prev_paused && st == PA_IDLE &&
+		    !__atomic_load_n(&actor->se_parked, __ATOMIC_ACQUIRE))
+			pane_actor_rearm_epoll(actor);
+	}
 }
 
 int
@@ -4811,18 +4714,8 @@ pane_actor_quiesce_pool(void)
 		event_del(&pool.main_event);
 		pool.main_event_added = 0;
 	}
-	if (pool.epoll_fd >= 0) {
-		close(pool.epoll_fd);
-		pool.epoll_fd = -1;
-	}
-	if (pool.epoll_wake_efd >= 0) {
-		close(pool.epoll_wake_efd);
-		pool.epoll_wake_efd = -1;
-	}
-	if (pool.main_efd >= 0) {
-		close(pool.main_efd);
-		pool.main_efd = -1;
-	}
+	pane_poller_close(&pool.poller);
+	pane_notify_close(&pool.main_notify);
 	__atomic_store_n(&pool.main_notified_efd, 0, __ATOMIC_RELEASE);
 	pool.started = 0;
 }
@@ -4884,9 +4777,8 @@ pane_actor_resume_pane(struct window_pane *wp)
 void
 pane_actor_verify_cloexec(void)
 {
-	pane_actor_set_cloexec(pool.epoll_fd);
-	pane_actor_set_cloexec(pool.epoll_wake_efd);
-	pane_actor_set_cloexec(pool.main_efd);
+	pane_poller_verify_cloexec(&pool.poller);
+	pane_notify_verify_cloexec(&pool.main_notify);
 }
 
 u_int
@@ -4896,171 +4788,3 @@ pane_actor_active_threads(void)
 	    __atomic_load_n(&pool.vis_live, __ATOMIC_ACQUIRE) +
 	    __atomic_load_n(&pool.bg_live, __ATOMIC_ACQUIRE));
 }
-
-#else /* !PANE_ACTOR_EPOLL_BACKEND: portable Main-thread/libevent fallback */
-
-void pane_actors_init(void) { pane_actors_init_grid_memory(); }
-void pane_actors_set_time(__unused time_t t) {}
-int pane_actor_start(__unused struct window_pane *wp) { return (0); }
-void pane_actor_destroy(__unused struct window_pane *wp) {}
-
-void
-pane_actor_set_read(struct window_pane *wp, int on)
-{
-	if (wp != NULL && wp->event != NULL) {
-		if (on)
-			bufferevent_enable(wp->event, EV_READ);
-		else
-			bufferevent_disable(wp->event, EV_READ);
-	}
-}
-
-int pane_actor_finished(__unused struct window_pane *wp) { return (1); }
-void pane_actor_sync_screen(__unused struct window_pane *wp,
-    __unused int need_history) {}
-void pane_actor_acquire_main(__unused struct window_pane *wp) {}
-void pane_actor_release_main(__unused struct window_pane *wp) {}
-void pane_actor_invalidate(__unused struct window_pane *wp) {}
-void pane_actor_invalidate_for_resize(__unused struct window_pane *wp) {}
-void pane_actor_pin_main(__unused struct window_pane *wp) {}
-void pane_actor_unpin_main(__unused struct window_pane *wp) {}
-void pane_actor_refresh_visibility(void) {}
-int pane_actor_maybe_promote_visible(__unused struct window_pane *wp,
-    __unused struct evbuffer *buf) { return (0); }
-void pane_actor_refresh_config(__unused struct window_pane *wp) {}
-void pane_actor_refresh_all_configs(void) {}
-
-u_int
-pane_actor_history_size(const struct window_pane *wp)
-{
-	return (wp != NULL && wp->base.grid != NULL ? wp->base.grid->hsize : 0);
-}
-
-int
-pane_actor_is_alternate(const struct window_pane *wp)
-{
-	return (wp != NULL && SCREEN_IS_ALTERNATE(&wp->base));
-}
-
-int
-pane_actor_screen_mode(const struct window_pane *wp)
-{
-	return (wp != NULL && wp->screen != NULL ? wp->screen->mode : 0);
-}
-
-int
-pane_actor_base_mode(const struct window_pane *wp)
-{
-	return (wp != NULL ? wp->base.mode : 0);
-}
-
-void
-pane_actor_cursor_pos(const struct window_pane *wp, u_int *cx, u_int *cy)
-{
-	if (cx != NULL)
-		*cx = (wp != NULL && wp->screen != NULL) ? wp->screen->cx : 0;
-	if (cy != NULL)
-		*cy = (wp != NULL && wp->screen != NULL) ? wp->screen->cy : 0;
-}
-
-void
-pane_actor_base_cursor_pos(const struct window_pane *wp, u_int *cx, u_int *cy)
-{
-	if (cx != NULL)
-		*cx = wp != NULL ? wp->base.cx : 0;
-	if (cy != NULL)
-		*cy = wp != NULL ? wp->base.cy : 0;
-}
-
-void
-pane_actor_saved_cursor(const struct window_pane *wp, u_int *sx, u_int *sy)
-{
-	if (sx != NULL)
-		*sx = wp != NULL ? wp->base.saved_cx : 0;
-	if (sy != NULL)
-		*sy = wp != NULL ? wp->base.saved_cy : 0;
-}
-
-int
-pane_actor_cursor_style(const struct window_pane *wp)
-{
-	if (wp == NULL)
-		return (0);
-	return (wp->screen != NULL ? wp->screen->cstyle : wp->base.cstyle);
-}
-
-int
-pane_actor_cursor_colour(const struct window_pane *wp)
-{
-	if (wp == NULL)
-		return (-1);
-	return (wp->screen != NULL ? wp->screen->ccolour : wp->base.ccolour);
-}
-
-void
-pane_actor_scroll_region(const struct window_pane *wp, u_int *rupper,
-    u_int *rlower)
-{
-	if (rupper != NULL)
-		*rupper = wp != NULL ? wp->base.rupper : 0;
-	if (rlower != NULL)
-		*rlower = wp != NULL ? wp->base.rlower : 0;
-}
-
-void
-pane_actor_scroll_stats(const struct window_pane *wp, u_int *added,
-    u_int *collected, u_int *generation)
-{
-	if (added != NULL)
-		*added = (wp != NULL && wp->base.grid != NULL) ?
-		    wp->base.grid->scroll_added : 0;
-	if (collected != NULL)
-		*collected = (wp != NULL && wp->base.grid != NULL) ?
-		    wp->base.grid->scroll_collected : 0;
-	if (generation != NULL)
-		*generation = (wp != NULL && wp->base.grid != NULL) ?
-		    (u_int)wp->base.grid->scroll_generation : 0;
-}
-
-int pane_actor_resize(__unused struct window_pane *wp) { return (0); }
-int pane_actor_resize_pending(__unused struct window_pane *wp) { return (0); }
-void pane_actor_pty_resize_flushed(__unused struct window_pane *wp) {}
-int pane_actor_resize_copy(__unused struct window_pane *wp) { return (0); }
-int pane_actor_submit_copy_job(__unused struct pane_actor *actor,
-    __unused struct screen *src, __unused u_int sx, __unused u_int sy,
-    __unused u_int cx, __unused u_int cy, __unused uint64_t token)
-{
-	return (0);
-}
-void pane_actor_apply_copy_job(__unused struct pane_copy_job *job,
-    __unused struct screen *dst, __unused u_int *cx, __unused u_int *cy,
-    __unused u_int *mx, __unused u_int *my) {}
-uint64_t pane_actor_copy_job_token(__unused const struct pane_copy_job *job)
-{
-	return (0);
-}
-void pane_actor_copy_job_free(__unused struct pane_copy_job *job) {}
-int pane_actor_push_se(__unused struct pane_actor *actor,
-    __unused enum pane_side_effect_type type, __unused uint32_t flags,
-    __unused int status, __unused time_t ts, __unused const void *data,
-    __unused size_t len)
-{
-	return (0);
-}
-void pane_actor_get_config(__unused struct pane_actor *actor,
-    struct pane_actor_config *out)
-{
-	memset(out, 0, sizeof *out);
-}
-void pane_actor_note_sync_mode(__unused struct pane_actor *actor,
-    __unused int on) {}
-void pane_actor_quiesce_pane(__unused struct window_pane *wp) {}
-void pane_actor_quiesce_pool(void) {}
-void pane_actor_export_pending(__unused struct window_pane *wp,
-    __unused struct pane_pending_io *out) {}
-void pane_actor_resume_pool(void) {}
-void pane_actor_resume_pane(__unused struct window_pane *wp) {}
-void pane_actor_verify_cloexec(void) {}
-u_int pane_actor_active_threads(void) { return (0); }
-
-#endif /* PANE_ACTOR_EPOLL_BACKEND */

@@ -666,7 +666,13 @@ restart_exec_probe_target(const char *target_path, int checkpoint_fd,
 
 	sigemptyset(&empty);
 	posix_spawnattr_setsigmask(&attr, &empty);
+#if !defined(HAVE_POSIX_SPAWN_FILE_ACTIONS_ADDCLOSEFROM_NP) && \
+    defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
+	posix_spawnattr_setflags(&attr,
+	    POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_CLOEXEC_DEFAULT);
+#else
 	posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
+#endif
 
 	err = posix_spawn_file_actions_adddup2(&actions, checkpoint_fd,
 	    STDIN_FILENO);

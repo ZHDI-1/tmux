@@ -22,11 +22,9 @@
 #include <string.h>
 
 #include <pthread.h>
-#if defined(__linux__)
-#include <sys/mman.h>
-#endif
 
 #include "tmux.h"
+#include "io256-platform.h"
 
 #ifdef HAVE_MALLOC_TRIM
 #include <malloc.h>
@@ -207,12 +205,12 @@ struct xpool_slab {
 	size_t capacity;
 	u_int count, remaining, chunk_slot;
 } __attribute__((aligned(__alignof__(long double))));
-#if defined(__linux__) && defined(MADV_DONTFORK)
+#ifdef IO256_HAVE_DONTFORK_MMAP
 #define XPOOL_THREAD_SLAB_CACHE 16
 #endif
 struct xpool_thread {
 	struct xpool_class classes[XPOOL_NCLASSES];
-#if defined(__linux__) && defined(MADV_DONTFORK)
+#ifdef IO256_HAVE_DONTFORK_MMAP
 	struct xpool_slab *slab_cache[XPOOL_THREAD_SLAB_CACHE];
 	u_int slab_cache_n;
 #endif
@@ -355,7 +353,7 @@ xpool_thread_unref(struct xpool_thread *t)
 		free(t);
 }
 
-#if defined(__linux__) && defined(MADV_DONTFORK)
+#ifdef IO256_HAVE_DONTFORK_MMAP
 #define XPOOL_SLAB_SLOT_BYTES 65536
 #define XPOOL_CHUNK_SLOTS 32
 #define XPOOL_CHUNK_BYTES ((size_t)XPOOL_SLAB_SLOT_BYTES * XPOOL_CHUNK_SLOTS)
@@ -411,11 +409,9 @@ xpool_chunk_alloc_slab(struct xpool_chunk **chunk_out, u_int *slot_out)
 	}
 	if (c == NULL) {
 		pthread_mutex_unlock(&xpool_chunk_mutex);
-		mem = mmap(NULL, XPOOL_CHUNK_BYTES, PROT_READ|PROT_WRITE,
-		    MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
-		if (mem == MAP_FAILED)
+		mem = io256_mmap_dontfork(XPOOL_CHUNK_BYTES);
+		if (mem == NULL)
 			return (NULL);
-		(void)madvise(mem, XPOOL_CHUNK_BYTES, MADV_DONTFORK);
 		c = xcalloc(1, sizeof *c);
 		c->base = mem;
 		c->free_mask = UINT32_MAX;
@@ -466,17 +462,14 @@ xpool_free_slab(struct xpool_slab *s, struct xpool_thread *owner,
     int allow_cache)
 {
 	size_t bytes = xpool_slab_bytes(s);
-#if defined(__linux__) && defined(MADV_DONTFORK)
+#ifdef IO256_HAVE_DONTFORK_MMAP
 	struct xpool_chunk *chunk = s->chunk;
 	u_int slot = s->chunk_slot;
 #endif
 
 	if (grid_memory_enabled)
 		__atomic_sub_fetch(&slab_bytes, bytes, __ATOMIC_RELAXED);
-#ifdef HAVE_MALLOC_TRIM
-	__atomic_add_fetch(&xpool_returned, bytes, __ATOMIC_RELAXED);
-#endif
-#if defined(__linux__) && defined(MADV_DONTFORK)
+#ifdef IO256_HAVE_DONTFORK_MMAP
 	if (chunk != NULL) {
 		XPOOL_UNPOISON(s, XPOOL_SLAB_SLOT_BYTES);
 		if (allow_cache && owner->slab_cache_n < XPOOL_THREAD_SLAB_CACHE) {
@@ -485,11 +478,16 @@ xpool_free_slab(struct xpool_slab *s, struct xpool_thread *owner,
 			owner->slab_cache[owner->slab_cache_n++] = s;
 		} else
 			xpool_chunk_free_slab(chunk, slot);
-	} else
+	} else {
 #else
 	(void)allow_cache;
+	{
+#endif
+#ifdef HAVE_MALLOC_TRIM
+		__atomic_add_fetch(&xpool_returned, bytes, __ATOMIC_RELAXED);
 #endif
 		free(s);
+	}
 	xpool_thread_unref(owner);
 }
 
@@ -607,7 +605,7 @@ xpool_worker_cleanup(void)
 	}
 	pthread_mutex_unlock(&xpool_orphan_mutex);
 
-#if defined(__linux__) && defined(MADV_DONTFORK)
+#ifdef IO256_HAVE_DONTFORK_MMAP
 	while (t->slab_cache_n > 0) {
 		s = t->slab_cache[--t->slab_cache_n];
 		xpool_chunk_free_slab(s->chunk, s->chunk_slot);
@@ -672,7 +670,7 @@ xpool_alloc(size_t size)
 	}
 	if (s == NULL) {
 		size_t slab_total;
-#if defined(__linux__) && defined(MADV_DONTFORK)
+#ifdef IO256_HAVE_DONTFORK_MMAP
 		struct xpool_chunk *chunk = NULL;
 		u_int chunk_slot = 0;
 #endif
@@ -684,7 +682,7 @@ xpool_alloc(size_t size)
 		if (count > 64)
 			count = 64;
 		slab_total = sizeof *s + count * stride;
-#if defined(__linux__) && defined(MADV_DONTFORK)
+#ifdef IO256_HAVE_DONTFORK_MMAP
 		if (slab_total >= 16384 && slab_total <= XPOOL_SLAB_SLOT_BYTES) {
 			if (t->slab_cache_n > 0) {
 				s = t->slab_cache[--t->slab_cache_n];

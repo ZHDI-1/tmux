@@ -412,7 +412,12 @@ utf8_add_to_width_cache(const char *s)
 #ifdef HAVE_UTF8PROC
 		if (utf8proc_mbtowc(&wc, ud[0].data, ud[0].size) <= 0) {
 #else
-		if (mbtowc(&wc, ud[0].data, ud[0].size) <= 0) {
+		mbstate_t	mbs;
+		size_t		mret;
+
+		memset(&mbs, 0, sizeof mbs);
+		mret = mbrtowc(&wc, (const char *)ud[0].data, ud[0].size, &mbs);
+		if (mret == 0 || mret == (size_t)-1 || mret == (size_t)-2) {
 #endif
 			free(ud);
 			free(copy);
@@ -803,17 +808,25 @@ utf8_towc(const struct utf8_data *ud, wchar_t *wc)
 {
 #ifdef HAVE_UTF8PROC
 	switch (utf8proc_mbtowc(wc, ud->data, ud->size)) {
-#else
-	switch (mbtowc(wc, ud->data, ud->size)) {
-#endif
 	case -1:
 		log_debug("UTF-8 %.*s, mbtowc() %d", (int)ud->size, ud->data,
 		    errno);
-		mbtowc(NULL, NULL, MB_CUR_MAX);
 		return (UTF8_ERROR);
 	case 0:
 		return (UTF8_ERROR);
 	}
+#else
+	mbstate_t	mbs;
+	size_t		ret;
+
+	memset(&mbs, 0, sizeof mbs);
+	ret = mbrtowc(wc, (const char *)ud->data, ud->size, &mbs);
+	if (ret == (size_t)-1 || ret == (size_t)-2 || ret == 0) {
+		log_debug("UTF-8 %.*s, mbrtowc() %d", (int)ud->size, ud->data,
+		    errno);
+		return (UTF8_ERROR);
+	}
+#endif
 	log_debug("UTF-8 %.*s is U+%06X", (int)ud->size, ud->data, (u_int)*wc);
 	return (UTF8_DONE);
 }
@@ -888,7 +901,13 @@ utf8_has_whitespace(const struct utf8_data *ud)
 enum utf8_state
 utf8_fromwc(wchar_t wc, struct utf8_data *ud)
 {
-	int	size, width;
+	int	width;
+#ifdef HAVE_UTF8PROC
+	int	size;
+#else
+	mbstate_t mbs;
+	size_t	size;
+#endif
 
 	memset(ud, 0, sizeof *ud);
 
@@ -897,17 +916,19 @@ utf8_fromwc(wchar_t wc, struct utf8_data *ud)
 
 #ifdef HAVE_UTF8PROC
 	size = utf8proc_wctomb(ud->data, wc);
-#else
-	size = wctomb(ud->data, wc);
-#endif
-	if (size < 0) {
+	if (size <= 0) {
 		log_debug("UTF-8 %d, wctomb() %d", wc, errno);
-		wctomb(NULL, 0);
 		return (UTF8_ERROR);
 	}
-	if (size == 0)
+#else
+	memset(&mbs, 0, sizeof mbs);
+	size = wcrtomb((char *)ud->data, wc, &mbs);
+	if (size == (size_t)-1 || size == 0 || size > sizeof ud->data) {
+		log_debug("UTF-8 %d, wcrtomb() %d", wc, errno);
 		return (UTF8_ERROR);
-	ud->size = ud->have = size;
+	}
+#endif
+	ud->size = ud->have = (u_char)size;
 	if (utf8_width(ud, &width) == UTF8_DONE) {
 		ud->width = width;
 		return (UTF8_DONE);
