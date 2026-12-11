@@ -266,6 +266,37 @@ pane_poller_thread_name(void)
 	return ("tmux-poll");
 }
 
+int
+pane_poller_probe(char **cause)
+{
+	struct pane_poller	p;
+	struct pane_notify	n;
+	int			saved;
+
+	pane_poller_init_empty(&p);
+	pane_notify_init_empty(&n);
+	if (pane_poller_open(&p) != 0) {
+		saved = errno;
+		if (cause != NULL)
+			xasprintf(cause, "pane poller open failed: %s",
+			    strerror(saved));
+		errno = saved;
+		return (-1);
+	}
+	if (pane_notify_open(&n) != 0) {
+		saved = errno;
+		pane_poller_close(&p);
+		if (cause != NULL)
+			xasprintf(cause, "pane notify open failed: %s",
+			    strerror(saved));
+		errno = saved;
+		return (-1);
+	}
+	pane_notify_close(&n);
+	pane_poller_close(&p);
+	return (0);
+}
+
 void
 pane_notify_init_empty(struct pane_notify *n)
 {

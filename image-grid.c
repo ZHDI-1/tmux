@@ -1324,8 +1324,12 @@ image_redraw_scroll_region(struct window_pane *wp, u_int rupper, u_int rlower)
 	gd = wp->base.grid;
 	if (rlower >= gd->sy || rupper > rlower)
 		return;
-	sx = gd->sx;
+	sx = gd->sx < wp->sx ? gd->sx : wp->sx;
 	sy = rlower - rupper + 1;
+	if (rupper >= wp->sy)
+		return;
+	if (rupper + sy > wp->sy)
+		sy = wp->sy - rupper;
 	hsize = gd->hsize;
 	if (!image_grid_area_has_images(gd, 0, hsize + rupper, sx, sy))
 		return;
@@ -1355,12 +1359,24 @@ image_grid_apply_scroll(struct grid *gd, u_int rupper, u_int rlower,
 		image_store_prune(gd);
 		return;
 	}
+	/*
+	 * When the scroll distance exceeds half the region height, the middle
+	 * range [rupper + (ry - n), rupper + n) is neither overwritten as a
+	 * destination nor vacated as a source by image_grid_move_lines().
+	 * Clear those ejected rows explicitly before moving surviving rows.
+	 */
+	if (n > ry - n) {
+		u_int y;
+		for (y = rupper + (ry - n); y < rupper + n; y++)
+			image_line_free(image_line_take(gd, gd->hsize + y));
+	}
 	if (scrolled > 0)
 		image_grid_move_lines(gd, gd->hsize + rupper,
 		    gd->hsize + rupper + n, ry - n, 1);
 	else
 		image_grid_move_lines(gd, gd->hsize + rupper + n,
 		    gd->hsize + rupper, ry - n, 1);
+	image_store_prune(gd);
 }
 
 /* Redraw images under changed cells. */

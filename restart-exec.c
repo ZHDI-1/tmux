@@ -38,6 +38,7 @@
 #include <unistd.h>
 
 #include "tmux.h"
+#include "pane-poller.h"
 #include "restart-exec.h"
 #include "restart-format.h"
 #include "restart-staging.h"
@@ -1272,12 +1273,27 @@ restart_exec_check_mode(void)
 	char			*cause = NULL;
 	const char		*nonce = restart_startup_check_nonce;
 	uint32_t		 gen = 0;
+	size_t			 i;
+	int			 has_live_pty = 0;
 
 	st = restart_staging_create();
 	if (restart_format_decode_all(STDIN_FILENO, st, 1, &gen, &cause) != 0 ||
 	    restart_staging_validate(st, NULL, 1, &cause) != 0) {
 		fprintf(stderr, "%s\n",
 		    cause != NULL ? cause : "checkpoint validation failed");
+		free(cause);
+		restart_staging_free(st);
+		return (1);
+	}
+	for (i = 0; i < st->term_count; i++) {
+		if (st->terms[i].is_live) {
+			has_live_pty = 1;
+			break;
+		}
+	}
+	if (has_live_pty && pane_poller_probe(&cause) != 0) {
+		fprintf(stderr, "%s\n",
+		    cause != NULL ? cause : "pane poller probe failed");
 		free(cause);
 		restart_staging_free(st);
 		return (1);

@@ -145,7 +145,7 @@ image_get_total_count_limit(void)
 uint64_t
 image_get_evict_epoch(void)
 {
-	return (__atomic_load_n(&image_evict_epoch, __ATOMIC_ACQUIRE));
+	return (__atomic_load_n(&image_evict_epoch, __ATOMIC_SEQ_CST));
 }
 
 int
@@ -410,7 +410,7 @@ image_create_with_parent(enum image_type type, struct image *parent,
 		pthread_mutex_unlock(&image_mutex);
 		if (evicted) {
 			__atomic_add_fetch(&image_evict_epoch, 1,
-			    __ATOMIC_ACQ_REL);
+			    __ATOMIC_SEQ_CST);
 			pane_actor_notify_image_evict();
 		}
 		return (NULL);
@@ -433,7 +433,7 @@ image_create_with_parent(enum image_type type, struct image *parent,
 	pthread_mutex_unlock(&image_mutex);
 
 	if (evicted) {
-		__atomic_add_fetch(&image_evict_epoch, 1, __ATOMIC_ACQ_REL);
+		__atomic_add_fetch(&image_evict_epoch, 1, __ATOMIC_SEQ_CST);
 		pane_actor_notify_image_evict();
 	}
 	return (im);

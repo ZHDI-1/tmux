@@ -3487,6 +3487,11 @@ window_copy_cmd_refresh_now(struct window_copy_cmd_state *cs)
 	if (!window_copy_do_refresh(wme, follow))
 		return (WINDOW_COPY_CMD_NOTHING);
 	wp->flags &= ~PANE_UNSEENCHANGES;
+#ifdef ENABLE_IMAGES
+	if (data->backing->grid->images != NULL ||
+	    data->screen.grid->images != NULL)
+		data->image_refresh = 1;
+#endif
 
 	return (WINDOW_COPY_CMD_REDRAW);
 }
@@ -6364,6 +6369,28 @@ window_copy_visible_has_images(struct window_copy_mode_data *data)
 	u_int		 hsize = screen_hsize(data->backing);
 
 	return (image_grid_area_has_images(gd, 0, hsize - data->oy, sx, sy));
+}
+
+void
+window_copy_prune_evicted_images(struct window_mode_entry *wme)
+{
+	struct window_copy_mode_data	*data;
+	int				 pruned = 0;
+
+	if (wme == NULL || (wme->mode != &window_copy_mode &&
+	    wme->mode != &window_view_mode))
+		return;
+	data = wme->data;
+	if (data == NULL)
+		return;
+	if (data->backing != NULL && data->backing->grid != NULL &&
+	    image_grid_prune_evicted(data->backing->grid))
+		pruned = 1;
+	if (data->screen.grid != NULL &&
+	    image_grid_prune_evicted(data->screen.grid))
+		pruned = 1;
+	if (pruned && wme->wp != NULL)
+		wme->wp->flags |= PANE_REDRAW;
 }
 #endif
 

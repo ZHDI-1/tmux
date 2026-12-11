@@ -758,13 +758,15 @@ window_pane_update_focus(struct window_pane *wp)
 		}
 		if (!focused && (wp->flags & PANE_FOCUSED)) {
 			log_debug("%s: %%%u focus out", __func__, wp->id);
-			if (pane_actor_base_mode(wp) & MODE_FOCUSON)
+			if (wp->event != NULL &&
+			    (pane_actor_base_mode(wp) & MODE_FOCUSON))
 				bufferevent_write(wp->event, "\033[O", 3);
 			events_fire_pane("pane-focus-out", wp);
 			wp->flags &= ~PANE_FOCUSED;
 		} else if (focused && (~wp->flags & PANE_FOCUSED)) {
 			log_debug("%s: %%%u focus in", __func__, wp->id);
-			if (pane_actor_base_mode(wp) & MODE_FOCUSON)
+			if (wp->event != NULL &&
+			    (pane_actor_base_mode(wp) & MODE_FOCUSON))
 				bufferevent_write(wp->event, "\033[I", 3);
 			events_fire_pane("pane-focus-in", wp);
 			wp->flags |= PANE_FOCUSED;
@@ -1761,12 +1763,18 @@ window_pane_attach_restored_io(struct window_pane *wp)
 		wp->ictx = input_init(wp, &wp->palette);
 }
 
-void
+int
 window_pane_set_event(struct window_pane *wp)
 {
 	if (wp->fd == -1) {
+		/* Empty panes have no PTY: stop any surviving pipe-pane -I reader. */
+		if (wp->pipe_event != NULL) {
+			bufferevent_disable(wp->pipe_event, EV_READ);
+			if (!wp->pipe_out)
+				window_pane_close_pipe(wp);
+		}
 		wp->ictx = input_init(wp, &wp->palette);
-		return;
+		return (0);
 	}
 	setblocking(wp->fd, 0);
 	wp->event = bufferevent_new(wp->fd, NULL, NULL,
@@ -1775,9 +1783,18 @@ window_pane_set_event(struct window_pane *wp)
 		fatalx("out of memory");
 	wp->ictx = input_init(wp, &wp->palette);
 
-	if (!pane_actor_start(wp))
-		fatalx("pane_actor_start failed");
+	if (!pane_actor_start(wp)) {
+		int saved = errno != 0 ? errno : EIO;
+
+		input_free(wp->ictx);
+		wp->ictx = NULL;
+		bufferevent_free(wp->event);
+		wp->event = NULL;
+		errno = saved;
+		return (-1);
+	}
 	bufferevent_enable(wp->event, EV_WRITE);
+	return (0);
 }
 
 void

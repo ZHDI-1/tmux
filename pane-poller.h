@@ -17,9 +17,24 @@
 #include <stddef.h>
 
 #if defined(PANE_POLLER_EPOLL)
+struct pollfd;
+struct pane_poller_ovslot {
+	int		 fd;
+	void		*udata;
+	int		 armed;
+};
+
 struct pane_poller {
-	int		 epoll_fd;
-	int		 wake_efd;
+	int				 epoll_fd;
+	int				 wake_efd;
+	int				 lock_init;
+	pthread_mutex_t			 ov_lock;
+	struct pane_poller_ovslot	*ov_slots;
+	size_t				 ov_count; /* atomic acquire/release */
+	size_t				 ov_cap;
+	struct pollfd			*ov_pfds;
+	void				**ov_udata;
+	size_t				 ov_pcap;
 };
 
 struct pane_notify {
@@ -71,6 +86,7 @@ int		 pane_poller_rearm_oneshot(struct pane_poller *, int, void *);
 void		 pane_poller_wake(struct pane_poller *);
 int		 pane_poller_wait(struct pane_poller *, void **, int, int);
 const char	*pane_poller_thread_name(void);
+int		 pane_poller_probe(char **);
 
 /* Cross-thread coalesced wakeup channel into Main libevent loop. */
 void		 pane_notify_init_empty(struct pane_notify *);

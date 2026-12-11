@@ -214,7 +214,10 @@ cmd_pipe_pane_read_callback(__unused struct bufferevent *bufev, void *data)
 	available = EVBUFFER_LENGTH(evb);
 	log_debug("%%%u pipe read %zu", wp->id, available);
 
-	bufferevent_write(wp->event, EVBUFFER_DATA(evb), available);
+	if (wp->event != NULL)
+		bufferevent_write(wp->event, EVBUFFER_DATA(evb), available);
+	else
+		bufferevent_disable(wp->pipe_event, EV_READ);
 	evbuffer_drain(evb, available);
 
 	if (window_pane_destroy_ready(wp))

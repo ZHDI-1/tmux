@@ -211,6 +211,7 @@ struct pane_actor {
 	struct pane_render_frame	*pending_frame;     /* atomic exchange */
 	struct screen			*sync_snapshot;     /* ctrl_mutex */
 	int				 sync_want_history; /* ctrl_mutex */
+	int				 sync_private;      /* ctrl_mutex */
 	int				 sync_ready;        /* ctrl_mutex */
 	int				 sync_had_pending;  /* ctrl_mutex */
 
@@ -242,6 +243,7 @@ struct epoll_cmd {
 	struct pane_actor	*actor;
 	int			 done;
 	int			 ret;
+	int			 err;
 	struct epoll_cmd	*next;
 };
 
@@ -1060,14 +1062,33 @@ pane_actor_drain_retired_list(struct pane_retired_grid **head,
 	}
 }
 
-/* Build a snapshot while holding exclusive ownership of actor; discards any superseded pending_frame. */
+/*
+ * Build a snapshot while holding exclusive ownership of actor.
+ * When is_private is set (read-only capture-pane), leave pending_frame,
+ * viewport_dirty, and gd->dirty untouched so display state and in-flight
+ * synchronized updates are completely unaffected.
+ */
 static struct screen *
 pane_actor_take_sync_snapshot(struct pane_actor *actor, int want_hist,
-    int *had_pending_out)
+    int is_private, int *had_pending_out)
 {
 	struct pane_render_frame	*old;
 	struct grid			*gd = actor->live_screen.grid;
 	struct screen			*snap;
+
+	if (is_private) {
+		if (had_pending_out != NULL)
+			*had_pending_out = 0;
+		return (pane_actor_build_full_snapshot(actor, want_hist));
+	}
+
+	if (actor->live_screen.mode & MODE_SYNC) {
+		if (had_pending_out != NULL)
+			*had_pending_out = 0;
+		__atomic_store_n(&actor->force_full_frame, 1, __ATOMIC_RELEASE);
+		grid_dirty_mark_full(gd);
+		return (pane_actor_build_full_snapshot(actor, want_hist));
+	}
 
 	old = __atomic_exchange_n(&actor->pending_frame, NULL, __ATOMIC_ACQ_REL);
 	if (had_pending_out != NULL)
@@ -1105,7 +1126,7 @@ pane_actor_service_sync_req(struct pane_actor *actor)
 {
 	uint32_t	preq;
 	struct screen	*snap;
-	int		want_hist, had_pending = 0;
+	int		want_hist, is_private, had_pending = 0;
 
 	preq = __atomic_load_n(&actor->pause_req, __ATOMIC_ACQUIRE);
 	if (!(preq & (PAUSE_SYNC_SNAP | PAUSE_SYNC_VIEWPORT)))
@@ -1116,6 +1137,7 @@ pane_actor_service_sync_req(struct pane_actor *actor)
 	if (preq & (PAUSE_SYNC_SNAP | PAUSE_SYNC_VIEWPORT)) {
 		want_hist = actor->sync_want_history ||
 		    (preq & PAUSE_SYNC_SNAP) != 0;
+		is_private = actor->sync_private;
 		if (want_hist &&
 		    __atomic_load_n(&actor->live_resize_pending,
 		    __ATOMIC_ACQUIRE)) {
@@ -1128,7 +1150,7 @@ pane_actor_service_sync_req(struct pane_actor *actor)
 		pthread_mutex_unlock(&actor->ctrl_mutex);
 
 		snap = pane_actor_take_sync_snapshot(actor, want_hist,
-		    &had_pending);
+		    is_private, &had_pending);
 
 		pthread_mutex_lock(&actor->ctrl_mutex);
 		pane_actor_screen_free_partial(actor->sync_snapshot);
@@ -1566,6 +1588,21 @@ pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 		__atomic_store_n(&actor->state, PA_IDLE, __ATOMIC_SEQ_CST);
 		if (preq & (PAUSE_SYNC_SNAP | PAUSE_SYNC_VIEWPORT))
 			pthread_cond_broadcast(&actor->ctrl_cond);
+#ifdef ENABLE_IMAGES
+		/*
+		 * Dekker recheck after publishing PA_IDLE: if a concurrent
+		 * eviction advanced image_evict_epoch while we were PA_RUNNING,
+		 * self-enqueue so evicted pixel refs are pruned promptly.
+		 */
+		if (__atomic_load_n(&actor->has_images, __ATOMIC_RELAXED) &&
+		    actor->evict_epoch != image_get_evict_epoch()) {
+			uint32_t exp = PA_IDLE;
+
+			if (__atomic_compare_exchange_n(&actor->state, &exp,
+			    PA_QUEUED, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+				pane_actor_enqueue(actor, 0);
+		} else
+#endif
 		pane_actor_rearm_epoll(actor);
 	}
 	pthread_mutex_unlock(&actor->ctrl_mutex);
@@ -2354,7 +2391,9 @@ pane_epoll_process_cmds(void)
 				cmd->actor->epoll_next = pool.epoll_actors;
 				pool.epoll_actors = cmd->actor;
 				cmd->ret = 0;
+				cmd->err = 0;
 			} else {
+				cmd->err = errno;
 				cmd->ret = -1;
 			}
 		} else if (cmd->type == EPOLL_CMD_DEL) {
@@ -2484,6 +2523,7 @@ pane_epoll_thread_main(__unused void *arg)
 		if (pool.epoll_cmd_head == NULL)
 			pool.epoll_cmd_tail = NULL;
 		cmd->ret = -1;
+		cmd->err = EIO;
 		cmd->done = 1;
 	}
 	pthread_cond_broadcast(&pool.epoll_cmd_cond);
@@ -2509,6 +2549,7 @@ pane_epoll_send_cmd(enum epoll_cmd_type type, struct pane_actor *actor)
 	if (!pool.started ||
 	    !__atomic_load_n(&pool.epoll_live, __ATOMIC_ACQUIRE)) {
 		pthread_mutex_unlock(&pool.epoll_cmd_mutex);
+		errno = EIO;
 		return (-1);
 	}
 	if (pool.epoll_cmd_tail != NULL)
@@ -2520,6 +2561,8 @@ pane_epoll_send_cmd(enum epoll_cmd_type type, struct pane_actor *actor)
 	while (!cmd.done)
 		pthread_cond_wait(&pool.epoll_cmd_cond, &pool.epoll_cmd_mutex);
 	pthread_mutex_unlock(&pool.epoll_cmd_mutex);
+	if (cmd.ret != 0)
+		errno = cmd.err != 0 ? cmd.err : EIO;
 	return (cmd.ret);
 }
 
@@ -2571,6 +2614,7 @@ static int
 pane_pool_ensure_started(void)
 {
 	u_int			i;
+	int			rc, saved;
 
 	if (!pool.initialized)
 		pane_actors_init();
@@ -2581,7 +2625,9 @@ pane_pool_ensure_started(void)
 	if (pane_poller_open(&pool.poller) != 0)
 		return (0);
 	if (pane_notify_open(&pool.main_notify) != 0) {
+		saved = errno;
 		pane_poller_close(&pool.poller);
+		errno = saved != 0 ? saved : EIO;
 		return (0);
 	}
 
@@ -2596,21 +2642,24 @@ pane_pool_ensure_started(void)
 	event_set(&pool.main_event, pane_notify_read_fd(&pool.main_notify),
 	    EV_READ | EV_PERSIST, pane_actor_main_drain_cb, NULL);
 	if (event_add(&pool.main_event, NULL) != 0) {
+		saved = errno;
 		pane_notify_close(&pool.main_notify);
 		pane_poller_close(&pool.poller);
+		errno = saved != 0 ? saved : EIO;
 		return (0);
 	}
 	pool.main_event_added = 1;
 
 	__atomic_store_n(&pool.epoll_failed, 0, __ATOMIC_RELEASE);
 	__atomic_store_n(&pool.epoll_live, 1, __ATOMIC_RELEASE);
-	if (pane_actor_spawn_thread(&pool.epoll_thread,
-	    pane_epoll_thread_main, NULL) != 0) {
+	if ((rc = pane_actor_spawn_thread(&pool.epoll_thread,
+	    pane_epoll_thread_main, NULL)) != 0) {
 		__atomic_store_n(&pool.epoll_live, 0, __ATOMIC_RELEASE);
 		event_del(&pool.main_event);
 		pool.main_event_added = 0;
 		pane_notify_close(&pool.main_notify);
 		pane_poller_close(&pool.poller);
+		errno = rc;
 		return (0);
 	}
 	pool.epoll_started = 1;
@@ -2620,6 +2669,7 @@ pane_pool_ensure_started(void)
 	pane_pool_ensure_bg_workers(1);
 	if (__atomic_load_n(&pool.bg_live, __ATOMIC_ACQUIRE) == 0) {
 		pane_actor_quiesce_pool();
+		errno = EAGAIN;
 		return (0);
 	}
 	return (1);
@@ -3022,6 +3072,10 @@ pane_actor_apply_frame(struct window_pane *wp, struct pane_render_frame *f)
 	if (f->incremental) {
 		u_int abs_scroll = (u_int)(f->scrolled > 0 ?
 		    f->scrolled : -f->scrolled);
+		int can_direct = (wp->screen == &wp->base &&
+		    !(wp->flags & PANE_REDRAW) &&
+		    f->sx == wp->sx && f->sy == wp->sy &&
+		    !pane_actor_resize_pending(wp) && wp->prompt == NULL);
 
 		if (gd == NULL || gd->sx != f->sx || gd->sy != f->sy ||
 		    gd->rows != NULL || gd->sized_text != NULL ||
@@ -3045,7 +3099,7 @@ pane_actor_apply_frame(struct window_pane *wp, struct pane_render_frame *f)
 			u_int ry = rl - ru + 1;
 
 #ifdef ENABLE_IMAGES
-			if (wp->screen == &wp->base && gd->images != NULL)
+			if (can_direct && gd->images != NULL)
 				image_redraw_scroll_region(wp, ru, rl);
 #endif
 			if (f->scrolled > 0) {
@@ -3095,9 +3149,14 @@ pane_actor_apply_frame(struct window_pane *wp, struct pane_render_frame *f)
 
 		if (wp->screen == &wp->base && !(wp->flags & PANE_REDRAW) &&
 		    (f->scrolled != 0 || f->ndirty != 0)) {
-			screen_write_redraw_pane_ranges(wp, f->scrolled,
-			    f->scroll_rupper, f->scroll_rlower, f->scroll_bg,
-			    f->dirty_rows, f->ndirty, f->from_sync);
+			if (can_direct) {
+				screen_write_redraw_pane_ranges(wp, f->scrolled,
+				    f->scroll_rupper, f->scroll_rlower,
+				    f->scroll_bg, f->dirty_rows, f->ndirty,
+				    f->from_sync);
+			} else {
+				wp->flags |= PANE_REDRAW;
+			}
 		}
 		if ((hsize_changed && window_pane_scrollbar_visible(wp)) ||
 		    wp->sb_auto_visible)
@@ -3150,6 +3209,8 @@ pane_actor_apply_frame(struct window_pane *wp, struct pane_render_frame *f)
 #ifdef ENABLE_IMAGES
 	gd->images = f->images;
 	f->images = NULL;
+	if (gd->images != NULL)
+		image_grid_prune_evicted(gd);
 #endif
 
 	base->cx = f->cx;
@@ -3503,13 +3564,20 @@ pane_actor_release_main(struct window_pane *wp)
  * snapshot onto the display shell (or leaves wp->base authoritative if it
  * stayed PA_MAIN_OWNED). Never returns a truncated shell or NULL tabs.
  */
-static void
-pane_actor_sync_via_main(struct window_pane *wp, int need_history)
+static struct screen *
+pane_actor_sync_via_main(struct window_pane *wp, int need_history,
+    int is_private)
 {
 	struct pane_actor	*actor = wp->actor;
 	struct screen		*snap = NULL;
 
 	pane_actor_acquire_main(wp);
+	if (is_private) {
+		snap = pane_actor_build_screen_snapshot(&wp->base,
+		    need_history);
+		pane_actor_release_main(wp);
+		return (snap);
+	}
 	if (pane_actor_eligible_for_pool(wp))
 		snap = pane_actor_build_screen_snapshot(&wp->base,
 		    need_history);
@@ -3517,7 +3585,7 @@ pane_actor_sync_via_main(struct window_pane *wp, int need_history)
 	if (snap != NULL) {
 		if (__atomic_load_n(&actor->state, __ATOMIC_ACQUIRE) !=
 		    PA_MAIN_OWNED) {
-			if (need_history)
+			if (need_history || (snap->mode & MODE_SYNC))
 				__atomic_store_n(&actor->force_full_frame, 1,
 				    __ATOMIC_RELEASE);
 			pane_actor_install_snapshot(wp, snap, 0);
@@ -3525,14 +3593,18 @@ pane_actor_sync_via_main(struct window_pane *wp, int need_history)
 			pane_actor_screen_free_partial(snap);
 		}
 	}
+	return (NULL);
 }
 
 /*
  * Fast read-only screen synchronization (for capture-pane, copy-mode entry,
  * window_pane_search, choose-tree preview, or HIDDEN->VISIBLE first frame).
+ * When is_private is set, returns an isolated COW snapshot for the caller to
+ * free via pane_actor_snapshot_free() without modifying wp->base or damage.
  */
-void
-pane_actor_sync_screen(struct window_pane *wp, int need_history)
+static struct screen *
+pane_actor_sync_internal(struct window_pane *wp, int need_history,
+    int is_private)
 {
 	struct pane_actor	*actor = wp != NULL ? wp->actor : NULL;
 	struct screen		*snap = NULL;
@@ -3540,24 +3612,24 @@ pane_actor_sync_screen(struct window_pane *wp, int need_history)
 	int			 had_pending = 0;
 
 	if (actor == NULL)
-		return;
+		return (NULL);
 
 	st = __atomic_load_n(&actor->state, __ATOMIC_ACQUIRE);
 	if (st == PA_MAIN_OWNED || st == PA_QUIESCED)
-		return;
+		return (NULL);
 
 	/* If paused on a barrier or waiting on a pending width resize, flush on Main. */
 	if (st == PA_HANDOFF_MAIN ||
 	    (need_history && (actor->resize_timer_armed ||
 	    (actor->resize_requested && st == PA_IDLE)))) {
-		pane_actor_sync_via_main(wp, need_history);
-		return;
+		return (pane_actor_sync_via_main(wp, need_history, is_private));
 	}
 
 	/* Serialize under ctrl_mutex: fast PA_IDLE snapshot or bounded worker sync. */
 	bit = need_history ? PAUSE_SYNC_SNAP : PAUSE_SYNC_VIEWPORT;
 	pthread_mutex_lock(&actor->ctrl_mutex);
 	actor->sync_want_history = need_history;
+	actor->sync_private = is_private;
 	actor->sync_ready = 0;
 	__atomic_fetch_or(&actor->pause_req, bit, __ATOMIC_SEQ_CST);
 
@@ -3596,8 +3668,8 @@ pane_actor_sync_screen(struct window_pane *wp, int need_history)
 				    __ATOMIC_RELAXED))
 					pane_actor_wake_any_bg();
 				pthread_mutex_unlock(&actor->ctrl_mutex);
-				pane_actor_sync_via_main(wp, need_history);
-				return;
+				return (pane_actor_sync_via_main(wp,
+				    need_history, is_private));
 			}
 			if (__atomic_compare_exchange_n(&actor->state, &exp,
 			    PA_MAIN_OWNED, 0, __ATOMIC_SEQ_CST,
@@ -3614,7 +3686,7 @@ pane_actor_sync_screen(struct window_pane *wp, int need_history)
 					pane_actor_wake_any_bg();
 				pthread_mutex_unlock(&actor->ctrl_mutex);
 				snap = pane_actor_take_sync_snapshot(actor,
-				    need_history, &had_pending);
+				    need_history, is_private, &had_pending);
 				__atomic_store_n(&actor->state, PA_IDLE,
 				    __ATOMIC_SEQ_CST);
 				if (!__atomic_load_n(&actor->se_parked,
@@ -3622,9 +3694,11 @@ pane_actor_sync_screen(struct window_pane *wp, int need_history)
 				    !__atomic_load_n(&actor->live_resize_pending,
 				    __ATOMIC_ACQUIRE))
 					pane_actor_rearm_epoll(actor);
+				if (is_private)
+					return (snap);
 				pane_actor_install_snapshot(wp, snap,
 				    had_pending);
-				return;
+				return (NULL);
 			}
 			continue;
 		}
@@ -3638,8 +3712,8 @@ pane_actor_sync_screen(struct window_pane *wp, int need_history)
 			    __atomic_load_n(&pool.vis_live, __ATOMIC_RELAXED))
 				pane_actor_wake_any_bg();
 			pthread_mutex_unlock(&actor->ctrl_mutex);
-			pane_actor_sync_via_main(wp, need_history);
-			return;
+			return (pane_actor_sync_via_main(wp, need_history,
+			    is_private));
 		}
 		if (!waiting) {
 			__atomic_add_fetch(&pool.acquire_waiters, 1,
@@ -3662,8 +3736,36 @@ pane_actor_sync_screen(struct window_pane *wp, int need_history)
 	}
 	pthread_mutex_unlock(&actor->ctrl_mutex);
 
+	if (is_private)
+		return (snap);
 	if (snap != NULL)
 		pane_actor_install_snapshot(wp, snap, had_pending);
+	return (NULL);
+}
+
+void
+pane_actor_sync_screen(struct window_pane *wp, int need_history)
+{
+	(void)pane_actor_sync_internal(wp, need_history, 0);
+}
+
+struct screen *
+pane_actor_capture_snapshot(struct window_pane *wp, int need_history)
+{
+	return (pane_actor_sync_internal(wp, need_history, 1));
+}
+
+void
+pane_actor_snapshot_free(struct screen *snap)
+{
+	if (snap == NULL)
+		return;
+	if (snap->grid != NULL && snap->grid->hsize >= 4096 && pool.started &&
+	    !__atomic_load_n(&pool.stopping, __ATOMIC_ACQUIRE)) {
+		pane_actor_retire_grid_async(snap->grid);
+		snap->grid = NULL;
+	}
+	pane_actor_screen_free_partial(snap);
 }
 
 /* Process one woken actor inside Main's unified Global Tick Budget drain pass. */
@@ -3802,9 +3904,9 @@ pane_actor_main_process_one(struct pane_actor *actor)
 void
 pane_actor_notify_image_evict(void)
 {
+	__atomic_store_n(&pool.image_evict_pending, 1, __ATOMIC_RELEASE);
 	if (!pool.started)
 		return;
-	__atomic_store_n(&pool.image_evict_pending, 1, __ATOMIC_RELEASE);
 	if (__atomic_exchange_n(&pool.main_notified_efd, 1,
 	    __ATOMIC_ACQ_REL) == 0)
 		pane_notify_poke(&pool.main_notify);
@@ -3814,14 +3916,17 @@ pane_actor_notify_image_evict(void)
 static void
 pane_actor_handle_image_evict(void)
 {
-	struct client		*c;
-	struct window_pane	*wp;
-	struct pane_actor	*a;
+	struct client			*c;
+	struct window_pane		*wp;
+	struct window_mode_entry	*wme;
+	struct pane_actor		*a;
 
 	TAILQ_FOREACH(c, &clients, entry)
 		image_tty_free(&c->tty, 1);
 
 	RB_FOREACH(wp, window_pane_tree, &all_window_panes) {
+		TAILQ_FOREACH(wme, &wp->modes, entry)
+			window_copy_prune_evicted_images(wme);
 		a = wp->actor;
 		if (a == NULL || __atomic_load_n(&a->state,
 		    __ATOMIC_ACQUIRE) == PA_MAIN_OWNED) {
@@ -3845,6 +3950,15 @@ pane_actor_handle_image_evict(void)
 
 	TAILQ_FOREACH(c, &clients, entry)
 		server_redraw_client(c);
+}
+
+/* Drain pending image eviction on Main even when worker pool has not started. */
+void
+pane_actor_poll_image_evict(void)
+{
+	if (__atomic_load_n(&pool.image_evict_pending, __ATOMIC_ACQUIRE) &&
+	    __atomic_exchange_n(&pool.image_evict_pending, 0, __ATOMIC_ACQ_REL))
+		pane_actor_handle_image_evict();
 }
 #endif
 
@@ -4095,8 +4209,15 @@ pane_actor_start(struct window_pane *wp)
 		pane_pool_ensure_vis_workers(1);
 	pane_actor_refresh_config(wp);
 
-	if (pane_actor_eligible_for_pool(wp))
-		return (pane_actor_handover_to_pool(wp));
+	if (pane_actor_eligible_for_pool(wp) &&
+	    pane_actor_handover_to_pool(wp))
+		return (1);
+	{
+		int saved = errno;
+
+		pane_actor_destroy(wp);
+		errno = saved != 0 ? saved : EIO;
+	}
 	return (0);
 }
 
@@ -4251,8 +4372,17 @@ pane_actor_destroy(struct window_pane *wp)
 	if (pool.active_panes > 0)
 		pool.active_panes--;
 
-	while (pane_actor_pop_se(actor, &se))
+	while (pane_actor_pop_se(actor, &se)) {
+		if (se.type == SE_PIPE_DATA && wp->pipe_fd != -1 &&
+		    wp->pipe_out && wp->pipe_event != NULL &&
+		    se.flags == wp->pipe_gen && se.len != 0) {
+			const u_char *pdata = se.payload != NULL ?
+			    se.payload : se.inline_buf;
+
+			bufferevent_write(wp->pipe_event, pdata, se.len);
+		}
 		pane_actor_se_free_fields(&se);
+	}
 	pane_actor_frame_free(__atomic_exchange_n(&actor->pending_frame, NULL,
 	    __ATOMIC_ACQ_REL));
 	pane_actor_screen_free_partial(actor->sync_snapshot);
@@ -4611,6 +4741,10 @@ pane_actor_apply_copy_job(struct pane_copy_job *job, struct screen *dst,
 	dst->grid = job->screen.grid;
 	job->screen.grid = NULL;
 	dst->grid->hlimit = hlimit;
+#ifdef ENABLE_IMAGES
+	if (dst->grid->images != NULL)
+		image_grid_prune_evicted(dst->grid);
+#endif
 	dst->cx = job->screen.cx;
 	dst->cy = job->screen.cy;
 	dst->rupper = job->screen.rupper;

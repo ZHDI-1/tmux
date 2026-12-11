@@ -3004,6 +3004,15 @@ server_client_dispatch_identify(struct client *c, struct imsg *imsg)
 		if (datalen != sizeof flags)
 			return (-1);
 		memcpy(&flags, data, sizeof flags);
+		if (flags & (0x2000 | 0x4000)) {
+			free(c->exit_message);
+			c->exit_message = xstrdup(
+			    "control mode (-C/-CC) has been removed in tmux io256");
+			c->exit_type = CLIENT_EXIT_RETURN;
+			c->retval = 1;
+			c->flags |= CLIENT_EXIT;
+			break;
+		}
 		c->flags |= flags;
 		log_debug("client %p IDENTIFY_FLAGS %#x", c, flags);
 		break;
@@ -3011,6 +3020,15 @@ server_client_dispatch_identify(struct client *c, struct imsg *imsg)
 		if (datalen != sizeof longflags)
 			return (-1);
 		memcpy(&longflags, data, sizeof longflags);
+		if (longflags & (0x2000ULL | 0x4000ULL)) {
+			free(c->exit_message);
+			c->exit_message = xstrdup(
+			    "control mode (-C/-CC) has been removed in tmux io256");
+			c->exit_type = CLIENT_EXIT_RETURN;
+			c->retval = 1;
+			c->flags |= CLIENT_EXIT;
+			break;
+		}
 		c->flags |= longflags;
 		log_debug("client %p IDENTIFY_LONGFLAGS %#llx", c,
 		    (unsigned long long)longflags);
@@ -3137,6 +3155,18 @@ server_client_dispatch_identify(struct client *c, struct imsg *imsg)
 	c->fd = open(c->ttyname, O_RDWR|O_NOCTTY);
 	c->out_fd = dup(c->fd);
 #endif
+
+	if (c->flags & CLIENT_EXIT) {
+		if (c->fd != -1) {
+			close(c->fd);
+			c->fd = -1;
+		}
+		if (c->out_fd != -1) {
+			close(c->out_fd);
+			c->out_fd = -1;
+		}
+		return (0);
+	}
 
 	if (c->fd != -1) {
 		if (tty_init(&c->tty, c) != 0) {

@@ -4073,7 +4073,7 @@ struct window	*window_find_by_id_str(const char *);
 struct window	*window_find_by_id(u_int);
 void		 window_update_activity(struct window *);
 struct window	*window_create(u_int, u_int, u_int, u_int);
-void		 window_pane_set_event(struct window_pane *);
+int		 window_pane_set_event(struct window_pane *);
 void		 window_pane_io_data(struct window_pane *, const u_char *, size_t);
 void		 window_pane_io_eof(struct window_pane *);
 
@@ -4388,6 +4388,9 @@ int		 window_copy_get_current_offset(struct window_pane *, u_int *,
 		     u_int *);
 char		*window_copy_get_hyperlink(struct window_pane *, u_int, u_int);
 void		 window_copy_set_line_numbers(struct window_pane *, int);
+#ifdef ENABLE_IMAGES
+void		 window_copy_prune_evicted_images(struct window_mode_entry *);
+#endif
 
 /* window-customize.c */
 extern const struct window_mode window_customize_mode;

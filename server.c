@@ -529,6 +529,9 @@ server_loop(void)
 	} while (items != 0);
 
 	server_client_loop();
+#ifdef ENABLE_IMAGES
+	pane_actor_poll_image_evict();
+#endif
 	hyperlinks_gc();
 	if (!event_initialized(&server_row_reclaim_timer))
 		evtimer_set(&server_row_reclaim_timer, server_row_reclaim, NULL);

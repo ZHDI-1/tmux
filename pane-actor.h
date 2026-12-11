@@ -120,6 +120,8 @@ int	 pane_actor_finished(struct window_pane *);
 
 /* Ownership & synchronization barriers (Main thread only). */
 void	 pane_actor_sync_screen(struct window_pane *, int);
+struct screen *pane_actor_capture_snapshot(struct window_pane *, int);
+void	 pane_actor_snapshot_free(struct screen *);
 void	 pane_actor_acquire_main(struct window_pane *);
 void	 pane_actor_release_main(struct window_pane *);
 void	 pane_actor_invalidate(struct window_pane *);
@@ -167,6 +169,7 @@ void	 pane_actor_get_config(struct pane_actor *, struct pane_actor_config *);
 void	 pane_actor_note_sync_mode(struct pane_actor *, int);
 #ifdef ENABLE_IMAGES
 void	 pane_actor_notify_image_evict(void);
+void	 pane_actor_poll_image_evict(void);
 void	 input_prune_evicted_images(struct input_ctx *);
 int	 input_has_kitty_images(const struct input_ctx *);
 #endif

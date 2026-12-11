@@ -490,6 +490,8 @@ spawn_pane(struct spawn_context *sc, char **cause)
 			server_client_remove_pane(new_wp);
 			layout_close_pane(new_wp);
 			window_remove_pane(w, new_wp);
+		} else if (new_wp->pipe_event != NULL) {
+			bufferevent_disable(new_wp->pipe_event, EV_READ);
 		}
 		sigprocmask(SIG_SETMASK, &oldset, NULL);
 		environ_free(child);
@@ -590,7 +592,32 @@ complete:
 	window_pane_utmp_add(new_wp);
 
 	sigprocmask(SIG_SETMASK, &oldset, NULL);
-	window_pane_set_event(new_wp);
+	if (window_pane_set_event(new_wp) != 0) {
+		int saved = errno;
+
+		xasprintf(cause, "pane actor registration failed: %s",
+		    strerror(saved));
+		window_pane_utmp_remove(new_wp);
+		if (new_wp->pid > 0) {
+			kill(-new_wp->pid, SIGHUP);
+			kill(new_wp->pid, SIGTERM);
+		}
+		if (new_wp->fd != -1) {
+			close(new_wp->fd);
+			new_wp->fd = -1;
+		}
+		new_wp->pid = -1;
+		new_wp->flags |= PANE_EXITED;
+		if (~sc->flags & SPAWN_RESPAWN) {
+			server_client_remove_pane(new_wp);
+			layout_close_pane(new_wp);
+			window_remove_pane(w, new_wp);
+		} else if (new_wp->pipe_event != NULL) {
+			bufferevent_disable(new_wp->pipe_event, EV_READ);
+		}
+		environ_free(child);
+		return (NULL);
+	}
 	environ_free(child);
 	spawn_fire_pane_created(sc, new_wp);
 

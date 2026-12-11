@@ -148,10 +148,9 @@ cmd_capture_pane_cell(struct screen *s, const struct grid_line *gl,
 }
 
 static char *
-cmd_capture_pane_grid(struct window_pane *wp, size_t *len)
+cmd_capture_pane_grid(struct screen *s, size_t *len)
 {
 	size_t capacity = 1;
-	struct screen		*s = &wp->base;
 	struct grid		*gd = s->grid;
 	const struct grid_line	*gl;
 	struct grid_row_cursor	 reader = { 0 };
@@ -281,7 +280,7 @@ cmd_capture_pane_history(struct args *args, struct cmdq_item *item,
 	struct grid			*gd;
 	const struct grid_line		*gl;
 	struct grid_row_cursor reader = { 0 };
-	struct screen			*s;
+	struct screen			*s, *snap = NULL;
 	struct grid_cell		*gc = NULL;
 	struct window_mode_entry	*wme;
 	int				 n, join_lines, number_lines, flags = 0;
@@ -341,9 +340,9 @@ cmd_capture_pane_history(struct args *args, struct cmdq_item *item,
 		int need_hist = S_dash || (causeS == NULL && nS < 0) ||
 		    (causeE == NULL && nE < 0) || pane_actor_resize_pending(wp);
 
-		pane_actor_sync_screen(wp, need_hist);
-		s = &wp->base;
-		gd = wp->base.grid;
+		snap = pane_actor_capture_snapshot(wp, need_hist);
+		s = snap != NULL ? snap : &wp->base;
+		gd = s->grid;
 	}
 	sx = screen_size_x(s);
 
@@ -461,6 +460,7 @@ cmd_capture_pane_history(struct args *args, struct cmdq_item *item,
 		free(line);
 	}
 	free(links);
+	pane_actor_snapshot_free(snap);
 	if (buf == NULL)
 		buf = xstrdup("");
 	return (buf);
@@ -489,8 +489,11 @@ cmd_capture_pane_exec(struct cmd *self, struct cmdq_item *item)
 
 	len = 0;
 	if (args_has(args, 'R')) {
-		pane_actor_sync_screen(wp, 1);
-		buf = cmd_capture_pane_grid(wp, &len);
+		struct screen *snap = pane_actor_capture_snapshot(wp, 1);
+
+		buf = cmd_capture_pane_grid(snap != NULL ? snap : &wp->base,
+		    &len);
+		pane_actor_snapshot_free(snap);
 	} else if (args_has(args, 'P') && !args_has(args, 'H')) {
 		pane_actor_acquire_main(wp);
 		buf = cmd_capture_pane_pending(args, wp, &len);
