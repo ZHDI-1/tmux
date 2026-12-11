@@ -1920,7 +1920,8 @@ pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 		__atomic_store_n(&actor->state, PA_MAIN_OWNED,
 		    __ATOMIC_SEQ_CST);
 		pthread_cond_broadcast(&actor->ctrl_cond);
-	} else if (hit_alt_wait) {
+	} else if (hit_alt_wait &&
+	    __atomic_load_n(&actor->alt_layout_waiting, __ATOMIC_ACQUIRE)) {
 		if (__atomic_load_n(&actor->live_resize_pending,
 		    __ATOMIC_ACQUIRE))
 			__atomic_store_n(&actor->resize_read_held, 1,
@@ -1984,7 +1985,9 @@ pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 			pane_actor_notify_main(actor);
 		__atomic_store_n(&actor->state, PA_QUEUED, __ATOMIC_SEQ_CST);
 		pane_actor_enqueue(actor, 1);
-	} else if (!hit_eagain &&
+	} else if ((!hit_eagain ||
+	    (actor->unread_off < actor->unread_len &&
+	    !__atomic_load_n(&actor->pty_resize_waiting, __ATOMIC_ACQUIRE))) &&
 	    !__atomic_load_n(&actor->eof_seen, __ATOMIC_ACQUIRE)) {
 		__atomic_store_n(&actor->state, PA_QUEUED, __ATOMIC_SEQ_CST);
 		pane_actor_enqueue(actor, 0);
@@ -3705,24 +3708,38 @@ pane_actor_handle_alt_layout(struct window_pane *wp, struct pane_actor *actor,
 		__atomic_store_n(&actor->alt_layout_waiting, 0,
 		    __ATOMIC_RELEASE);
 		if (__atomic_load_n(&actor->state, __ATOMIC_SEQ_CST) ==
-		    PA_IDLE &&
-		    !__atomic_load_n(&actor->se_parked, __ATOMIC_ACQUIRE) &&
-		    !__atomic_load_n(&actor->pipe_parked, __ATOMIC_ACQUIRE) &&
-		    !__atomic_load_n(&actor->live_resize_pending,
-		    __ATOMIC_ACQUIRE) &&
-		    !__atomic_load_n(&actor->pty_resize_waiting,
-		    __ATOMIC_ACQUIRE)) {
-			if (actor->unread_off < actor->unread_len ||
-			    __atomic_load_n(&actor->force_full_frame,
-			    __ATOMIC_ACQUIRE)) {
-				uint32_t exp = PA_IDLE;
+		    PA_IDLE) {
+			int pending_res = __atomic_load_n(
+			    &actor->live_resize_pending, __ATOMIC_ACQUIRE);
 
-				if (__atomic_compare_exchange_n(&actor->state,
-				    &exp, PA_QUEUED, 0, __ATOMIC_SEQ_CST,
-				    __ATOMIC_RELAXED))
-					pane_actor_enqueue(actor, 0);
-			} else {
-				pane_actor_rearm_epoll(actor);
+			if (pending_res) {
+				if (!__atomic_load_n(&actor->cancel_resize,
+				    __ATOMIC_ACQUIRE)) {
+					uint32_t exp = PA_IDLE;
+
+					if (__atomic_compare_exchange_n(
+					    &actor->state, &exp, PA_QUEUED, 0,
+					    __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+						pane_actor_enqueue(actor, 1);
+				}
+			} else if (!__atomic_load_n(&actor->se_parked,
+			    __ATOMIC_ACQUIRE) &&
+			    !__atomic_load_n(&actor->pipe_parked,
+			    __ATOMIC_ACQUIRE) &&
+			    !__atomic_load_n(&actor->pty_resize_waiting,
+			    __ATOMIC_ACQUIRE)) {
+				if (actor->unread_off < actor->unread_len ||
+				    __atomic_load_n(&actor->force_full_frame,
+				    __ATOMIC_ACQUIRE)) {
+					uint32_t exp = PA_IDLE;
+
+					if (__atomic_compare_exchange_n(
+					    &actor->state, &exp, PA_QUEUED, 0,
+					    __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+						pane_actor_enqueue(actor, 0);
+				} else {
+					pane_actor_rearm_epoll(actor);
+				}
 			}
 		}
 		pthread_mutex_unlock(&actor->ctrl_mutex);
