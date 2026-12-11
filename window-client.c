@@ -345,8 +345,11 @@ window_client_draw(void *modedata, void *itemdata,
 
 	screen_write_cursormove(ctx, cx, cy + at, 0);
 	if (wp != NULL) {
-		pane_actor_sync_screen(wp, 0);
-		screen_write_preview(ctx, &wp->base, sx, sy - 2 - lines);
+		struct screen *snap = pane_actor_capture_snapshot(wp, 0);
+
+		screen_write_preview(ctx, snap != NULL ? snap : &wp->base,
+		    sx, sy - 2 - lines);
+		pane_actor_snapshot_free(snap);
 	}
 
 	if (at != 0)

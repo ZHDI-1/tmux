@@ -201,20 +201,24 @@ static char *
 cmd_capture_pane_pending(struct args *args, struct window_pane *wp,
     size_t *len)
 {
-	size_t capacity = 1;
+	size_t		 capacity = 1;
 	struct evbuffer	*pending;
-	char		*buf, *line, tmp[5];
-	size_t		 linelen;
-	u_int		 i;
+	char		*buf, tmp[5];
+	u_char		*copied = NULL;
+	const u_char	*line;
+	size_t		 linelen = 0, i;
 
-	if (wp->ictx == NULL)
-		return (xstrdup(""));
-	pending = input_pending(wp->ictx);
-	if (pending == NULL)
-		return (xstrdup(""));
-
-	line = EVBUFFER_DATA(pending);
-	linelen = EVBUFFER_LENGTH(pending);
+	if (pane_actor_copy_pending(wp, &copied, &linelen)) {
+		line = copied;
+	} else {
+		if (wp->ictx == NULL)
+			return (xstrdup(""));
+		pending = input_pending(wp->ictx);
+		if (pending == NULL)
+			return (xstrdup(""));
+		line = EVBUFFER_DATA(pending);
+		linelen = EVBUFFER_LENGTH(pending);
+	}
 
 	buf = xstrdup("");
 	if (args_has(args, 'C')) {
@@ -227,8 +231,10 @@ cmd_capture_pane_pending(struct args *args, struct window_pane *wp,
 			buf = cmd_capture_pane_append(buf, len, &capacity, tmp,
 			    strlen(tmp));
 		}
-	} else
-		buf = cmd_capture_pane_append(buf, len, &capacity, line, linelen);
+	} else if (linelen != 0)
+		buf = cmd_capture_pane_append(buf, len, &capacity,
+		    (const char *)line, linelen);
+	free(copied);
 	return (buf);
 }
 
@@ -320,7 +326,20 @@ cmd_capture_pane_history(struct args *args, struct cmdq_item *item,
 	 * reach above the viewport or a resize is pending.
 	 */
 	if (args_has(args, 'a')) {
-		gd = wp->base.saved_grid;
+		int had_alt = 0;
+
+		snap = pane_actor_capture_alt_snapshot(wp, &had_alt);
+		if (snap != NULL) {
+			s = snap;
+			gd = s->grid;
+		} else if (had_alt == -1) {
+			/* Main-owned pane (no active actor). */
+			gd = wp->base.saved_grid;
+			s = &wp->base;
+		} else {
+			gd = NULL;
+			s = &wp->base;
+		}
 		if (gd == NULL) {
 			free(causeS);
 			free(causeE);
@@ -330,7 +349,6 @@ cmd_capture_pane_history(struct args *args, struct cmdq_item *item,
 			}
 			return (xstrdup(""));
 		}
-		s = &wp->base;
 	} else if (args_has(args, 'M') &&
 	    (wme = TAILQ_FIRST(&wp->modes)) != NULL &&
 	    wme->mode->get_screen != NULL) {
@@ -478,11 +496,11 @@ cmd_capture_pane_exec(struct cmd *self, struct cmdq_item *item)
 
 	if (cmd_get_entry(self) == &cmd_clear_history_entry) {
 		window_pane_reset_mode_all(wp);
-		pane_actor_invalidate(wp);
-		grid_clear_history(wp->base.grid);
-		if (args_has(args, 'H'))
-			screen_reset_hyperlinks(wp->screen);
-		pane_actor_release_main(wp);
+		if (!pane_actor_clear_history(wp, args_has(args, 'H'))) {
+			grid_clear_history(wp->base.grid);
+			if (args_has(args, 'H'))
+				screen_reset_hyperlinks(wp->screen);
+		}
 		server_redraw_window(wp->window);
 		return (CMD_RETURN_NORMAL);
 	}
@@ -495,13 +513,7 @@ cmd_capture_pane_exec(struct cmd *self, struct cmdq_item *item)
 		    &len);
 		pane_actor_snapshot_free(snap);
 	} else if (args_has(args, 'P') && !args_has(args, 'H')) {
-		pane_actor_acquire_main(wp);
 		buf = cmd_capture_pane_pending(args, wp, &len);
-		pane_actor_release_main(wp);
-	} else if (args_has(args, 'a')) {
-		pane_actor_acquire_main(wp);
-		buf = cmd_capture_pane_history(args, item, wp, &len);
-		pane_actor_release_main(wp);
 	} else {
 		buf = cmd_capture_pane_history(args, item, wp, &len);
 	}

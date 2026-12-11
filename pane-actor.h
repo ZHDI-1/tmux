@@ -119,16 +119,19 @@ void	 pane_actor_destroy(struct window_pane *);
 void	 pane_actor_set_pipe_out(struct window_pane *, uint32_t);
 int	 pane_actor_finished(struct window_pane *);
 
-/* Ownership & synchronization barriers (Main thread only). */
-void	 pane_actor_sync_screen(struct window_pane *, int);
+/* Read-only snapshots & in-place actor commands (Main thread only). */
 struct screen *pane_actor_capture_snapshot(struct window_pane *, int);
+struct screen *pane_actor_capture_alt_snapshot(struct window_pane *, int *);
 void	 pane_actor_snapshot_free(struct screen *);
-void	 pane_actor_acquire_main(struct window_pane *);
-void	 pane_actor_release_main(struct window_pane *);
-void	 pane_actor_invalidate(struct window_pane *);
-void	 pane_actor_invalidate_for_resize(struct window_pane *);
-void	 pane_actor_pin_main(struct window_pane *);
-void	 pane_actor_unpin_main(struct window_pane *);
+void	 pane_actor_drain_pending_se(struct window_pane *);
+int	 pane_actor_copy_pending(struct window_pane *, u_char **, size_t *);
+int	 pane_actor_clear_history(struct window_pane *, int);
+int	 pane_actor_reset(struct window_pane *);
+int	 pane_actor_trim_history(struct window_pane *);
+int	 pane_actor_set_history_limit(struct window_pane *, u_int, u_int *,
+	     u_int *);
+int	 pane_actor_set_default_cursor(struct window_pane *, int, int, int);
+int	 pane_actor_resize_sync(struct window_pane *, u_int, u_int, u_int);
 
 /* Visibility, options & lock-free telemetry helpers (Main thread only). */
 void	 pane_actor_refresh_visibility(void);
@@ -186,6 +189,7 @@ void	 input_actor_apply_se(struct window_pane *,
 	     const struct pane_side_effect *);
 void	 input_actor_prepare_handover(struct input_ctx *, struct pane_actor *);
 void	 input_actor_restore_main(struct input_ctx *);
+void	 input_actor_reset(struct input_ctx *, struct screen *, int);
 void	 input_actor_check_ground_timeout(struct input_ctx *, uint64_t);
 
 /* Live Upgrade quiescence hooks called by pane-runtime.c (pane-actor-v2). */

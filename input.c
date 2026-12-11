@@ -1638,7 +1638,6 @@ input_parse_buffer(struct window_pane *wp, const u_char *buf, size_t len)
 	if (len == 0)
 		return;
 
-	pane_actor_pin_main(wp);
 	input_pane_activity(wp);
 	/* NULL wp if there is a mode set as don't want to update the tty. */
 	if (TAILQ_EMPTY(&wp->modes))
@@ -1651,7 +1650,6 @@ input_parse_buffer(struct window_pane *wp, const u_char *buf, size_t len)
 	    ictx->state->name, len, (int)len, (const char *)buf);
 	input_parse(ictx, buf, len);
 	screen_write_stop(sctx);
-	pane_actor_unpin_main(wp);
 }
 
 /* Parse given input for screen. */
@@ -1718,6 +1716,27 @@ input_actor_restore_main(struct input_ctx *ictx)
 		tv.tv_usec = (suseconds_t)((rem % 1000) * 1000);
 		event_add(&ictx->ground_timer, &tv);
 	}
+}
+
+void
+input_actor_reset(struct input_ctx *ictx, struct screen *s,
+    int extended_keys_always)
+{
+	struct screen_write_ctx *sctx;
+
+	if (ictx == NULL)
+		return;
+	input_reset_cell(ictx);
+	if (s != NULL) {
+		sctx = &ictx->ctx;
+		screen_write_start_headless(sctx, s);
+		sctx->flags |= SCREEN_WRITE_INPUT;
+		screen_write_reset_ex(sctx, extended_keys_always);
+		screen_write_stop(sctx);
+	}
+	input_clear(ictx);
+	ictx->state = &input_state_ground;
+	ictx->flags = 0;
 }
 
 void

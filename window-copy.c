@@ -477,10 +477,10 @@ window_copy_clone_screen(struct screen *src, struct screen *hint, u_int *cx,
 
 /* The retained history root and small new viewport replace the backing. */
 static int
-window_copy_sync_backing(struct window_mode_entry *wme)
+window_copy_sync_backing(struct window_mode_entry *wme, struct screen *src)
 {
 	struct window_copy_mode_data *data = wme->data;
-	struct screen *src = &wme->swp->base, *dst = data->backing;
+	struct screen *dst = data->backing;
 	struct grid *sg = src->grid, *dg = dst->grid;
 
 	if (data->viewmode || wme->swp != wme->wp ||
@@ -551,11 +551,13 @@ window_copy_init(struct window_mode_entry *wme,
 {
 	struct window_pane		*wp = wme->swp;
 	struct window_copy_mode_data	*data;
-	struct screen			*base = &wp->base;
+	struct screen			*snap, *base;
 	struct screen_write_ctx		 ctx;
 	u_int				 i, cx, cy;
 
 	data = window_copy_common_init(wme);
+	snap = pane_actor_capture_snapshot(wp, 1);
+	base = snap != NULL ? snap : &wp->base;
 	data->backing = window_copy_clone_screen(base, &data->screen, &cx, &cy,
 	    wme->swp != wme->wp);
 
@@ -576,6 +578,7 @@ window_copy_init(struct window_mode_entry *wme,
 		hyperlinks_free(data->screen.hyperlinks);
 		data->screen.hyperlinks = hyperlinks_copy(base->hyperlinks);
 	}
+	pane_actor_snapshot_free(snap);
 	window_copy_update_view(wme);
 	data->screen.cx = window_copy_cursor_offset(wme, data->cx);
 	data->screen.cy = data->cy;
@@ -3359,24 +3362,27 @@ window_copy_do_refresh(struct window_mode_entry *wme, int follow)
 {
 	struct window_pane		*wp = wme->swp;
 	struct window_copy_mode_data	*data = wme->data;
+	struct screen			*snap, *src;
 	u_int				 oy_from_top;
 
 	if (data->resize_token != 0)
 		return (0); /* Retry on the next refresh tick after publication. */
 
-	/* Ensure wp->base has a fresh full-history snapshot (not a viewport shell). */
-	pane_actor_sync_screen(wp, 1);
+	/* Capture isolated full-history COW snapshot without touching wp->base. */
+	snap = pane_actor_capture_snapshot(wp, 1);
+	src = snap != NULL ? snap : &wp->base;
 
 	if (data->oy > screen_hsize(data->backing))
 		data->oy = screen_hsize(data->backing);
 	oy_from_top = screen_hsize(data->backing) - data->oy;
 
-	if (!window_copy_sync_backing(wme)) {
+	if (!window_copy_sync_backing(wme, src)) {
 		screen_free(data->backing);
 		free(data->backing);
-		data->backing = window_copy_clone_screen(&wp->base,
+		data->backing = window_copy_clone_screen(src,
 		    &data->screen, NULL, NULL, wme->swp != wme->wp);
 	}
+	pane_actor_snapshot_free(snap);
 
 	if (follow) {
 		data->cy = screen_size_y(&data->screen) - 1;

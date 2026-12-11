@@ -134,13 +134,13 @@ static void
 window_panes_set_preview(struct window_panes_modedata *data)
 {
 	struct window_pane	*wp = data->wp;
-	struct screen		*src, *dst;
+	struct screen		*snap = NULL, *src, *dst;
 	struct screen_write_ctx	 ctx;
 	u_int			 sx, sy;
 
 	if (wp->screen == &wp->base)
-		pane_actor_sync_screen(wp, 0);
-	src = wp->screen;
+		snap = pane_actor_capture_snapshot(wp, 0);
+	src = snap != NULL ? snap : wp->screen;
 	sx = screen_size_x(src);
 	sy = screen_size_y(src);
 
@@ -152,6 +152,7 @@ window_panes_set_preview(struct window_panes_modedata *data)
 	dst->mode = src->mode;
 	dst->cx = src->cx;
 	dst->cy = src->cy;
+	pane_actor_snapshot_free(snap);
 }
 
 static void
@@ -845,17 +846,25 @@ window_panes_draw_pane(struct window_panes_modedata *data,
 	window_panes_add_area(data, wp, x, y, sx, sy);
 
 	screen_write_cursormove(ctx, x, y, 0);
-	if (data->preview != NULL &&
-	    wp == data->wp &&
-	    sx <= screen_size_x(data->preview) &&
-	    sy <= screen_size_y(data->preview))
-		s = data->preview;
-	else if (s == &wp->base)
-		pane_actor_sync_screen(wp, 0);
-	if (osx <= dsx && osy <= dsy)
-		window_panes_copy_screen(ctx, s, sx, sy);
-	else
-		screen_write_preview(ctx, s, sx, sy);
+	{
+		struct screen *snap = NULL;
+
+		if (data->preview != NULL &&
+		    wp == data->wp &&
+		    sx <= screen_size_x(data->preview) &&
+		    sy <= screen_size_y(data->preview))
+			s = data->preview;
+		else if (s == &wp->base) {
+			snap = pane_actor_capture_snapshot(wp, 0);
+			if (snap != NULL)
+				s = snap;
+		}
+		if (osx <= dsx && osy <= dsy)
+			window_panes_copy_screen(ctx, s, sx, sy);
+		else
+			screen_write_preview(ctx, s, sx, sy);
+		pane_actor_snapshot_free(snap);
+	}
 	window_panes_draw_number(data, ctx, wp, pane, x, y, sx, sy);
 }
 

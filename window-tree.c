@@ -657,8 +657,14 @@ window_tree_draw_session(struct window_tree_modedata *data, struct session *s,
 			width = each - 1;
 
 		screen_write_cursormove(ctx, cx + offset, cy, 0);
-		pane_actor_sync_screen(w->active, 0);
-		screen_write_preview(ctx, &w->active->base, width, sy);
+		{
+			struct screen *snap = pane_actor_capture_snapshot(
+			    w->active, 0);
+
+			screen_write_preview(ctx,
+			    snap != NULL ? snap : &w->active->base, width, sy);
+			pane_actor_snapshot_free(snap);
+		}
 
 		format = options_get_string(oo, "tree-mode-preview-format");
 		if (*format != '\0') {
@@ -806,9 +812,15 @@ window_tree_draw_window(struct window_tree_modedata *data, struct session *s,
 		else
 			width = each - 1;
 
-		pane_actor_sync_screen(wp, 0);
-		screen_write_cursormove(ctx, cx + offset, cy, 0);
-		screen_write_preview(ctx, &wp->base, width, sy);
+		{
+			struct screen *snap = pane_actor_capture_snapshot(wp,
+			    0);
+
+			screen_write_cursormove(ctx, cx + offset, cy, 0);
+			screen_write_preview(ctx,
+			    snap != NULL ? snap : &wp->base, width, sy);
+			pane_actor_snapshot_free(snap);
+		}
 
 		format = options_get_string(oo, "tree-mode-preview-format");
 		if (*format != '\0') {
@@ -937,8 +949,12 @@ window_tree_draw(void *modedata, void *itemdata, struct screen_write_ctx *ctx,
 		break;
 	case WINDOW_TREE_PANE:
 		if (!data->hide_preview_this_pane || wp != data->wp) {
-			pane_actor_sync_screen(wp, 0);
-			screen_write_preview(ctx, &wp->base, sx, sy);
+			struct screen *snap = pane_actor_capture_snapshot(wp,
+			    0);
+
+			screen_write_preview(ctx,
+			    snap != NULL ? snap : &wp->base, sx, sy);
+			pane_actor_snapshot_free(snap);
 		}
 		break;
 	}

@@ -1848,28 +1848,28 @@ window_pane_resize(struct window_pane *wp, u_int sx, u_int sy)
 		TAILQ_INSERT_TAIL(&wp->resize_queue, r, entry);
 	} else {
 		/*
-		 * Invalidate before queuing r so any deferred barrier (e.g.
-		 * CSI ?1049h calling window_pane_clear_resizes) cannot free r.
+		 * Drain pending side effects (such as SE_ALT_LAYOUT) before
+		 * queuing r; if a nested layout resize superseded (sx, sy),
+		 * bail out cleanly.
 		 */
-		pane_actor_invalidate_for_resize(wp);
-		screen_write_stop_sync(wp);
-		if (wp->sx != sx || wp->sy != sy) {
-			/* Superseded by a nested layout resize during barrier replay. */
-			pane_actor_release_main(wp);
+		pane_actor_drain_pending_se(wp);
+		if (wp->sx != sx || wp->sy != sy)
 			return;
-		}
 		r = xmalloc(sizeof *r);
 		r->sx = sx;
 		r->sy = sy;
 		r->osx = osx;
 		r->osy = osy;
 		TAILQ_INSERT_TAIL(&wp->resize_queue, r, entry);
-		screen_resize(&wp->base, sx, sy, wp->base.saved_grid == NULL);
+		if (!pane_actor_resize_sync(wp, sx, sy, osx)) {
+			screen_write_stop_sync(wp);
+			screen_resize(&wp->base, sx, sy,
+			    wp->base.saved_grid == NULL);
 #ifdef ENABLE_IMAGES
-		if (sx > osx)
-			image_grid_resize_width(wp->base.grid, sx);
+			if (sx > osx)
+				image_grid_resize_width(wp->base.grid, sx);
 #endif
-		pane_actor_release_main(wp);
+		}
 	}
 
 	wme = TAILQ_FIRST(&wp->modes);
@@ -1915,12 +1915,12 @@ window_pane_set_mode(struct window_pane *wp, struct window_pane *swp,
 		TAILQ_INSERT_HEAD(&wp->modes, wme, entry);
 	} else {
 		/*
-		 * Synchronize the source pane BEFORE inserting an uninitialized
-		 * copy-mode entry into wp->modes so any replayed colour query
-		 * that evaluates pane formats never observes a NULL backing.
+		 * Drain pending side effects (such as OSC 10 palette updates)
+		 * BEFORE inserting an uninitialized copy-mode entry into
+		 * wp->modes so format evaluation never sees a NULL backing.
 		 */
 		if (mode == &window_copy_mode && swp != NULL)
-			pane_actor_sync_screen(swp, 1);
+			pane_actor_drain_pending_se(swp);
 		wme = xcalloc(1, sizeof *wme);
 		wme->wp = wp;
 		wme->swp = swp;
@@ -2311,14 +2311,12 @@ u_int
 window_pane_search(struct window_pane *wp, const char *term, int regex,
     int ignore)
 {
-	struct screen	*s = &wp->base;
+	struct screen	*snap, *s;
 	regex_t		 r;
 	char		*new = NULL, *line;
-	u_int		 i;
+	u_int		 i, sy;
 	int		 flags = 0, found;
 	size_t		 n;
-
-	pane_actor_sync_screen(wp, 0);
 
 	if (!regex) {
 		if (ignore)
@@ -2331,7 +2329,11 @@ window_pane_search(struct window_pane *wp, const char *term, int regex,
 			return (0);
 	}
 
-	for (i = 0; i < screen_size_y(s); i++) {
+	snap = pane_actor_capture_snapshot(wp, 0);
+	s = snap != NULL ? snap : &wp->base;
+	sy = screen_size_y(s);
+
+	for (i = 0; i < sy; i++) {
 		line = grid_view_string_cells(s->grid, 0, i, screen_size_x(s));
 		for (n = strlen(line); n > 0; n--) {
 			if (!isspace((u_char)line[n - 1]))
@@ -2351,8 +2353,9 @@ window_pane_search(struct window_pane *wp, const char *term, int regex,
 		free(new);
 	else
 		regfree(&r);
+	pane_actor_snapshot_free(snap);
 
-	if (i == screen_size_y(s))
+	if (i == sy)
 		return (0);
 	return (i + 1);
 }
@@ -2795,9 +2798,12 @@ window_pane_default_cursor(struct window_pane *wp)
 			    wp->base.default_cstyle == tmp.default_cstyle &&
 			    wp->base.default_mode == tmp.default_mode)
 				return;
-			pane_actor_acquire_main(wp);
-			screen_set_default_cursor(&wp->base, wp->options);
-			pane_actor_release_main(wp);
+			wp->base.default_ccolour = tmp.default_ccolour;
+			wp->base.default_cstyle = tmp.default_cstyle;
+			wp->base.default_mode = tmp.default_mode;
+			(void)pane_actor_set_default_cursor(wp,
+			    tmp.default_ccolour, (int)tmp.default_cstyle,
+			    tmp.default_mode);
 		} else {
 			screen_set_default_cursor(s, wp->options);
 		}
