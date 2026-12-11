@@ -32,7 +32,6 @@
 
 static void	server_client_free(int, short, void *);
 static void	server_client_check_pane_resize(struct window_pane *);
-static void	server_client_check_pane_buffer(struct window_pane *);
 static void	server_client_check_window_resize(struct window *);
 static key_code	server_client_check_mouse(struct client *, struct key_event *);
 static void	server_client_repeat_timer(int, short, void *);
@@ -259,9 +258,6 @@ server_client_open(struct client *c, char **cause)
 {
 	const char	*ttynam = _PATH_TTY;
 
-	if (c->flags & CLIENT_CONTROL)
-		return (0);
-
 	if (strcmp(c->ttyname, ttynam) == 0||
 	    ((isatty(STDIN_FILENO) &&
 	    (ttynam = ttyname(STDIN_FILENO)) != NULL &&
@@ -394,8 +390,6 @@ server_client_size_changed(struct client *c, u_int sx, u_int sy)
 {
 	u_int	old_sx = c->tty.sx, old_sy = c->tty.sy;
 
-	if (c->flags & CLIENT_CONTROL)
-		return;
 	if (sx == 0 || sy == 0 || (sx == old_sx && sy == old_sy))
 		return;
 
@@ -485,8 +479,7 @@ server_client_lost(struct client *c)
 			server_client_attached_lost(c);
 			events_fire_client("client-detached", c);
 		}
-		if (c->name != NULL &&
-		    (c->flags & (CLIENT_CONTROL|CLIENT_TERMINAL)))
+		if (c->name != NULL && (c->flags & CLIENT_TERMINAL))
 			events_fire_client("client-closed", c);
 	} else if (c->session != NULL && c->session->attached > 0) {
 		c->session->attached--;
@@ -495,8 +488,6 @@ server_client_lost(struct client *c)
 	c->session = NULL;
 	c->last_session = NULL;
 
-	if (c->flags & CLIENT_CONTROL)
-		control_stop(c);
 	if (c->flags & CLIENT_TERMINAL)
 		tty_free(&c->tty);
 	free(c->ttyname);
@@ -589,7 +580,7 @@ server_client_suspend(struct client *c)
 {
 	struct session	*s = c->session;
 
-	if (s == NULL || (c->flags & (CLIENT_UNATTACHEDFLAGS|CLIENT_CONTROL)))
+	if (s == NULL || (c->flags & CLIENT_UNATTACHEDFLAGS))
 		return;
 
 	tty_stop_tty(&c->tty);
@@ -2067,10 +2058,8 @@ server_client_loop(void)
 	 */
 	RB_FOREACH(w, windows, &windows) {
 		TAILQ_FOREACH(wp, &w->panes, entry) {
-			if (wp->fd != -1) {
+			if (wp->fd != -1)
 				server_client_check_pane_resize(wp);
-				server_client_check_pane_buffer(wp);
-			}
 			wp->flags &= ~(PANE_REDRAW|PANE_REDRAWSCROLLBAR|
 			    PANE_ACTIVITY);
 		}
@@ -2178,92 +2167,6 @@ server_client_check_pane_resize(struct window_pane *wp)
 	evtimer_add(&wp->resize_timer, &tv);
 }
 
-/* Check pane buffer size. */
-static void
-server_client_check_pane_buffer(struct window_pane *wp)
-{
-	struct evbuffer			*evb = wp->input;
-	size_t				 minimum;
-	struct client			*c;
-	struct window_pane_offset	*wpo;
-	int				 off = 1, flag;
-	u_int				 attached_clients = 0;
-	size_t				 new_size;
-
-	/*
-	 * Work out the minimum used size. This is the most that can be removed
-	 * from the buffer.
-	 */
-	minimum = wp->offset.used;
-	if (wp->pipe_fd != -1 && wp->pipe_offset.used < minimum)
-		minimum = wp->pipe_offset.used;
-	TAILQ_FOREACH(c, &clients, entry) {
-		if (c->session == NULL)
-			continue;
-		attached_clients++;
-
-		if (~c->flags & CLIENT_CONTROL) {
-			off = 0;
-			continue;
-		}
-		wpo = control_pane_offset(c, wp, &flag);
-		if (wpo == NULL) {
-			if (!flag)
-				off = 0;
-			continue;
-		}
-		if (!flag)
-			off = 0;
-
-		window_pane_get_new_data(wp, wpo, &new_size);
-		log_debug("%s: %s has %zu bytes used and %zu left for %%%u",
-		    __func__, c->name, wpo->used - wp->base_offset, new_size,
-		    wp->id);
-		if (wpo->used < minimum)
-			minimum = wpo->used;
-	}
-	if (attached_clients == 0)
-		off = 0;
-	minimum -= wp->base_offset;
-	if (minimum == 0)
-		goto out;
-
-	/* Drain the buffer. */
-	log_debug("%s: %%%u has %zu minimum (of %zu) bytes used", __func__,
-	    wp->id, minimum, EVBUFFER_LENGTH(evb));
-	evbuffer_drain(evb, minimum);
-
-	/*
-	 * Adjust the base offset. If it would roll over, all the offsets into
-	 * the buffer need to be adjusted.
-	 */
-	if (wp->base_offset > SIZE_MAX - minimum) {
-		log_debug("%s: %%%u base offset has wrapped", __func__, wp->id);
-		wp->offset.used -= wp->base_offset;
-		if (wp->pipe_fd != -1)
-			wp->pipe_offset.used -= wp->base_offset;
-		TAILQ_FOREACH(c, &clients, entry) {
-			if (c->session == NULL || (~c->flags & CLIENT_CONTROL))
-				continue;
-			wpo = control_pane_offset(c, wp, &flag);
-			if (wpo != NULL && !flag)
-				wpo->used -= wp->base_offset;
-		}
-		wp->base_offset = minimum;
-	} else
-		wp->base_offset += minimum;
-
-out:
-	/*
-	 * If there is data remaining, and there are no clients able to consume
-	 * it, do not read any more. This is true when there are attached
-	 * clients, all of which are control clients which are not able to
-	 * accept any more data.
-	 */
-	log_debug("%s: pane %%%u is %s", __func__, wp->id, off ? "off" : "on");
-	pane_actor_set_read(wp, !off);
-}
-
 /* Move cursor for pane prompt. */
 static int
 server_client_prompt_cursor(struct client *c, struct window_pane *wp, int *mode,
@@ -2324,7 +2227,7 @@ server_client_reset_state(struct client *c)
 	u_int			 sb_w;
 	struct visible_ranges	*r;
 
-	if ((c->flags & (CLIENT_CONTROL|CLIENT_SUSPENDED)) ||
+	if ((c->flags & CLIENT_SUSPENDED) ||
 	    (tty->flags & TTY_BLOCK))
 		return;
 
@@ -2541,17 +2444,6 @@ server_client_check_exit(struct client *c, int force)
 	if (~c->flags & CLIENT_EXIT)
 		return;
 
-	if ((c->flags & CLIENT_CONTROL) && c->control_state != NULL) {
-		if (force)
-			control_discard_all(c);
-		else {
-			control_discard(c);
-			if (!control_all_done(c)) {
-				server_client_start_exit_timer(c);
-				return;
-			}
-		}
-	}
 	if (!force) {
 		RB_FOREACH(cf, client_files, &c->files) {
 			if (EVBUFFER_LENGTH(cf->buffer) != 0) {
@@ -2633,7 +2525,7 @@ server_client_check_modes(struct client *c)
 	struct window_pane		*wp;
 	struct window_mode_entry	*wme;
 
-	if (c->flags & (CLIENT_CONTROL|CLIENT_SUSPENDED))
+	if (c->flags & CLIENT_SUSPENDED)
 		return;
 	if (~c->flags & CLIENT_REDRAWSTATUS)
 		return;
@@ -2677,7 +2569,7 @@ server_client_check_redraw(struct client *c)
 	static struct event	 ev;
 	size_t			 n;
 
-	if (c->flags & (CLIENT_CONTROL|CLIENT_SUSPENDED))
+	if (c->flags & CLIENT_SUSPENDED)
 		return;
 	if (c->flags & CLIENT_ALLREDRAWFLAGS) {
 		log_debug("%s: redraw%s%s%s%s", c->name,
@@ -2928,7 +2820,7 @@ server_client_dispatch(struct imsg *imsg, void *arg)
 		if (datalen != 0)
 			goto bad;
 
-		if ((c->flags & CLIENT_CONTROL) || (~c->tty.flags & TTY_OPENED))
+		if (~c->tty.flags & TTY_OPENED)
 			break;
 		server_client_update_latest(c);
 		old_sx = c->tty.sx;
@@ -3033,11 +2925,8 @@ server_client_command_done(struct cmdq_item *item, __unused void *data)
 
 	if (~c->flags & CLIENT_ATTACHED)
 		c->flags |= CLIENT_EXIT;
-	else if (~c->flags & CLIENT_EXIT) {
-		if (c->flags & CLIENT_CONTROL)
-			control_ready(c);
+	else if (~c->flags & CLIENT_EXIT)
 		tty_send_requests(&c->tty);
-	}
 	return (CMD_RETURN_NORMAL);
 }
 
@@ -3274,9 +3163,7 @@ server_client_dispatch_identify(struct client *c, struct imsg *imsg)
 	c->out_fd = dup(c->fd);
 #endif
 
-	if (c->flags & CLIENT_CONTROL)
-		control_start(c);
-	else if (c->fd != -1) {
+	if (c->fd != -1) {
 		if (tty_init(&c->tty, c) != 0) {
 			close(c->fd);
 			c->fd = -1;
@@ -3288,7 +3175,7 @@ server_client_dispatch_identify(struct client *c, struct imsg *imsg)
 			close(c->out_fd);
 		c->out_fd = -1;
 	}
-	if (c->flags & (CLIENT_CONTROL|CLIENT_TERMINAL))
+	if (c->flags & CLIENT_TERMINAL)
 		events_fire_client("client-created", c);
 
 	/* If pasting has taken too long, turn it off. */
@@ -3345,32 +3232,6 @@ server_client_get_cwd(struct client *c, struct session *s)
 	return ("/");
 }
 
-/* Get control client flags. */
-static uint64_t
-server_client_control_flags(struct client *c, const char *next)
-{
-	u_int	pause_age;
-	int	n;
-
-	if (strcmp(next, "pause-after") == 0) {
-		c->pause_age = 0;
-		return (CLIENT_CONTROL_PAUSEAFTER);
-	}
-	if (sscanf(next, "pause-after=%u%n", &pause_age, &n) == 1 &&
-	    next[n] == '\0' &&
-	    pause_age <= UINT_MAX / 1000) {
-		c->pause_age = pause_age * 1000;
-		return (CLIENT_CONTROL_PAUSEAFTER);
-	}
-	if (strcmp(next, "no-output") == 0)
-		return (CLIENT_CONTROL_NOOUTPUT);
-	if (strcmp(next, "wait-exit") == 0)
-		return (CLIENT_CONTROL_WAITEXIT);
-	if (strcmp(next, "new-layouts") == 0)
-		return (CLIENT_CONTROL_NEWLAYOUTS);
-	return (0);
-}
-
 /* Set client flags. */
 void
 server_client_set_flags(struct client *c, const char *flags)
@@ -3385,10 +3246,7 @@ server_client_set_flags(struct client *c, const char *flags)
 		if (not)
 			next++;
 
-		if (c->flags & CLIENT_CONTROL)
-			flag = server_client_control_flags(c, next);
-		else
-			flag = 0;
+		flag = 0;
 		if (strcmp(next, "read-only") == 0)
 			flag = CLIENT_READONLY;
 		else if (strcmp(next, "ignore-size") == 0)
@@ -3405,8 +3263,6 @@ server_client_set_flags(struct client *c, const char *flags)
 			c->flags &= ~flag;
 		} else
 			c->flags |= flag;
-		if (flag == CLIENT_CONTROL_NOOUTPUT)
-			control_reset_offsets(c);
 	}
 	free(copy);
 	proc_send(c->peer, MSG_FLAGS, -1, &c->flags, sizeof c->flags);
@@ -3417,30 +3273,16 @@ const char *
 server_client_get_flags(struct client *c)
 {
 	static char	s[256];
-	char		tmp[32];
 
 	*s = '\0';
 	if (c->flags & CLIENT_ATTACHED)
 		strlcat(s, "attached,", sizeof s);
 	if (c->flags & CLIENT_FOCUSED)
 		strlcat(s, "focused,", sizeof s);
-	if (c->flags & CLIENT_CONTROL)
-		strlcat(s, "control-mode,", sizeof s);
 	if (c->flags & CLIENT_IGNORESIZE)
 		strlcat(s, "ignore-size,", sizeof s);
 	if (c->flags & CLIENT_NO_DETACH_ON_DESTROY)
 		strlcat(s, "no-detach-on-destroy,", sizeof s);
-	if (c->flags & CLIENT_CONTROL_NOOUTPUT)
-		strlcat(s, "no-output,", sizeof s);
-	if (c->flags & CLIENT_CONTROL_WAITEXIT)
-		strlcat(s, "wait-exit,", sizeof s);
-	if (c->flags & CLIENT_CONTROL_NEWLAYOUTS)
-		strlcat(s, "new-layouts,", sizeof s);
-	if (c->flags & CLIENT_CONTROL_PAUSEAFTER) {
-		xsnprintf(tmp, sizeof tmp, "pause-after=%u,",
-		    c->pause_age / 1000);
-		strlcat(s, tmp, sizeof s);
-	}
 	if (c->flags & CLIENT_READONLY)
 		strlcat(s, "read-only,", sizeof s);
 	if (c->flags & CLIENT_SUSPENDED)
@@ -3494,20 +3336,13 @@ server_client_print(struct client *c, int parse, struct evbuffer *evb)
 	if (c == NULL)
 		goto out;
 
-	if (c->session == NULL || (c->flags & CLIENT_CONTROL)) {
+	if (c->session == NULL) {
 		if (~c->flags & CLIENT_UTF8) {
 			sanitized = utf8_sanitize(msg);
-			if (c->flags & CLIENT_CONTROL)
-				control_write(c, "%s", sanitized);
-			else
-				file_print(c, "%s\n", sanitized);
+			file_print(c, "%s\n", sanitized);
 			free(sanitized);
-		} else {
-			if (c->flags & CLIENT_CONTROL)
-				control_write(c, "%s", msg);
-			else
-				file_print(c, "%s\n", msg);
-		}
+		} else
+			file_print(c, "%s\n", msg);
 		goto out;
 	}
 

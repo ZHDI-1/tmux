@@ -1490,8 +1490,6 @@ restart_staging_publish(struct restart_staging *st,
 				wp->active_border_gc_set = 1;
 				wp->active_border_gc = sp->active_border_gc;
 			}
-			wp->control_bg = sp->control_bg;
-			wp->control_fg = sp->control_fg;
 			free(wp->searchstr);
 			wp->searchstr = sp->searchstr != NULL ?
 			    xstrdup(sp->searchstr) : NULL;

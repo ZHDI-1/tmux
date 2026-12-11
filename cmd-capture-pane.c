@@ -510,17 +510,13 @@ cmd_capture_pane_exec(struct cmd *self, struct cmdq_item *item)
 	if (args_has(args, 'p')) {
 		if (len > 0 && buf[len - 1] == '\n')
 			len--;
-		if (c != NULL && (c->flags & CLIENT_CONTROL))
-			control_write(c, "%.*s", (int)len, buf);
-		else {
-			if (!file_can_print(c)) {
-				cmdq_error(item, "can't write to client");
-				free(buf);
-				return (CMD_RETURN_ERROR);
-			}
-			file_print_buffer(c, buf, len);
-			file_print(c, "\n");
+		if (!file_can_print(c)) {
+			cmdq_error(item, "can't write to client");
+			free(buf);
+			return (CMD_RETURN_ERROR);
 		}
+		file_print_buffer(c, buf, len);
+		file_print(c, "\n");
 		free(buf);
 	} else {
 		bufname = NULL;

@@ -134,7 +134,7 @@ struct pane_actor {
 	uint32_t			 state;         /* enum pane_actor_state */
 	uint32_t			 qos_tier;      /* enum pane_qos_tier */
 	uint32_t			 pause_req;
-	uint32_t			 read_paused;
+	uint32_t			 pipe_out_gen;  /* 0=off, >0=active pipe-pane -O gen */
 	uint32_t			 main_notified;
 	int				 cancel_resize;
 	int				 has_unread;    /* atomic */
@@ -379,7 +379,6 @@ pane_actor_rearm_epoll(struct pane_actor *actor)
 {
 	if (actor->pty_fd < 0 ||
 	    __atomic_load_n(&actor->eof_seen, __ATOMIC_ACQUIRE) ||
-	    __atomic_load_n(&actor->read_paused, __ATOMIC_ACQUIRE) ||
 	    __atomic_load_n(&actor->se_parked, __ATOMIC_ACQUIRE) ||
 	    __atomic_load_n(&actor->live_resize_pending, __ATOMIC_ACQUIRE) ||
 	    __atomic_load_n(&actor->pty_resize_waiting, __ATOMIC_ACQUIRE))
@@ -1072,8 +1071,7 @@ pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 			buf = actor->unread_buf + actor->unread_off;
 			len = actor->unread_len - actor->unread_off;
 			from_unread = 1;
-		} else if (__atomic_load_n(&actor->eof_seen, __ATOMIC_ACQUIRE) ||
-		    __atomic_load_n(&actor->read_paused, __ATOMIC_ACQUIRE)) {
+		} else if (__atomic_load_n(&actor->eof_seen, __ATOMIC_ACQUIRE)) {
 			hit_eagain = 1;
 			break;
 		} else {
@@ -1146,8 +1144,15 @@ pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 		used = input_actor_parse(actor->ictx, actor,
 		    &actor->live_screen, buf, len, scroll_on_clear);
 		total_bytes += used;
-		if (used != 0)
+		if (used != 0) {
+			uint32_t pgen = __atomic_load_n(&actor->pipe_out_gen,
+			    __ATOMIC_ACQUIRE);
+
 			actor->viewport_dirty = 1;
+			if (pgen != 0 && pane_actor_push_se(actor, SE_PIPE_DATA,
+			    pgen, 0, pane_worker_time, buf, used))
+				se_full = 1;
+		}
 
 		if (from_unread) {
 			actor->unread_off += used;
@@ -1164,7 +1169,7 @@ pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 			hit_barrier = 1;
 			break;
 		}
-		if (input_actor_did_yield(actor->ictx) || used < len) {
+		if (se_full || input_actor_did_yield(actor->ictx) || used < len) {
 			/* se_ring watermark hit: pause briefly for Main to drain. */
 			se_full = 1;
 			break;
@@ -1239,7 +1244,6 @@ pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 		    0, pane_worker_time, NULL, 0);
 	if (!hit_barrier && !se_full && !vis_demote && !hit_eagain &&
 	    !__atomic_load_n(&actor->eof_seen, __ATOMIC_ACQUIRE) &&
-	    !__atomic_load_n(&actor->read_paused, __ATOMIC_ACQUIRE) &&
 	    tier >= PANE_QOS_BACKGROUND &&
 	    grid_rows_retired_count() >= PANE_RETIRED_HARD) {
 		while (grid_rows_reclaim(256))
@@ -1300,8 +1304,7 @@ pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 		__atomic_store_n(&actor->state, PA_QUEUED, __ATOMIC_SEQ_CST);
 		pane_actor_enqueue(actor, 1);
 	} else if (!hit_eagain &&
-	    !__atomic_load_n(&actor->eof_seen, __ATOMIC_ACQUIRE) &&
-	    !__atomic_load_n(&actor->read_paused, __ATOMIC_ACQUIRE)) {
+	    !__atomic_load_n(&actor->eof_seen, __ATOMIC_ACQUIRE)) {
 		__atomic_store_n(&actor->state, PA_QUEUED, __ATOMIC_SEQ_CST);
 		pane_actor_enqueue(actor, 0);
 	} else {
@@ -2465,7 +2468,7 @@ pane_actor_compute_tier(struct window_pane *wp)
 		return (PANE_QOS_BACKGROUND);
 	TAILQ_FOREACH(c, &clients, entry) {
 		if (c->session == NULL || c->session->curw == NULL ||
-		    (c->flags & (CLIENT_UNATTACHEDFLAGS|CLIENT_CONTROL)))
+		    (c->flags & CLIENT_UNATTACHEDFLAGS))
 			continue;
 		w = c->session->curw->window;
 		if (w != wp->window)
@@ -2478,8 +2481,7 @@ pane_actor_compute_tier(struct window_pane *wp)
 }
 
 static int
-pane_actor_eligible_for_pool_buf(struct window_pane *wp,
-    struct evbuffer *extra_buf)
+pane_actor_eligible_for_pool(struct window_pane *wp)
 {
 	if (wp == NULL || wp->fd == -1 || wp->actor == NULL ||
 	    wp->ictx == NULL)
@@ -2490,18 +2492,6 @@ pane_actor_eligible_for_pool_buf(struct window_pane *wp,
 		return (0);
 	if (wp->actor->main_hold_depth != 0)
 		return (0);
-	if (extra_buf != NULL && extra_buf == wp->input) {
-		struct client *c;
-
-		if (wp->pipe_fd != -1 || wp->offset.used != wp->base_offset)
-			return (0);
-		TAILQ_FOREACH(c, &clients, entry) {
-			if (c->session != NULL && (c->flags & CLIENT_CONTROL))
-				return (0);
-		}
-	} else if (!window_pane_io_direct(wp)) {
-		return (0);
-	}
 	if (!grid_worker_eligible(wp->base.grid) ||
 	    wp->base.sel != NULL)
 		return (0);
@@ -2512,12 +2502,6 @@ pane_actor_eligible_for_pool_buf(struct window_pane *wp,
 	    !wp->actor->vis_flood)
 		return (0);
 	return (1);
-}
-
-static int
-pane_actor_eligible_for_pool(struct window_pane *wp)
-{
-	return (pane_actor_eligible_for_pool_buf(wp, NULL));
 }
 
 /*
@@ -2687,7 +2671,7 @@ pane_actor_handover_to_pool(struct window_pane *wp, struct evbuffer *extra_buf)
 	if (actor == NULL ||
 	    __atomic_load_n(&actor->state, __ATOMIC_ACQUIRE) != PA_MAIN_OWNED)
 		return (0);
-	if (!pane_actor_eligible_for_pool_buf(wp, extra_buf))
+	if (!pane_actor_eligible_for_pool(wp))
 		return (0);
 
 	/*
@@ -2754,6 +2738,14 @@ pane_actor_drain_se(struct window_pane *wp, struct pane_actor *actor,
 		done++;
 		if (se.type == SE_ACTIVITY) {
 			saw_activity = 1;
+		} else if (se.type == SE_PIPE_DATA) {
+			if (wp->pipe_fd != -1 && wp->pipe_out &&
+			    wp->pipe_event != NULL && se.flags == wp->pipe_gen &&
+			    se.len != 0) {
+				const u_char *pdata = se.payload != NULL ?
+				    se.payload : se.inline_buf;
+				bufferevent_write(wp->pipe_event, pdata, se.len);
+			}
 		} else if (se.type == SE_BARRIER_REQUIRED) {
 			/* Handled separately after drain loop. */
 		} else if (se.type == SE_EOF) {
@@ -2768,8 +2760,7 @@ pane_actor_drain_se(struct window_pane *wp, struct pane_actor *actor,
 		uint64_t total = __atomic_load_n(
 		    &actor->pub_meta.bytes_received, __ATOMIC_ACQUIRE);
 		if (total > actor->main_accounted_bytes) {
-			window_pane_io_advance(wp,
-			    (size_t)(total - actor->main_accounted_bytes));
+			wp->last_output_time = time(NULL);
 			actor->main_accounted_bytes = total;
 		}
 		wp->output_generation++;
@@ -2992,7 +2983,7 @@ pane_actor_acquire_main_internal(struct window_pane *wp, int for_destroy,
 			TAILQ_FOREACH(c, &clients, entry) {
 				if (c->session == NULL ||
 				    (c->flags & (CLIENT_UNATTACHEDFLAGS|
-				    CLIENT_CONTROL|CLIENT_SUSPENDED|
+				    CLIENT_SUSPENDED|
 				    CLIENT_DEAD|CLIENT_EXITED)) ||
 				    !(c->tty.flags & TTY_OPENED) ||
 				    !redraw_client_has_window(c, wp->window))
@@ -3098,8 +3089,7 @@ pane_actor_acquire_main_internal(struct window_pane *wp, int for_destroy,
 		uint64_t total = __atomic_load_n(
 		    &actor->pub_meta.bytes_received, __ATOMIC_ACQUIRE);
 		if (total > actor->main_accounted_bytes) {
-			window_pane_io_advance(wp,
-			    (size_t)(total - actor->main_accounted_bytes));
+			wp->last_output_time = time(NULL);
 			actor->main_accounted_bytes = total;
 		}
 	}
@@ -3156,11 +3146,10 @@ pane_actor_release_main(struct window_pane *wp)
 		memcpy(tmp, actor->unread_buf + actor->unread_off, n);
 		actor->unread_off = actor->unread_len = 0;
 		__atomic_store_n(&actor->has_unread, 0, __ATOMIC_RELEASE);
-		window_pane_io_data(wp, tmp, n, NULL, 0);
+		window_pane_io_data(wp, tmp, n);
 		free(tmp);
 	}
-	if (wp->event != NULL &&
-	    !__atomic_load_n(&actor->read_paused, __ATOMIC_ACQUIRE))
+	if (wp->event != NULL)
 		bufferevent_enable(wp->event, EV_READ);
 }
 
@@ -3457,7 +3446,7 @@ pane_actor_main_process_one(struct pane_actor *actor)
 			actor->unread_off = actor->unread_len = 0;
 			__atomic_store_n(&actor->has_unread, 0,
 			    __ATOMIC_RELEASE);
-			window_pane_io_data(wp, tmp, n, NULL, 0);
+			window_pane_io_data(wp, tmp, n);
 			free(tmp);
 		}
 		window_pane_io_eof(wp); /* May destroy wp & actor! */
@@ -3608,7 +3597,7 @@ pane_actor_refresh_visibility(void)
 
 	TAILQ_FOREACH(c, &clients, entry) {
 		if (c->session == NULL || c->session->curw == NULL ||
-		    (c->flags & (CLIENT_UNATTACHEDFLAGS|CLIENT_CONTROL)))
+		    (c->flags & CLIENT_UNATTACHEDFLAGS))
 			continue;
 		w = c->session->curw->window;
 		if (w == NULL)
@@ -3637,16 +3626,6 @@ pane_actor_refresh_visibility(void)
 		uint32_t old_tier = __atomic_load_n(&a->qos_tier,
 		    __ATOMIC_RELAXED);
 		uint32_t st = __atomic_load_n(&a->state, __ATOMIC_ACQUIRE);
-
-		/* Control client or pipe-pane attached: pull back to Main immediately. */
-		if (st != PA_MAIN_OWNED && st != PA_QUIESCED &&
-		    !window_pane_io_direct(a->wp)) {
-			a->vis_flood = 0;
-			__atomic_store_n(&a->vis_demote, 0, __ATOMIC_RELEASE);
-			pane_actor_acquire_main(a->wp);
-			pane_actor_release_main(a->wp);
-			st = PA_MAIN_OWNED;
-		}
 
 		a->last_qos_tier = new_tier;
 		if (new_tier == old_tier) {
@@ -3700,7 +3679,6 @@ int
 pane_actor_maybe_promote_visible(struct window_pane *wp, struct evbuffer *buf)
 {
 	struct pane_actor	*actor = wp != NULL ? wp->actor : NULL;
-	struct client		*c;
 	u_char			 hdr[64];
 	size_t			 len, scan, i;
 	ev_ssize_t		 copied;
@@ -3715,20 +3693,13 @@ pane_actor_maybe_promote_visible(struct window_pane *wp, struct evbuffer *buf)
 	len = EVBUFFER_LENGTH(buf);
 	if (len < 4096)
 		return (0);
-	if (wp->fd == -1 || wp->ictx == NULL || wp->pipe_fd != -1 ||
-	    wp->offset.used != wp->base_offset ||
+	if (wp->fd == -1 || wp->ictx == NULL ||
 	    !grid_worker_eligible(wp->base.grid) ||
 	    SCREEN_IS_ALTERNATE(&wp->base) || wp->base.sel != NULL ||
 	    (wp->base.mode & MODE_SYNC) || !TAILQ_EMPTY(&wp->modes) ||
 	    __atomic_load_n(&actor->eof_seen, __ATOMIC_ACQUIRE) ||
 	    actor->eof_delivered)
 		return (0);
-	if (buf != wp->input && EVBUFFER_LENGTH(wp->input) != 0)
-		return (0);
-	TAILQ_FOREACH(c, &clients, entry) {
-		if (c->session != NULL && (c->flags & CLIENT_CONTROL))
-			return (0);
-	}
 
 	/* Keep Sixel (\033P) and Kitty (\033_G) image bursts on Main for exact single-draw. */
 	scan = len < sizeof hdr ? len : sizeof hdr;
@@ -3779,6 +3750,8 @@ pane_actor_start(struct window_pane *wp)
 	actor->state = PA_MAIN_OWNED;
 	actor->qos_tier = tier;
 	actor->last_qos_tier = tier;
+	actor->pipe_out_gen = (wp->pipe_fd != -1 && wp->pipe_out) ?
+	    wp->pipe_gen : 0;
 	actor->se_cap = PANE_SE_RING_CAP;
 	actor->se_ring = xcalloc(actor->se_cap, sizeof *actor->se_ring);
 	pthread_mutex_init(&actor->ctrl_mutex, NULL);
@@ -3965,54 +3938,12 @@ pane_actor_destroy(struct window_pane *wp)
 }
 
 void
-pane_actor_set_read(struct window_pane *wp, int on)
+pane_actor_set_pipe_out(struct window_pane *wp, uint32_t gen)
 {
-	struct pane_actor	*actor = wp->actor;
-	uint32_t		 st;
+	struct pane_actor *actor = wp != NULL ? wp->actor : NULL;
 
-	if (actor == NULL) {
-		if (wp->event != NULL) {
-			if (on)
-				bufferevent_enable(wp->event, EV_READ);
-			else
-				bufferevent_disable(wp->event, EV_READ);
-		}
-		return;
-	}
-
-	{
-		int prev_paused = __atomic_exchange_n(&actor->read_paused, !on,
-		    __ATOMIC_ACQ_REL);
-
-		st = __atomic_load_n(&actor->state, __ATOMIC_ACQUIRE);
-
-		/* Dynamic pipe-pane or Control Mode attach: switch back to Main. */
-		if (st != PA_MAIN_OWNED && !window_pane_io_direct(wp)) {
-			pane_actor_acquire_main(wp);
-			pane_actor_release_main(wp); /* Flushes unread_buf & enables EV_READ */
-			if (!on && wp->event != NULL)
-				bufferevent_disable(wp->event, EV_READ);
-			return;
-		}
-
-		if (st == PA_MAIN_OWNED) {
-			if (on && pane_actor_eligible_for_pool(wp) &&
-			    pane_actor_handover_to_pool(wp, NULL))
-				return;
-			if (wp->event != NULL) {
-				if (on)
-					bufferevent_enable(wp->event, EV_READ);
-				else
-					bufferevent_disable(wp->event, EV_READ);
-			}
-			return;
-		}
-
-		/* Only rearm on an actual pause -> resume transition (Codex B3). */
-		if (on && prev_paused && st == PA_IDLE &&
-		    !__atomic_load_n(&actor->se_parked, __ATOMIC_ACQUIRE))
-			pane_actor_rearm_epoll(actor);
-	}
+	if (actor != NULL)
+		__atomic_store_n(&actor->pipe_out_gen, gen, __ATOMIC_RELEASE);
 }
 
 int
@@ -4150,7 +4081,7 @@ pane_actor_resize(struct window_pane *wp)
 	struct timeval		 tv = { .tv_usec = PANE_RESIZE_DEBOUNCE_US };
 	uint32_t		 st;
 
-	if (actor == NULL || !window_pane_io_direct(wp) ||
+	if (actor == NULL ||
 	    pane_actor_is_alternate(wp) ||
 	    (pane_actor_base_mode(wp) & MODE_SYNC))
 		return (0);

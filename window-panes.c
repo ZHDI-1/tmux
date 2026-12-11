@@ -968,8 +968,7 @@ window_panes_init(struct window_mode_entry *wme, struct cmdq_item *item,
 		data->client = c;
 		if (c != NULL)
 			c->references++;
-		if (c == NULL || c->session == NULL ||
-		    (c->flags & CLIENT_CONTROL))
+		if (c == NULL || c->session == NULL)
 			data->item = item;
 		template = "";
 	} else

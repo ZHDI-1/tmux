@@ -81,6 +81,7 @@ enum pane_side_effect_type {
 	SE_WINDOW_RENAME,    /* ESC k ... ST */
 	SE_THEME_MODE,       /* CSI ?2031 h/l (flags: 1=on, 0=off) */
 	SE_PTY_REPLY,        /* Class-(c) exact-offset reply (flags: add) */
+	SE_PIPE_DATA,        /* Ordered raw pane output for pipe-pane -O (flags: pipe_gen) */
 	SE_BARRIER_REQUIRED, /* Class-(d) sequence hit: actor in PA_HANDOFF_MAIN */
 	SE_EOF,              /* PTY read returned 0 or fatal errno */
 };
@@ -120,7 +121,7 @@ void	 pane_actors_set_time(time_t);
 /* Per-pane actor lifecycle (replaces old pane_io_* API). */
 int	 pane_actor_start(struct window_pane *);
 void	 pane_actor_destroy(struct window_pane *);
-void	 pane_actor_set_read(struct window_pane *, int);
+void	 pane_actor_set_pipe_out(struct window_pane *, uint32_t);
 int	 pane_actor_finished(struct window_pane *);
 
 /* Ownership & synchronization barriers (Main thread only). */

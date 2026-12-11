@@ -242,7 +242,6 @@ server_start(struct tmuxproc *client, uint64_t flags, struct event_base *base,
 	key_bindings_init();
 	while (cmdq_next(NULL) != 0)
 		/* Synchronously materialize default key tables before restore. */;
-	control_build_events();
 	hooks_build_events();
 	TAILQ_INIT(&message_log);
 	gettimeofday(&start_time, NULL);

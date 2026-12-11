@@ -410,8 +410,7 @@ server_restart_start(struct client *initiator, const char *target_arg,
 			free(c->exit_session);
 			c->exit_session = xstrdup(c->session->name);
 			c->exit_session_id = c->session->id;
-			if ((c->flags & CLIENT_CAP_RESTART_REATTACH) &&
-			    !(c->flags & CLIENT_CONTROL)) {
+			if (c->flags & CLIENT_CAP_RESTART_REATTACH) {
 				c->exit_type = CLIENT_EXIT_RESTART;
 			} else {
 				c->exit_type = CLIENT_EXIT_DETACH;

@@ -3176,7 +3176,6 @@ tty_size_query(struct tty *tty)
 {
 	if (!(tty->flags & TTY_STARTED) ||
 	    tty->out == NULL ||
-	    tty->client->flags & CLIENT_CONTROL ||
 	    !(tty->term->flags & TERM_VT100LIKE) ||
 	    tty->flags & (TTY_WINSZQUERY|TTY_WINSZPIXELS))
 		return;
@@ -3200,7 +3199,7 @@ tty_set_program_status(struct tty *tty, const struct window_pane *wp)
 
 	if (!(tty->flags & TTY_STARTED) ||
 	    c->session == NULL ||
-	    (c->flags & (CLIENT_CONTROL|CLIENT_UNATTACHEDFLAGS)))
+	    (c->flags & CLIENT_UNATTACHEDFLAGS))
 		return;
 	if (tty->flags & TTY_BLOCK)
 		return;

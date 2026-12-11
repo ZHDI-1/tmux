@@ -43,19 +43,6 @@ pane_pending_io_free(struct pane_pending_io *pio)
 	memset(pio, 0, sizeof *pio);
 }
 
-static void
-pane_pending_io_append(u_char **buf, size_t *len, const void *src, size_t n)
-{
-	u_char	*nbuf;
-
-	if (n == 0)
-		return;
-	nbuf = xrealloc(*buf, *len + n);
-	memcpy(nbuf + *len, src, n);
-	*buf = nbuf;
-	*len += n;
-}
-
 static void	 pane_runtime_v2_resume_all(struct pane_runtime_quiesce_ctx *);
 
 static u_int
@@ -187,20 +174,9 @@ static int
 pane_runtime_v2_export_pending_io(struct window_pane *wp,
     struct pane_pending_io *out, char **cause)
 {
-	void	*data;
-	size_t	 n;
-
 	memset(out, 0, sizeof *out);
 
-	/* 1. Retained but unparsed bytes in wp->input (oldest). */
-	if (wp->input != NULL && EVBUFFER_LENGTH(wp->input) != 0) {
-		data = window_pane_get_new_data(wp, &wp->offset, &n);
-		if (n != 0)
-			pane_pending_io_append(&out->in_data, &out->in_len,
-			    data, n);
-	}
-
-	/* 2. Bufferevent input bytes (Main fallback mode). */
+	/* 1. Bufferevent input bytes (Main fallback mode). */
 	if (wp->event != NULL &&
 	    evbuffer_copy_all(wp->event->input, &out->in_data, &out->in_len,
 	    cause) != 0) {
@@ -208,12 +184,12 @@ pane_runtime_v2_export_pending_io(struct window_pane *wp,
 		return (-1);
 	}
 
-	/* 3. Unparsed tail bytes and pending EOF inside pane_actor. */
+	/* 2. Unparsed tail bytes and pending EOF inside pane_actor. */
 	if (wp->actor != NULL)
 		pane_actor_export_pending(wp, out);
 
 	/*
-	 * 4. Pending outbound writes queued toward the PTY master, followed by
+	 * 3. Pending outbound writes queued toward the PTY master, followed by
 	 * any already-generated terminal query replies queued in input_ctx.
 	 */
 	if (wp->event != NULL &&
@@ -278,8 +254,8 @@ pane_runtime_v2_attach_restored_pane(struct window_pane *wp,
 		return (0);
 
 	/*
-	 * Build wp->input and wp->event while preserving the already-restored
-	 * wp->ictx. Do not enable EV_READ or start pane_actor yet!
+	 * Build wp->event while preserving the already-restored wp->ictx.
+	 * Do not enable EV_READ or start pane_actor yet!
 	 */
 	window_pane_attach_restored_io(wp);
 
@@ -303,8 +279,7 @@ pane_runtime_v2_attach_restored_pane(struct window_pane *wp,
 	 * ahead of any new PTY reads so byte order is exact-once.
 	 */
 	if (pending != NULL && pending->in_len != 0)
-		window_pane_io_data(wp, pending->in_data, pending->in_len,
-		    NULL, 0);
+		window_pane_io_data(wp, pending->in_data, pending->in_len);
 
 	/*
 	 * 3. Reconcile kernel PTY winsize if a debounced/queued TIOCSWINSZ had

@@ -199,9 +199,6 @@ server_lock_client(struct client *c)
 {
 	const char	*cmd;
 
-	if (c->flags & CLIENT_CONTROL)
-		return;
-
 	if (c->flags & CLIENT_SUSPENDED)
 		return;
 
@@ -371,11 +368,8 @@ server_destroy_pane(struct window_pane *wp, int notify)
 		close(wp->fd);
 		wp->fd = -1;
 	}
-	if (wp->input != NULL) {
-		evbuffer_free(wp->input);
-		wp->input = NULL;
-	}
 	if (wp->pipe_fd != -1) {
+		wp->pipe_out = 0;
 		bufferevent_free(wp->pipe_event);
 		wp->pipe_event = NULL;
 		close(wp->pipe_fd);

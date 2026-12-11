@@ -174,8 +174,6 @@ dist_tmux_SOURCES = \
 	cmd.c \
 	colour.c \
 	compat.h \
-	control-notify.c \
-	control.c \
 	environ.c \
 	events-payload.c \
 	events.c \

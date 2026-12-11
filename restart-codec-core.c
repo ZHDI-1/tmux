@@ -2278,8 +2278,8 @@ encode_pane(struct ckpt_writer *w, __unused const struct restart_encode_ctx *ctx
 			    (wp->active_border_gc_set &&
 			    restart_put_grid_cell(w, &wp->active_border_gc,
 			    NULL, cause) != 0) ||
-			    ckpt_put_i32(w, wp->control_bg, cause) != 0 ||
-			    ckpt_put_i32(w, wp->control_fg, cause) != 0 ||
+			    ckpt_put_i32(w, -1, cause) != 0 || /* legacy control_bg */
+			    ckpt_put_i32(w, -1, cause) != 0 || /* legacy control_fg */
 			    ckpt_put_optstr(w, wp->searchstr, cause) != 0 ||
 			    ckpt_put_i32(w, wp->searchregex, cause) != 0)
 				return (-1);
@@ -2356,12 +2356,10 @@ decode_pane(struct ckpt_reader *r, __unused uint16_t ver,
 		    restart_get_grid_cell(r, &sp->active_border_gc, NULL, NULL,
 		    cause) != 0)
 			return (-1);
-		if (ckpt_get_i32(r, &v32, cause) != 0)
+		if (ckpt_get_i32(r, &v32, cause) != 0) /* legacy control_bg */
 			return (-1);
-		sp->control_bg = v32;
-		if (ckpt_get_i32(r, &v32, cause) != 0)
+		if (ckpt_get_i32(r, &v32, cause) != 0) /* legacy control_fg */
 			return (-1);
-		sp->control_fg = v32;
 		if (ckpt_get_optstr(r, &sp->searchstr, 0, cause) != 0 ||
 		    ckpt_get_i32(r, &v32, cause) != 0)
 			return (-1);

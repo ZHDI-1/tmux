@@ -401,6 +401,10 @@ utf8_add_to_width_cache(const char *s)
 			wc++;
 		}
 	} else {
+#ifndef HAVE_UTF8PROC
+		mbstate_t	mbs;
+		size_t		mret;
+#endif
 		utf8_no_width = 1;
 		ud = utf8_fromcstr(copy);
 		utf8_no_width = 0;
@@ -412,9 +416,6 @@ utf8_add_to_width_cache(const char *s)
 #ifdef HAVE_UTF8PROC
 		if (utf8proc_mbtowc(&wc, ud[0].data, ud[0].size) <= 0) {
 #else
-		mbstate_t	mbs;
-		size_t		mret;
-
 		memset(&mbs, 0, sizeof mbs);
 		mret = mbrtowc(&wc, (const char *)ud[0].data, ud[0].size, &mbs);
 		if (mret == 0 || mret == (size_t)-1 || mret == (size_t)-2) {

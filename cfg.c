@@ -245,16 +245,12 @@ cfg_add_cause(const char *fmt, ...)
 void
 cfg_print_causes(struct cmdq_item *item)
 {
-	struct client	*c = cmdq_get_client(item);
 	u_int		 i;
 	char		*cause;
 
 	for (i = 0; i < cfg_ncauses; i++) {
 		cause = cfg_causes[i];
-		if (c != NULL && (c->flags & CLIENT_CONTROL))
-			control_notify_write(c, "%%config-error %s", cause);
-		else
-			cmdq_print(item, "%s", cause);
+		cmdq_print(item, "%s", cause);
 		free(cause);
 	}
 
@@ -270,19 +266,9 @@ cfg_show_causes(struct session *s)
 	struct window_pane		*wp;
 	struct window_mode_entry	*wme;
 	u_int				 i;
-	char				*cause;
 
 	if (cfg_ncauses == 0)
 		return;
-
-	if (c != NULL && (c->flags & CLIENT_CONTROL)) {
-		for (i = 0; i < cfg_ncauses; i++) {
-			cause = cfg_causes[i];
-			control_notify_write(c, "%%config-error %s", cause);
-			free(cause);
-		}
-		goto out;
-	}
 
 	if (s == NULL) {
 		if (c != NULL && c->session != NULL)
@@ -303,7 +289,6 @@ cfg_show_causes(struct session *s)
 		free(cfg_causes[i]);
 	}
 
-out:
 	free(cfg_causes);
 	cfg_causes = NULL;
 	cfg_ncauses = 0;

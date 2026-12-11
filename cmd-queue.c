@@ -34,13 +34,6 @@ enum cmdq_type {
 	CMDQ_CALLBACK,
 };
 
-/* State of a command's deferred guard in control mode. */
-enum cmdq_guard_state {
-	CMDQ_GUARD_NONE,
-	CMDQ_GUARD_PENDING,
-	CMDQ_GUARD_OPEN,
-};
-
 /* Command queue item. */
 struct cmdq_item {
 	char			*name;
@@ -55,7 +48,6 @@ struct cmdq_item {
 
 	u_int			 number;
 	time_t			 time;
-	enum cmdq_guard_state	 guard;
 
 	int			 flags;
 
@@ -427,31 +419,10 @@ cmdq_insert_hook(__unused struct session *s, struct cmdq_item *item,
 	free(name);
 }
 
-/* Start a deferred reply. */
-static void
-cmdq_open_guard(struct cmdq_item *item)
-{
-	if (item->guard != CMDQ_GUARD_PENDING)
-		return;
-	item->guard = CMDQ_GUARD_OPEN;
-	cmdq_guard(item, "begin", !!(item->state->flags & CMDQ_STATE_CONTROL));
-}
-
-/* Finish the reply, starting a block even if the reply is empty. */
-static void
-cmdq_close_guard(struct cmdq_item *item, const char *guard)
-{
-	cmdq_open_guard(item);
-	cmdq_guard(item, guard, !!(item->state->flags & CMDQ_STATE_CONTROL));
-	item->guard = CMDQ_GUARD_NONE;
-}
-
 /* Continue processing command queue. */
 void
 cmdq_continue(struct cmdq_item *item)
 {
-	if (item->guard != CMDQ_GUARD_NONE)
-		cmdq_close_guard(item, "end");
 	item->flags &= ~CMDQ_WAITING;
 }
 
@@ -719,14 +690,13 @@ static enum cmd_retval
 cmdq_fire_command(struct cmdq_item *item)
 {
 	const char		*name = cmdq_name(item->client);
-	struct cmdq_state	*state = item->state;
 	struct cmd		*cmd = item->cmd;
 	struct args		*args = cmd_get_args(cmd);
 	const struct cmd_entry	*entry = cmd_get_entry(cmd);
 	struct client		*tc, *saved = item->client;
 	enum cmd_retval		 retval;
 	struct cmd_find_state	*fsp, fs;
-	int			 flags, quiet = 0;
+	int			 quiet = 0;
 	char			*tmp;
 
 	if (item->client != NULL && (item->client->flags & CLIENT_DEAD))
@@ -738,23 +708,6 @@ cmdq_fire_command(struct cmdq_item *item)
 		tmp = cmd_print(cmd);
 		log_debug("%s %s: (%u) %s", __func__, name, item->group, tmp);
 		free(tmp);
-	}
-
-	flags = !!(state->flags & CMDQ_STATE_CONTROL);
-	if (saved != NULL &&
-	    (saved->flags & CLIENT_CONTROL) &&
-	    (entry->flags & CMD_DEFERGUARD))
-		item->guard = CMDQ_GUARD_PENDING;
-	else
-		cmdq_guard(item, "begin", flags);
-
-	if (flags &&
-	    saved != NULL &&
-	    (saved->flags & CLIENT_READONLY) &&
-	    (~entry->flags & CMD_READONLY)) {
-		cmdq_error(item, "client is read-only");
-		retval = CMD_RETURN_ERROR;
-		goto out;
 	}
 
 	if (item->client == NULL)
@@ -804,13 +757,6 @@ cmdq_fire_command(struct cmdq_item *item)
 out:
 	item->client = saved;
 
-	/*
-	 * Defer the reply until the command completes so pane output and
-	 * notifications can reach the client during the wait.
-	 */
-	if (retval == CMD_RETURN_WAIT && item->guard == CMDQ_GUARD_PENDING)
-		return (retval);
-
 	if (retval == CMD_RETURN_ERROR) {
 		fsp = NULL;
 		if (cmd_find_valid_state(&item->target))
@@ -821,9 +767,7 @@ out:
 			fsp = &fs;
 		cmdq_insert_hook(fsp != NULL ? fsp->s : NULL, item, fsp,
 		    "command-error");
-		cmdq_close_guard(item, "error");
-	} else
-		cmdq_close_guard(item, "end");
+	}
 	return (retval);
 }
 
@@ -973,23 +917,10 @@ cmdq_running(struct client *c)
 	return (queue->item);
 }
 
-/* Print a guard line. */
-void
-cmdq_guard(struct cmdq_item *item, const char *guard, int flags)
-{
-	struct client	*c = item->client;
-	long		 t = item->time;
-	u_int		 number = item->number;
-
-	if (c != NULL && (c->flags & CLIENT_CONTROL))
-		control_write_guard(c, guard, t, number, flags);
-}
-
 /* Show message from command. */
 void
 cmdq_print_data(struct cmdq_item *item, struct evbuffer *evb)
 {
-	cmdq_open_guard(item);
 	server_client_print(item->client, 1, evb);
 }
 
@@ -1029,7 +960,6 @@ cmdq_error(struct cmdq_item *item, const char *fmt, ...)
 
 	log_debug("%s: %s", __func__, msg);
 
-	cmdq_open_guard(item);
 	if (c == NULL) {
 		cmd_get_source(cmd, &file, &line);
 		if (!cfg_finished) {
@@ -1044,17 +974,14 @@ cmdq_error(struct cmdq_item *item, const char *fmt, ...)
 			} else
 				server_add_message("message: %s", msg);
 		}
-	} else if (c->session == NULL || (c->flags & CLIENT_CONTROL)) {
+	} else if (c->session == NULL) {
 		server_add_message("%s message: %s", c->name, msg);
 		if (~c->flags & CLIENT_UTF8) {
 			tmp = msg;
 			msg = utf8_sanitize(tmp);
 			free(tmp);
 		}
-		if (c->flags & CLIENT_CONTROL)
-			control_write(c, "%s", msg);
-		else
-			file_error(c, "%s\n", msg);
+		file_error(c, "%s\n", msg);
 		c->retval = 1;
 	} else {
 		*msg = toupper((u_char) *msg);

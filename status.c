@@ -118,7 +118,7 @@ status_at_line(struct client *c)
 {
 	struct session	*s = c->session;
 
-	if (c->flags & (CLIENT_STATUSOFF|CLIENT_CONTROL))
+	if (c->flags & CLIENT_STATUSOFF)
 		return (-1);
 	if (s->statusat != 1)
 		return (s->statusat);
@@ -131,7 +131,7 @@ status_line_size(struct client *c)
 {
 	struct session	*s = c->session;
 
-	if (c->flags & (CLIENT_STATUSOFF|CLIENT_CONTROL))
+	if (c->flags & CLIENT_STATUSOFF)
 		return (0);
 	if (s == NULL)
 		return (options_get_number(global_s_options, "status"));
@@ -144,7 +144,7 @@ status_side_size(struct client *c)
 {
 	struct session	*s = c->session;
 
-	if (c->flags & (CLIENT_SIDESTATUSOFF|CLIENT_CONTROL))
+	if (c->flags & CLIENT_SIDESTATUSOFF)
 		return (0);
 	if (s == NULL || s->sidestatusat == -1)
 		return (0);

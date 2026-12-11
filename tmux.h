@@ -50,7 +50,6 @@ struct cmdq_item;
 struct cmdq_list;
 struct cmdq_state;
 struct cmds;
-struct control_state;
 struct environ;
 struct event_payload;
 struct event_payload_item;
@@ -1425,11 +1424,6 @@ struct input_request_clipboard_data {
 /* Request sent to client on behalf of pane. */
 TAILQ_HEAD(input_requests, input_request);
 
-/* Offsets into pane buffer. */
-struct window_pane_offset {
-	size_t	used;
-};
-
 /* Queued pane resize. */
 struct window_pane_resize {
 	u_int				sx;
@@ -1548,10 +1542,6 @@ struct window_pane {
 	int		 fd;
 	struct bufferevent *event;
 	struct pane_actor *actor;
-	struct evbuffer *input; /* Pane output retained for all consumers. */
-
-	struct window_pane_offset offset;
-	size_t		 base_offset;
 
 	struct window_pane_resizes resize_queue;
 	struct event	 resize_timer;
@@ -1575,7 +1565,8 @@ struct window_pane {
 	int		 pipe_fd;
 	pid_t		 pipe_pid;
 	struct bufferevent *pipe_event;
-	struct window_pane_offset pipe_offset;
+	int		 pipe_out;
+	uint32_t	 pipe_gen;
 
 	struct screen	*screen;
 	struct screen	 base;
@@ -1599,9 +1590,6 @@ struct window_pane {
 	int		 active_border_gc_set;
 	struct grid_cell active_border_gc;
 	u_int		 active_border_dim;
-
-	int		 control_bg;
-	int		 control_fg;
 
 	struct style	 scrollbar_style;
 
@@ -2285,7 +2273,6 @@ struct cmd_parse_input {
 
 /* Command queue state flags. */
 #define CMDQ_STATE_REPEAT 0x1
-#define CMDQ_STATE_CONTROL 0x2
 #define CMDQ_STATE_NOHOOKS 0x4
 
 /* Command queue callback. */
@@ -2465,9 +2452,6 @@ struct client {
 	const char		*user;
 	struct cmdq_list	*queue;
 
-	struct control_state	*control_state;
-	u_int			 pause_age;
-
 	pid_t			 pid;
 	int			 fd;
 	int			 out_fd;
@@ -2533,8 +2517,7 @@ struct client {
 #define CLIENT_REDRAWBORDERS 0x400
 #define CLIENT_READONLY 0x800
 #define CLIENT_NOSTARTSERVER 0x1000
-#define CLIENT_CONTROL 0x2000
-#define CLIENT_CONTROLCONTROL 0x4000
+/* 0x2000, 0x4000 unused (former CLIENT_CONTROL / CLIENT_CONTROLCONTROL) */
 #define CLIENT_FOCUSED 0x8000
 #define CLIENT_UTF8 0x10000
 #define CLIENT_IGNORESIZE 0x20000
@@ -2545,22 +2528,18 @@ struct client {
 #define CLIENT_SIZECHANGED 0x400000
 #define CLIENT_STATUSOFF 0x800000
 #define CLIENT_REDRAWSTATUSALWAYS 0x1000000
-/* 0x2000000 unused */
-#define CLIENT_CONTROL_NOOUTPUT 0x4000000
+/* 0x2000000, 0x4000000 unused */
 #define CLIENT_DEFAULTSOCKET 0x8000000
 #define CLIENT_STARTSERVER 0x10000000
 #define CLIENT_REDRAWMENU 0x20000000
 #define CLIENT_NOFORK 0x40000000
 #define CLIENT_REDRAWSCROLLBARS 0x80000000ULL
-#define CLIENT_CONTROL_PAUSEAFTER 0x100000000ULL
-#define CLIENT_CONTROL_WAITEXIT 0x200000000ULL
-#define CLIENT_WINDOWSIZECHANGED 0x400000000ULL
-#define CLIENT_CONTROL_NEWLAYOUTS 0x800000000ULL
+/* 0x100000000ULL..0x800000000ULL unused (former control-mode client flags) */
 #define CLIENT_BRACKETPASTING 0x1000000000ULL
 #define CLIENT_ASSUMEPASTING 0x2000000000ULL
 #define CLIENT_WRITE_ACK 0x4000000000ULL
 #define CLIENT_NO_DETACH_ON_DESTROY 0x8000000000ULL
-#define CLIENT_CONTROL_DISCARD 0x10000000000ULL
+/* 0x10000000000ULL unused */
 #define CLIENT_SIDESTATUSOFF 0x20000000000ULL
 #define CLIENT_CAP_RESTART_REATTACH 0x1000000000000000ULL
 #define CLIENT_ALLREDRAWFLAGS		\
@@ -3488,7 +3467,6 @@ int		 cmdq_coalesce_resize_pane(struct cmdq_item *,
 u_int		 cmdq_next(struct client *);
 struct cmdq_item *cmdq_running(struct client *);
 void		 cmdq_add_flags(struct cmdq_item *, int);
-void		 cmdq_guard(struct cmdq_item *, const char *, int);
 void printflike(2, 3) cmdq_print(struct cmdq_item *, const char *, ...);
 void 		 cmdq_print_data(struct cmdq_item *, struct evbuffer *);
 void printflike(2, 3) cmdq_error(struct cmdq_item *, const char *, ...);
@@ -3716,8 +3694,6 @@ void	 input_reset(struct input_ctx *, int);
 struct evbuffer *input_pending(struct input_ctx *);
 void	 input_parse_pane(struct window_pane *);
 void	 input_parse_buffer(struct window_pane *, const u_char *, size_t);
-void	 input_parse_buffers(struct window_pane *, const u_char *, size_t,
-	     const u_char *, size_t);
 void	 input_parse_screen(struct input_ctx *, struct screen *,
 	     screen_write_init_ctx_cb, void *, const u_char *, size_t);
 void	 input_reply(struct input_ctx *, int, const char *,
@@ -4074,11 +4050,8 @@ struct window	*window_find_by_id(u_int);
 void		 window_update_activity(struct window *);
 struct window	*window_create(u_int, u_int, u_int, u_int);
 void		 window_pane_set_event(struct window_pane *);
-void		 window_pane_io_data(struct window_pane *, const u_char *, size_t,
-		     const u_char *, size_t);
+void		 window_pane_io_data(struct window_pane *, const u_char *, size_t);
 void		 window_pane_io_eof(struct window_pane *);
-int		 window_pane_io_direct(struct window_pane *);
-void		 window_pane_io_advance(struct window_pane *, size_t);
 
 void		 xpool_retain(void *);
 void		xpool_free_private(void *);
@@ -4182,10 +4155,6 @@ int		 winlink_shuffle_up(struct session *, struct winlink *, int);
 int		 window_pane_start_input(struct window_pane *,
 		     struct cmdq_item *, char **);
 void		 window_pane_cancel_input(struct window_pane *);
-void		*window_pane_get_new_data(struct window_pane *,
-		     struct window_pane_offset *, size_t *);
-void		 window_pane_update_used_data(struct window_pane *,
-		     struct window_pane_offset *, size_t);
 void		 window_pane_default_cursor(struct window_pane *);
 int		 window_pane_mode(struct window_pane *);
 int		 window_pane_show_scrollbar(struct window_pane *);
@@ -4199,8 +4168,6 @@ void		 window_pane_scrollbar_start_timer(struct window_pane *);
 void		 window_pane_scrollbar_redraw(struct window_pane *);
 int		 window_pane_get_bg(struct window_pane *);
 int		 window_pane_get_fg(struct window_pane *);
-int		 window_pane_get_fg_control_client(struct window_pane *);
-int		 window_pane_get_bg_control_client(struct window_pane *);
 int		 window_get_bg_client(struct window_pane *);
 enum client_theme window_pane_get_theme(struct window_pane *);
 void		 window_pane_send_theme_update(struct window_pane *);
@@ -4418,36 +4385,6 @@ void	monitor_add(struct monitor_set *, const char *, enum monitor_type, int,
 void	monitor_remove(struct monitor_set *, const char *);
 u_int	monitor_get_fire_count(struct monitor_set *, const char *);
 time_t	monitor_get_fire_time(struct monitor_set *, const char *);
-
-/* control.c */
-void	control_discard(struct client *);
-void	control_discard_all(struct client *);
-void	control_start(struct client *);
-void	control_ready(struct client *);
-void	control_stop(struct client *);
-void	control_wait_exit(int);
-void	control_set_pane_on(struct client *, struct window_pane *);
-void	control_set_pane_off(struct client *, struct window_pane *);
-void	control_continue_pane(struct client *, struct window_pane *);
-void	control_pause_pane(struct client *, struct window_pane *);
-void	control_reset_pane(struct client *, struct window_pane *);
-void	control_set_window_size(struct client *, u_int, u_int, u_int);
-int	control_get_window_size(struct client *, u_int, u_int *, u_int *);
-void	control_clear_window_size(struct client *, u_int);
-struct window_pane_offset *control_pane_offset(struct client *,
-	   struct window_pane *, int *);
-void	control_reset_offsets(struct client *);
-void printflike(2, 3) control_write(struct client *, const char *, ...);
-void printflike(2, 3) control_notify_write(struct client *, const char *, ...);
-void	control_write_guard(struct client *, const char *, long, u_int, int);
-void	control_write_output(struct client *, struct window_pane *);
-int	control_all_done(struct client *);
-void	control_add_sub(struct client *, const char *, enum monitor_type, int,
-	    const char *);
-void	control_remove_sub(struct client *, const char *);
-
-/* control-notify.c */
-void	control_build_events(void);
 
 /* session.c */
 extern struct sessions sessions;

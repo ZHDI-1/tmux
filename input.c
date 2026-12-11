@@ -1631,26 +1631,24 @@ static void input_parse_vectors(struct window_pane *,
 void
 input_parse_pane(struct window_pane *wp)
 {
-	struct evbuffer_iovec vec[32];
-	struct evbuffer_ptr pos;
-	const void *fallback;
-	size_t used = wp->offset.used - wp->base_offset;
-	size_t size = EVBUFFER_LENGTH(wp->input) - used;
-	int n;
+	struct evbuffer		*evb;
+	struct evbuffer_iovec	 vec[32];
+	size_t			 size;
+	int			 n;
 
+	if (wp->event == NULL)
+		return;
+	evb = wp->event->input;
+	size = EVBUFFER_LENGTH(evb);
 	if (size == 0)
 		return;
 	wp->last_output_time = time(NULL);
-	if (evbuffer_ptr_set(wp->input, &pos, used, EVBUFFER_PTR_SET) != 0)
-		fatalx("cannot locate pane input");
-	n = evbuffer_peek(wp->input, -1, &pos, vec, nitems(vec));
+	n = evbuffer_peek(evb, -1, NULL, vec, nitems(vec));
 	if (n > 0 && n <= (int)nitems(vec))
 		input_parse_vectors(wp, vec, n);
-	else {
-		fallback = window_pane_get_new_data(wp, &wp->offset, &size);
-		input_parse_buffer(wp, fallback, size);
-	}
-	window_pane_update_used_data(wp, &wp->offset, size);
+	else
+		input_parse_buffer(wp, EVBUFFER_DATA(evb), size);
+	evbuffer_drain(evb, size);
 }
 
 /* Parse given input. */
@@ -1660,19 +1658,6 @@ input_parse_buffer(struct window_pane *wp, const u_char *buf, size_t len)
 	struct evbuffer_iovec vec = {.iov_base = (void *)buf, .iov_len = len};
 	if (len != 0)
 		input_parse_vectors(wp, &vec, 1);
-}
-
-/* Keep one collection open while consuming borrowed evbuffer chains. */
-void
-input_parse_buffers(struct window_pane *wp, const u_char *a, size_t na,
-    const u_char *b, size_t nb)
-{
-	struct evbuffer_iovec vec[2] = {
-		{.iov_base = (void *)a, .iov_len = na},
-		{.iov_base = (void *)b, .iov_len = nb}
-	};
-	if (na != 0)
-		input_parse_vectors(wp, vec, nb != 0 ? 2 : 1);
 }
 
 /* Publish input activity once for each application of pane bytes. */
@@ -4344,14 +4329,11 @@ input_osc_10(struct input_ctx *ictx, const char *p)
 	if (strcmp(p, "?") == 0) {
 		if (wp == NULL)
 			return;
-		c = window_pane_get_fg_control_client(wp);
-		if (c == -1) {
-			tty_default_colours(&defaults, wp, NULL);
-			if (COLOUR_DEFAULT(defaults.fg))
-				c = window_pane_get_fg(wp);
-			else
-				c = defaults.fg;
-		}
+		tty_default_colours(&defaults, wp, NULL);
+		if (COLOUR_DEFAULT(defaults.fg))
+			c = window_pane_get_fg(wp);
+		else
+			c = defaults.fg;
 		input_osc_colour_reply(ictx, 1, 10, 0, c, ictx->input_end);
 		return;
 	}
@@ -5067,6 +5049,7 @@ input_actor_apply_se(struct window_pane *wp, const struct pane_side_effect *se)
 		}
 		break;
 	case SE_ACTIVITY:
+	case SE_PIPE_DATA:
 	case SE_BARRIER_REQUIRED:
 	case SE_EOF:
 		break;
