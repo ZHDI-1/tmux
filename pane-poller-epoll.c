@@ -54,10 +54,14 @@ pane_poller_open(struct pane_poller *p)
 	struct epoll_event	ev;
 
 	p->epoll_fd = epoll_create1(EPOLL_CLOEXEC);
-	if (p->epoll_fd == -1)
+	if (p->epoll_fd == -1) {
+		log_debug("%s: epoll_create1 failed: %s", __func__,
+		    strerror(errno));
 		return (-1);
+	}
 	p->wake_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 	if (p->wake_efd == -1) {
+		log_debug("%s: eventfd failed: %s", __func__, strerror(errno));
 		close(p->epoll_fd);
 		p->epoll_fd = -1;
 		return (-1);
@@ -66,6 +70,8 @@ pane_poller_open(struct pane_poller *p)
 	ev.events = EPOLLIN;
 	ev.data.ptr = NULL;
 	if (epoll_ctl(p->epoll_fd, EPOLL_CTL_ADD, p->wake_efd, &ev) != 0) {
+		log_debug("%s: epoll_ctl ADD wake_efd failed: %s", __func__,
+		    strerror(errno));
 		close(p->wake_efd);
 		close(p->epoll_fd);
 		p->epoll_fd = p->wake_efd = -1;
@@ -87,20 +93,15 @@ pane_poller_close(struct pane_poller *p)
 	}
 }
 
-void
-pane_poller_verify_cloexec(const struct pane_poller *p)
-{
-	(void)io256_set_cloexec(p->epoll_fd);
-	(void)io256_set_cloexec(p->wake_efd);
-}
-
 int
 pane_poller_add_disabled(struct pane_poller *p, int fd, void *udata)
 {
 	struct epoll_event	ev;
 
-	if (p->epoll_fd < 0 || fd < 0)
+	if (p->epoll_fd < 0 || fd < 0) {
+		errno = EBADF;
 		return (-1);
+	}
 	memset(&ev, 0, sizeof ev);
 	ev.events = 0;
 	ev.data.ptr = udata;
@@ -120,8 +121,10 @@ pane_poller_rearm_oneshot(struct pane_poller *p, int fd, void *udata)
 {
 	struct epoll_event	ev;
 
-	if (p->epoll_fd < 0 || fd < 0)
+	if (p->epoll_fd < 0 || fd < 0) {
+		errno = EBADF;
 		return (-1);
+	}
 	memset(&ev, 0, sizeof ev);
 	ev.events = EPOLLIN | EPOLLONESHOT;
 	ev.data.ptr = udata;
@@ -202,10 +205,4 @@ pane_notify_close(struct pane_notify *n)
 		close(n->efd);
 		n->efd = -1;
 	}
-}
-
-void
-pane_notify_verify_cloexec(const struct pane_notify *n)
-{
-	(void)io256_set_cloexec(n->efd);
 }

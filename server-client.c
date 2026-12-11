@@ -72,19 +72,6 @@ server_client_how_many(void)
 	return (n);
 }
 
-/* Are these ranges empty? That is, nothing is visible. */
-int
-server_client_ranges_is_empty(struct visible_ranges *r)
-{
-	u_int	i;
-
-	for (i = 0; i < r->used; i++) {
-		if (r->ranges[i].nx != 0)
-			return (0);
-	}
-	return (1);
-}
-
 /* Ensure we have space for at least n ranges. */
 void
 server_client_ensure_ranges(struct visible_ranges *r, u_int n)
@@ -2506,14 +2493,6 @@ server_client_check_exit(struct client *c, int force)
 	}
 }
 
-/* Redraw timer callback. */
-static void
-server_client_redraw_timer(__unused int fd, __unused short events,
-    __unused void *data)
-{
-	log_debug("redraw timer fired");
-}
-
 /*
  * Check if modes need to be updated. Only modes in the current window are
  * updated and it is done when the status line is redrawn.
@@ -2565,8 +2544,6 @@ server_client_check_redraw(struct client *c)
 	struct window_pane	*wp;
 	int			 needed, tflags, mode = tty->mode;
 	int			 damaged = !TAILQ_EMPTY(&w->damage);
-	struct timeval		 tv = { .tv_usec = 1000 };
-	static struct event	 ev;
 	size_t			 n;
 
 	if (c->flags & CLIENT_SUSPENDED)
@@ -2595,18 +2572,16 @@ server_client_check_redraw(struct client *c)
 	if ((tty->flags & TTY_SYNCING) && n > tty->sync_offset)
 		n = tty->sync_offset;
 
-	/* Defer until output drains, preserving damage in client flags. */
+	/*
+	 * Defer until queued output drains or TTY_BLOCK clears, preserving
+	 * damage in client flags. tty_write_callback() and tty_timer_callback()
+	 * drive the next server_loop() wakeup without polling.
+	 */
 	if (n != 0 || (tty->flags & TTY_BLOCK)) {
 		if (n != 0)
 			log_debug("%s: redraw deferred (%zu left)", c->name, n);
 		else
 			log_debug("%s: redraw deferred (blocked)", c->name);
-		if (!evtimer_initialized(&ev))
-			evtimer_set(&ev, server_client_redraw_timer, NULL);
-		if (!evtimer_pending(&ev, NULL)) {
-			log_debug("redraw timer started");
-			evtimer_add(&ev, &tv);
-		}
 		if (damaged) {
 			c->flags |= CLIENT_REDRAWWINDOW;
 			return;

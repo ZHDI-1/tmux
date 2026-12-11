@@ -2763,6 +2763,15 @@ window_pane_default_cursor(struct window_pane *wp)
 	if (window_pane_mode(wp) != WINDOW_PANE_COPY_MODE &&
 	    window_pane_mode(wp) != WINDOW_PANE_VIEW_MODE) {
 		if (s == &wp->base) {
+			struct screen	tmp;
+
+			memset(&tmp, 0, sizeof tmp);
+			screen_set_default_cursor(&tmp, wp->options);
+			if (wp->actor != NULL &&
+			    wp->base.default_ccolour == tmp.default_ccolour &&
+			    wp->base.default_cstyle == tmp.default_cstyle &&
+			    wp->base.default_mode == tmp.default_mode)
+				return;
 			pane_actor_acquire_main(wp);
 			screen_set_default_cursor(&wp->base, wp->options);
 			pane_actor_release_main(wp);

@@ -708,12 +708,6 @@ ckpt_reader_verify_end(struct ckpt_reader *r, char **cause)
 	return (0);
 }
 
-uint64_t
-ckpt_reader_chunk_remaining(const struct ckpt_reader *r)
-{
-	return (r->in_chunk ? r->cur_left : 0);
-}
-
 size_t
 ckpt_reader_peek(struct ckpt_reader *r, const u_char **ptr)
 {

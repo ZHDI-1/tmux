@@ -365,7 +365,7 @@ server_restart_start(struct client *initiator, const char *target_arg,
 	    (unsigned long long)(t3 - t2));
 
 	/* Arm transport with validated checkpoint, listen socket, & PTY FDs. */
-	if (tr->arm(target, server_get_fd(), ckpt_fd, fds, fd_count, next_gen,
+	if (tr->arm(server_get_fd(), ckpt_fd, fds, fd_count, next_gen,
 	    cause) != 0)
 		goto rollback;
 
@@ -473,18 +473,16 @@ rollback_pre_ckpt:
 }
 
 int
-server_restart_exec_finish(int listen_fd, char **cause)
+server_restart_exec_finish(char **cause)
 {
 	const struct restart_transport_ops	*tr = restart_exec_get_ops();
-	const struct pane_runtime_ops		*rt = pane_runtime_get_ops();
 
 	if (event_initialized(&restart_state.drain_timer))
 		evtimer_del(&restart_state.drain_timer);
 	if (event_initialized(&restart_state.wake_ev))
 		event_del(&restart_state.wake_ev);
 
-	rt->prepare_exec_fds(restart_state.rt_ctx);
-	return (tr->exec_handoff(listen_fd, cause));
+	return (tr->exec_handoff(cause));
 }
 
 static void

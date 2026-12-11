@@ -67,27 +67,16 @@ static TAILQ_HEAD(screen_write_free_items, screen_write_citem)
     screen_write_citem_freelist =
     TAILQ_HEAD_INITIALIZER(screen_write_citem_freelist);
 
-static __thread struct screen_write_free_items screen_write_worker_items;
-
-static struct screen_write_free_items *
-screen_write_free_items(void)
-{
-	if (!pane_worker_thread)
-		return (&screen_write_citem_freelist);
-	if (screen_write_worker_items.tqh_last == NULL)
-		TAILQ_INIT(&screen_write_worker_items);
-	return (&screen_write_worker_items);
-}
-
 static struct screen_write_citem *
 screen_write_get_citem(void)
 {
-	struct screen_write_free_items *items = screen_write_free_items();
 	struct screen_write_citem *ci;
 
-	ci = TAILQ_FIRST(items);
+	if (pane_worker_thread)
+		fatalx("%s: called from worker thread", __func__);
+	ci = TAILQ_FIRST(&screen_write_citem_freelist);
 	if (ci != NULL) {
-		TAILQ_REMOVE(items, ci, entry);
+		TAILQ_REMOVE(&screen_write_citem_freelist, ci, entry);
 		memset(ci, 0, sizeof *ci);
 		return (ci);
 	}
@@ -97,21 +86,9 @@ screen_write_get_citem(void)
 static void
 screen_write_free_citem(struct screen_write_citem *ci)
 {
-	struct screen_write_free_items *items = screen_write_free_items();
-
-	TAILQ_INSERT_TAIL(items, ci, entry);
-}
-
-void
-screen_write_worker_cleanup(void)
-{
-	struct screen_write_free_items *items = screen_write_free_items();
-	struct screen_write_citem *ci;
-
-	while ((ci = TAILQ_FIRST(items)) != NULL) {
-		TAILQ_REMOVE(items, ci, entry);
-		free(ci);
-	}
+	if (pane_worker_thread)
+		fatalx("%s: called from worker thread", __func__);
+	TAILQ_INSERT_TAIL(&screen_write_citem_freelist, ci, entry);
 }
 
 /* Keep conservative bounds on lines with collected items. */
@@ -2977,7 +2954,9 @@ screen_write_collect_clear(struct screen_write_ctx *ctx, u_int y, u_int n)
 		return;
 	for (i = y; i < y + n; i++) {
 		cl = &ctx->s->write_list[i];
-		TAILQ_CONCAT(screen_write_free_items(), &cl->items, entry);
+		if (pane_worker_thread)
+			fatalx("%s: called from worker thread", __func__);
+		TAILQ_CONCAT(&screen_write_citem_freelist, &cl->items, entry);
 	}
 }
 

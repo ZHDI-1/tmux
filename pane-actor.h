@@ -40,7 +40,6 @@ enum pane_qos_tier {
 	PANE_QOS_FOCUSED    = 0, /* P1: Active pane on >=1 attached client -> V pool */
 	PANE_QOS_VISIBLE    = 1, /* P2: Other visible pane on >=1 attached client -> V pool */
 	PANE_QOS_BACKGROUND = 2, /* P3: Hidden window / detached session -> M pool */
-	PANE_QOS_REFLOW     = 3, /* P4: Heavy async width reflow / large-grid retire */
 };
 
 /* Actor ownership & execution state machine (stored in atomic uint32_t). */
@@ -65,8 +64,7 @@ enum input_barrier_kind {
 
 /* Ordered asynchronous side effects pushed from PaneActor to Main. */
 enum pane_side_effect_type {
-	SE_ACTIVITY = 0,     /* Throttled activity + bytes/output_generation update */
-	SE_BELL,             /* C0 BEL -> events_fire_pane("pane-bell") + WINDOW_BELL */
+	SE_BELL = 0,         /* C0 BEL -> events_fire_pane("pane-bell") + WINDOW_BELL */
 	SE_TITLE_SET,        /* OSC 0/2 / non-G APC title */
 	SE_TITLE_PUSH,       /* CSI 22 t */
 	SE_TITLE_POP,        /* CSI 23 t */
@@ -81,7 +79,6 @@ enum pane_side_effect_type {
 	SE_DSR_THEME,        /* CSI ?996 n theme query reply */
 	SE_PTY_REPLY,        /* Class-(c) exact-offset reply (flags: add) */
 	SE_PIPE_DATA,        /* Ordered raw pane output for pipe-pane -O (flags: pipe_gen) */
-	SE_BARRIER_REQUIRED, /* Class-(d) sequence hit: actor in PA_HANDOFF_MAIN */
 	SE_EOF,              /* PTY read returned 0 or fatal errno */
 };
 
@@ -97,7 +94,6 @@ struct pane_side_effect {
 
 /* Immutable option/geometry snapshot mirrored from Main to PaneActor. */
 struct pane_actor_config {
-	uint32_t	gen;
 	uint8_t		scroll_on_clear;
 	uint8_t		extended_keys;       /* 0 / 1 / 2 */
 	uint8_t		set_clipboard;       /* 0 / 1 / 2 */
@@ -115,7 +111,6 @@ extern int		grid_memory_enabled;
 
 /* Lifecycle & global pool initialization. */
 void	 pane_actors_init(void);
-void	 pane_actors_set_time(time_t);
 
 /* Per-pane actor lifecycle (replaces old pane_io_* API). */
 int	 pane_actor_start(struct window_pane *);
@@ -154,18 +149,16 @@ void	 pane_actor_scroll_stats(const struct window_pane *, u_int *, u_int *,
 int	 pane_actor_resize(struct window_pane *);
 int	 pane_actor_resize_pending(struct window_pane *);
 void	 pane_actor_pty_resize_flushed(struct window_pane *);
-int	 pane_actor_resize_copy(struct window_pane *);
+int	 pane_actor_submit_copy_job(struct window_pane *, struct screen *,
+	     u_int, u_int, u_int, u_int, u_int, u_int, uint64_t);
 void	 pane_actor_apply_copy_job(struct pane_copy_job *, struct screen *,
 	     u_int *, u_int *, u_int *, u_int *);
 uint64_t pane_actor_copy_job_token(const struct pane_copy_job *);
 void	 pane_actor_copy_job_free(struct pane_copy_job *);
 
 /* Copy-mode callbacks implemented in window-copy.c. */
-int	 window_copy_actor_submit(struct window_pane *, struct pane_actor *);
 int	 window_copy_actor_finish(struct window_pane *, struct pane_copy_job *);
 void	 window_copy_actor_rollback(struct window_pane *);
-int	 pane_actor_submit_copy_job(struct pane_actor *, struct screen *,
-	     u_int, u_int, u_int, u_int, u_int, u_int, uint64_t);
 
 /* Worker-side hooks called from input.c / image.c during headless parsing. */
 int	 pane_actor_push_se(struct pane_actor *, enum pane_side_effect_type,
@@ -180,7 +173,7 @@ int	 input_has_kitty_images(const struct input_ctx *);
 
 /* Input parser actor entry points implemented in input.c. */
 size_t	 input_actor_parse(struct input_ctx *, struct pane_actor *,
-	     struct screen *, const u_char *, size_t, int);
+	     struct screen *, const u_char *, size_t);
 int	 input_actor_is_paused(const struct input_ctx *);
 int	 input_actor_did_yield(const struct input_ctx *);
 uint64_t input_actor_ground_deadline(const struct input_ctx *);
@@ -198,7 +191,6 @@ void	 pane_actor_export_pending(struct window_pane *,
 	     struct pane_pending_io *);
 void	 pane_actor_resume_pool(void);
 void	 pane_actor_resume_pane(struct window_pane *);
-void	 pane_actor_verify_cloexec(void);
 u_int	 pane_actor_active_threads(void);
 
 #endif /* TMUX_PANE_ACTOR_H */

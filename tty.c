@@ -281,6 +281,13 @@ tty_write_callback(__unused int fd, __unused short events, void *data)
 	}
 	log_debug("%s: wrote %d bytes (of %zu)", c->name, nwrite, size);
 
+	if (tty->flags & TTY_SYNCING) {
+		if ((size_t)nwrite >= tty->sync_offset)
+			tty->sync_offset = 0;
+		else
+			tty->sync_offset -= nwrite;
+	}
+
 	if (c->redraw > 0) {
 		if ((size_t)nwrite >= c->redraw)
 			c->redraw = 0;
@@ -422,6 +429,9 @@ tty_start_tty(struct tty *tty)
 	tty_start_start_timer(tty);
 
 	tty->flags |= TTY_STARTED;
+	if (EVBUFFER_LENGTH(tty->out) != 0 &&
+	    !event_pending(&tty->event_out, EV_WRITE, NULL))
+		event_add(&tty->event_out, NULL);
 	tty_invalidate(tty);
 
 	if (tty->ccolour != -1)

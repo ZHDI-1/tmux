@@ -933,7 +933,7 @@ restart_is_pty_master(int fd)
 }
 
 static int
-restart_exec_arm(const char *target_path, int listen_fd, int checkpoint_fd,
+restart_exec_arm(int listen_fd, int checkpoint_fd,
     const struct restart_fd_entry *fds, size_t count, uint32_t generation,
     char **cause)
 {
@@ -956,12 +956,9 @@ restart_exec_arm(const char *target_path, int listen_fd, int checkpoint_fd,
 	restart_exec_disarm();
 
 	if (bin_fd == -1 || rpath == NULL) {
-		if (bin_fd != -1)
-			close(bin_fd);
-		free(rpath);
-		if (restart_open_verified_binary(target_path, &bin_fd, &rpath,
-		    &bin_sb, cause) != 0)
-			return (-1);
+		xasprintf(cause,
+		    "restart arm called without verified probed target");
+		goto fail;
 	}
 
 	/* Verify and normalize listening socket >= 3 BEFORE commit! */
@@ -1066,7 +1063,7 @@ restart_clear_cloexec(int fd, int *saved)
 }
 
 static int
-restart_exec_handoff(int listen_fd, char **cause)
+restart_exec_handoff(char **cause)
 {
 	extern char	**environ;
 	char		*handoff = NULL, *argv0 = NULL;
@@ -1077,21 +1074,22 @@ restart_exec_handoff(int listen_fd, char **cause)
 	struct stat	 cur_sb;
 	size_t		 k, cleared = 0;
 
-	if (!restart_armed) {
+	if (!restart_armed || restart_armed_path == NULL) {
 		xasprintf(cause, "no restart is armed");
-		return (-1);
-	}
-	use_lfd = restart_armed_listen_fd >= 3 ? restart_armed_listen_fd :
-	    listen_fd;
-	if (lseek(restart_armed_ckpt_fd, 0, SEEK_SET) == -1) {
-		xasprintf(cause, "cannot rewind checkpoint before exec: %s",
-		    strerror(errno));
 		restart_exec_disarm();
 		return (-1);
 	}
-
-	if (use_lfd < 3 || use_lfd == restart_armed_ckpt_fd) {
-		xasprintf(cause, "invalid normalized listen fd %d", use_lfd);
+	use_lfd = restart_armed_listen_fd;
+	if (use_lfd < 3 || restart_armed_ckpt_fd < 3 ||
+	    use_lfd == restart_armed_ckpt_fd) {
+		xasprintf(cause, "inconsistent armed restart descriptors "
+		    "(listen=%d ckpt=%d)", use_lfd, restart_armed_ckpt_fd);
+		restart_exec_disarm();
+		return (-1);
+	}
+	if (lseek(restart_armed_ckpt_fd, 0, SEEK_SET) == -1) {
+		xasprintf(cause, "cannot rewind checkpoint before exec: %s",
+		    strerror(errno));
 		restart_exec_disarm();
 		return (-1);
 	}
@@ -1155,24 +1153,24 @@ restart_exec_handoff(int listen_fd, char **cause)
 	 * this immediately before exec shrinks the TOCTOU window and routes
 	 * mismatch through the full fail_partial FD/env restoration path.
 	 */
-	if (restart_armed_bin_fd != -1 &&
-	    (fstat(restart_armed_bin_fd, &cur_sb) != 0 ||
-	    !restart_stat_unchanged(&cur_sb, &restart_armed_sb))) {
+	if (restart_armed_bin_fd < 0) {
+		saved_errno = EBADF;
+		goto fail_exec_env;
+	}
+	if (fstat(restart_armed_bin_fd, &cur_sb) != 0 ||
+	    !restart_stat_unchanged(&cur_sb, &restart_armed_sb)) {
 		saved_errno = ETXTBSY;
 		goto fail_exec_env;
 	}
 
 	log_close();
 #ifdef __linux__
-	if (restart_armed_bin_fd != -1) {
-		fexecve(restart_armed_bin_fd, argv, environ);
-		saved_errno = errno;
-	} else
+	fexecve(restart_armed_bin_fd, argv, environ);
+	saved_errno = errno;
+#else
+	execv(restart_armed_path, argv);
+	saved_errno = errno;
 #endif
-	{
-		execv(restart_armed_path, argv);
-		saved_errno = errno;
-	}
 
 	/* exec failed: restore old server cleanly! */
 	log_open("server");

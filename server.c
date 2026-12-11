@@ -316,7 +316,7 @@ server_start(struct tmuxproc *client, uint64_t flags, struct event_base *base,
 			proc_reset_exit(server_proc);
 			continue;
 		}
-		if (server_restart_exec_finish(server_fd, &cause) == 0)
+		if (server_restart_exec_finish(&cause) == 0)
 			break;
 		server_add_message("restart-server failed: %s",
 		    cause != NULL ? cause : "exec error");
@@ -499,7 +499,6 @@ server_loop(void)
 	u_int		 items;
 
 	current_time = time(NULL);
-	pane_actors_set_time(current_time);
 
 	if (server_restart_is_committed()) {
 		server_client_exit_loop();

@@ -148,15 +148,6 @@ grid_rows_reclaim(u_int budget)
 	return (retired_rows != NULL);
 }
 
-/* A published parse may retire both scrollback leaves and a copied path. */
-void
-grid_rows_reclaim_scrolled(u_int rows)
-{
-	if (retired_rows == NULL)
-		return;
-	grid_rows_reclaim(8 + 2 * (rows >> ROW_SHIFT));
-}
-
 static struct grid_row_branch *
 row_branch_private(struct grid_row_node **link, u_int level,
     int private_tree)

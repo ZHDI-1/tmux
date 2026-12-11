@@ -218,18 +218,6 @@ image_backend_get_flags(struct tty *tty)
 	return (tty->image_backend->get_flags(tty));
 }
 
-/* Map an image grid cell to text for the selected backend. */
-const struct grid_cell *
-image_map_cell(struct tty *tty, struct grid *gd, u_int x, u_int y,
-    const struct grid_cell *gc, struct grid_cell *out, int *empty)
-{
-	image_map_cb map_cell = image_prepare_map(tty, gd, y);
-
-	if (map_cell == NULL)
-		return (gc);
-	return (map_cell(tty, gd, x, y, gc, out, empty));
-}
-
 /*
  * Select mapping once for a synchronous row draw. Terminal features and cell
  * pixels cannot change while tty_draw_line is dispatching that row's cells.
@@ -540,39 +528,6 @@ image_store_prune(struct grid *gd)
 			gd->images = NULL;
 		}
 	}
-}
-
-/* Add a source rectangle at absolute grid coordinates. */
-void
-image_grid_add(struct grid *gd, struct image *im, u_int x, u_int y,
-    u_int src_x, u_int src_y, u_int sx, u_int sy)
-{
-	struct image_geom	*ig;
-	struct image_placement	*plmt;
-	struct image_line	*line;
-	u_int			 rows = gd->hsize + gd->sy, row;
-
-	if (sx == 0 || sy == 0 || x >= gd->sx || y >= rows)
-		return;
-	ig = image_get_geometry(im);
-	if (src_x >= ig->sx || src_y >= ig->sy)
-		return;
-
-	if (sx > gd->sx - x)
-		sx = gd->sx - x;
-	if (sx > ig->sx - src_x)
-		sx = ig->sx - src_x;
-	if (sy > rows - y)
-		sy = rows - y;
-	if (sy > ig->sy - src_y)
-		sy = ig->sy - src_y;
-
-	plmt = image_placement_create(gd, im, 1);
-	for (row = 0; row < sy; row++) {
-		line = image_line_get(gd, y + row);
-		image_span_add(line, plmt, x, sx, src_x, src_y + row);
-	}
-	grid_dirty_mark_images(gd);
 }
 
 /* Remove the covered part of one span. Returns 1 if span changed. */

@@ -66,8 +66,6 @@ static u_int global_count_atomic;
 static u_int global_retired_sets;
 
 struct hyperlinks_uri {
-	struct hyperlinks	*tree;
-
 	u_int			 inner;
 	const char		*internal_id;
 	char			 external_id[24];
@@ -543,7 +541,6 @@ hyperlinks_put(struct hyperlinks *hl, const char *uri_in,
 		hl->next_inner = 1;
 	hlu->internal_id = internal_id;
 	hlu->uri = uri;
-	hlu->tree = hl;
 	if (*internal_id != '\0')
 		RB_INSERT(hyperlinks_by_uri_tree, &hl->by_uri, hlu);
 	RB_INSERT(hyperlinks_by_inner_tree, &hl->by_inner, hlu);
@@ -651,14 +648,15 @@ hyperlinks_gc(void)
 	hyperlinks_free_list(&doomed);
 }
 
-/* Get hyperlink by inner number (main thread only). */
-int
-hyperlinks_get(struct hyperlinks *hl, u_int inner, const char **uri_out,
+/* Shared lookup by inner number (main thread only; preserves epoch tracking). */
+static int
+hyperlinks_lookup(struct hyperlinks *hl, u_int inner, const char **uri_out,
     const char **internal_id_out, const char **external_id_out)
 {
 	struct hyperlinks_uri	find, *hlu;
 	struct hyperlinks_list	doomed = TAILQ_HEAD_INITIALIZER(doomed);
 	uint64_t		cur_epoch;
+	int			found = 0;
 
 	if (hl == NULL || inner == 0)
 		return (0);
@@ -668,22 +666,30 @@ hyperlinks_get(struct hyperlinks *hl, u_int inner, const char **uri_out,
 	cur_epoch = __atomic_load_n(&hyperlinks_main_epoch, __ATOMIC_ACQUIRE);
 	hyperlinks_drain_retired_locked(hl, &doomed, cur_epoch);
 	hlu = RB_FIND(hyperlinks_by_inner_tree, &hl->by_inner, &find);
-	if (hlu == NULL) {
-		pthread_mutex_unlock(&hl->lock);
-		hyperlinks_free_list(&doomed);
-		return (0);
+	if (hlu != NULL) {
+		hl->touched_epoch = cur_epoch;
+		hl->has_touched = 1;
+		if (uri_out != NULL)
+			*uri_out = hlu->uri;
+		if (internal_id_out != NULL)
+			*internal_id_out = hlu->internal_id;
+		if (external_id_out != NULL)
+			*external_id_out = hlu->external_id;
+		found = 1;
 	}
-	hl->touched_epoch = cur_epoch;
-	hl->has_touched = 1;
-	if (internal_id_out != NULL)
-		*internal_id_out = hlu->internal_id;
-	if (external_id_out != NULL)
-		*external_id_out = hlu->external_id;
-	*uri_out = hlu->uri;
 	pthread_mutex_unlock(&hl->lock);
 
 	hyperlinks_free_list(&doomed);
-	return (1);
+	return (found);
+}
+
+/* Get hyperlink by inner number (main thread only). */
+int
+hyperlinks_get(struct hyperlinks *hl, u_int inner, const char **uri_out,
+    const char **internal_id_out, const char **external_id_out)
+{
+	return (hyperlinks_lookup(hl, inner, uri_out, internal_id_out,
+	    external_id_out));
 }
 
 /* Initialize hyperlink set. */
@@ -815,30 +821,5 @@ int
 hyperlinks_get_entry(struct hyperlinks *hl, u_int inner,
     const char **internal_id, const char **uri)
 {
-	struct hyperlinks_uri	find, *hlu;
-	struct hyperlinks_list	doomed = TAILQ_HEAD_INITIALIZER(doomed);
-	uint64_t		cur_epoch;
-	int			found = 0;
-
-	if (hl == NULL || inner == 0)
-		return (0);
-	find.inner = inner;
-
-	pthread_mutex_lock(&hl->lock);
-	cur_epoch = __atomic_load_n(&hyperlinks_main_epoch, __ATOMIC_ACQUIRE);
-	hyperlinks_drain_retired_locked(hl, &doomed, cur_epoch);
-	hlu = RB_FIND(hyperlinks_by_inner_tree, &hl->by_inner, &find);
-	if (hlu != NULL) {
-		hl->touched_epoch = cur_epoch;
-		hl->has_touched = 1;
-		if (internal_id != NULL)
-			*internal_id = hlu->internal_id;
-		if (uri != NULL)
-			*uri = hlu->uri;
-		found = 1;
-	}
-	pthread_mutex_unlock(&hl->lock);
-
-	hyperlinks_free_list(&doomed);
-	return (found);
+	return (hyperlinks_lookup(hl, inner, uri, internal_id, NULL));
 }

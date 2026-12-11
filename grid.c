@@ -292,6 +292,36 @@ grid_retain_line(struct grid_line *dst, const struct grid_line *src)
 	}
 }
 
+/*
+ * Share one viewport line between src and dst, retaining any live cell/extd
+ * buffers and marking BOTH headers shared so future mutations copy-on-write.
+ */
+void
+grid_share_line(struct grid_line *dst, struct grid_line *src)
+{
+	*dst = *src;
+	if (src->celldata != NULL) {
+		xpool_retain(src->celldata);
+		src->shared |= GRID_SHARE_CELLS;
+		dst->shared |= GRID_SHARE_CELLS;
+	}
+	if (src->extddata != NULL) {
+		xpool_retain(src->extddata);
+		src->shared |= GRID_SHARE_EXTD;
+		dst->shared |= GRID_SHARE_EXTD;
+	}
+}
+
+/* Share sy contiguous viewport rows between src and dst. */
+void
+grid_share_viewport(struct grid_line *dst, struct grid_line *src, u_int sy)
+{
+	u_int	y;
+
+	for (y = 0; y < sy; y++)
+		grid_share_line(&dst[y], &src[y]);
+}
+
 static void *
 grid_acquire_payload(void *buffer, size_t used, size_t capacity)
 {
@@ -460,7 +490,7 @@ grid_dirty_mark_vp(struct grid *gd, u_int vp_y, u_int x0, u_int x1)
 	if (sp->x0 >= sp->x1) {
 		sp->x0 = x0;
 		sp->x1 = x1;
-		if (++d->dirty_count > GRID_DIRTY_MAX_ROWS)
+		if (++d->dirty_count > GRID_DIRTY_ROW_LIMIT(d->sy))
 			d->full = 1;
 	} else {
 		if (x0 < sp->x0)
@@ -498,7 +528,7 @@ grid_dirty_mark(struct grid *gd, u_int px, u_int py, u_int nx, u_int ny)
 		if (sp->x0 >= sp->x1) {
 			sp->x0 = x0;
 			sp->x1 = x1;
-			if (++d->dirty_count > GRID_DIRTY_MAX_ROWS) {
+			if (++d->dirty_count > GRID_DIRTY_ROW_LIMIT(d->sy)) {
 				d->full = 1;
 				return;
 			}

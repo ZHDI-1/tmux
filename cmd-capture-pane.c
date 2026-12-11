@@ -315,14 +315,11 @@ cmd_capture_pane_history(struct args *args, struct cmdq_item *item,
 		    item, &causeE);
 
 	/*
-	 * Re-sync full history AFTER expanding -S/-E because format variables
-	 * like #{pane_tabs} or #{cursor_character} can install a viewport-only
-	 * snapshot onto wp->base during bound expansion.
+	 * Choose the target screen AFTER expanding -S/-E (formats like
+	 * #{history_bytes} or #{cursor_character} may sync wp->base). Only
+	 * request full history from the actor when reading wp->base and bounds
+	 * reach above the viewport or a resize is pending.
 	 */
-	if (!args_has(args, 'a'))
-		pane_actor_sync_screen(wp, 1);
-
-	sx = screen_size_x(&wp->base);
 	if (args_has(args, 'a')) {
 		gd = wp->base.saved_grid;
 		if (gd == NULL) {
@@ -335,19 +332,20 @@ cmd_capture_pane_history(struct args *args, struct cmdq_item *item,
 			return (xstrdup(""));
 		}
 		s = &wp->base;
-	} else if (args_has(args, 'M')) {
-		wme = TAILQ_FIRST(&wp->modes);
-		if (wme != NULL && wme->mode->get_screen != NULL) {
-			s = wme->mode->get_screen (wme);
-			gd = s->grid;
-		} else {
-			s = &wp->base;
-			gd = wp->base.grid;
-		}
+	} else if (args_has(args, 'M') &&
+	    (wme = TAILQ_FIRST(&wp->modes)) != NULL &&
+	    wme->mode->get_screen != NULL) {
+		s = wme->mode->get_screen (wme);
+		gd = s->grid;
 	} else {
+		int need_hist = S_dash || (causeS == NULL && nS < 0) ||
+		    (causeE == NULL && nE < 0) || pane_actor_resize_pending(wp);
+
+		pane_actor_sync_screen(wp, need_hist);
 		s = &wp->base;
 		gd = wp->base.grid;
 	}
+	sx = screen_size_x(s);
 
 	if (S_dash)
 		top = 0;

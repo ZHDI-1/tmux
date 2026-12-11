@@ -70,7 +70,6 @@ pane_actors_init_grid_memory(void)
 #define PAUSE_ACQUIRE_MAIN	(1U << 0)
 #define PAUSE_SYNC_SNAP		(1U << 1)
 #define PAUSE_SYNC_VIEWPORT	(1U << 2)
-#define PAUSE_RESIZE		(1U << 3)
 #define PAUSE_MAIN_URGENT	(PAUSE_ACQUIRE_MAIN | PAUSE_SYNC_SNAP | \
 				 PAUSE_SYNC_VIEWPORT)
 
@@ -83,7 +82,6 @@ struct pane_render_frame {
 	int			 mode;
 	int			 cstyle, ccolour;
 	u_int			 hsize_hint;
-	uint64_t		 frame_seq;
 	int			 incremental;
 	int			 from_sync;
 	int			 scrolled;
@@ -96,7 +94,6 @@ struct pane_render_frame {
 #ifdef ENABLE_IMAGES
 	struct image_store	*images;
 #endif
-	int			 full_redraw;
 };
 
 /* Standalone copy-mode async reflow job executed on Background Pool P4. */
@@ -132,13 +129,10 @@ struct pane_actor_pub_meta {
 	int		is_alt;
 	uint64_t	bytes_received;
 	uint64_t	scroll_generation;
-	uint64_t	last_output_ns;
-	uint64_t	frame_seq;
 };
 
 struct pane_actor {
 	/* Immutable / Main-setup fields. */
-	u_int				 pane_id;
 	struct window_pane		*wp;       /* Main ONLY; never deref on worker */
 	int				 pty_fd;
 	uint32_t			 preferred_worker;
@@ -281,6 +275,7 @@ struct pane_actor_pool {
 	u_int			 epoll_live;   /* atomic */
 	int			 epoll_started; /* Main only */
 	int			 epoll_failed; /* atomic */
+	int			 poller_errno; /* atomic */
 	u_int			 acquire_waiters; /* atomic */
 	uint64_t		 urgent_epoch; /* atomic */
 	u_int			 active_panes; /* Main only */
@@ -307,7 +302,6 @@ struct pane_actor_pool {
 	struct pane_bg_worker	 bg[PANE_BG_MAX];
 	uint64_t		 steal_epoch;  /* atomic */
 	pthread_mutex_t		 reflow_mutex;
-	pthread_cond_t		 reflow_cond;
 	struct pane_actor	*reflow_head, *reflow_tail;
 	struct pane_copy_job	*copy_head, *copy_tail;
 	u_int			 copy_skip;    /* reflow_mutex: copy fairness guard */
@@ -333,7 +327,6 @@ struct pane_actor_pool {
 	uint64_t		 vis_epoch;
 };
 
-static time_t		 server_time_atomic;
 static struct pane_actor_pool pool;
 
 static void	 pane_actor_main_drain_cb(int, short, void *);
@@ -710,7 +703,7 @@ pane_actor_build_frame(struct pane_actor *actor, int had_old, int from_sync)
 
 	can_inc = (!force_full && dirty != NULL && !dirty->full &&
 	    !dirty->images_dirty &&
-	    dirty->dirty_count <= GRID_DIRTY_MAX_ROWS &&
+	    dirty->dirty_count <= GRID_DIRTY_ROW_LIMIT(gd->sy) &&
 	    dirty->sx == gd->sx && dirty->sy == gd->sy &&
 	    gd->sx == actor->last_pub_sx && gd->sy == actor->last_pub_sy &&
 	    !has_sized && !actor->last_pub_had_sized_text);
@@ -721,7 +714,7 @@ pane_actor_build_frame(struct pane_actor *actor, int had_old, int from_sync)
 			if (dirty->rows[y].x0 < dirty->rows[y].x1)
 				ndirty++;
 		}
-		if (ndirty > GRID_DIRTY_MAX_ROWS)
+		if (ndirty > GRID_DIRTY_ROW_LIMIT(gd->sy))
 			can_inc = 0;
 	}
 
@@ -738,7 +731,6 @@ pane_actor_build_frame(struct pane_actor *actor, int had_old, int from_sync)
 	f->cstyle = s->cstyle;
 	f->ccolour = s->ccolour;
 	f->hsize_hint = gd->hsize;
-	f->frame_seq = ++actor->pub_meta.frame_seq;
 	f->from_sync = from_sync;
 
 	if (can_inc) {
@@ -754,26 +746,14 @@ pane_actor_build_frame(struct pane_actor *actor, int had_old, int from_sync)
 			idx = 0;
 			for (y = 0; y < gd->sy && idx < ndirty; y++) {
 				struct grid_dirty_span *sp = &dirty->rows[y];
-				struct grid_line *src, *dst;
 
 				if (sp->x0 >= sp->x1)
 					continue;
 				f->dirty_rows[idx].y = y;
 				f->dirty_rows[idx].x0 = sp->x0;
 				f->dirty_rows[idx].x1 = sp->x1;
-				src = &gd->viewport[y];
-				dst = &f->viewport[idx];
-				*dst = *src;
-				if (src->celldata != NULL) {
-					xpool_retain(src->celldata);
-					src->shared |= GRID_SHARE_CELLS;
-					dst->shared |= GRID_SHARE_CELLS;
-				}
-				if (src->extddata != NULL) {
-					xpool_retain(src->extddata);
-					src->shared |= GRID_SHARE_EXTD;
-					dst->shared |= GRID_SHARE_EXTD;
-				}
+				grid_share_line(&f->viewport[idx],
+				    &gd->viewport[y]);
 				idx++;
 			}
 		}
@@ -782,25 +762,8 @@ pane_actor_build_frame(struct pane_actor *actor, int had_old, int from_sync)
 		return (f);
 	}
 
-	f->full_redraw = 1;
 	f->viewport = xcalloc(gd->sy, sizeof *f->viewport);
-
-	for (y = 0; y < gd->sy; y++) {
-		struct grid_line *src = &gd->viewport[y];
-		struct grid_line *dst = &f->viewport[y];
-
-		*dst = *src;
-		if (src->celldata != NULL) {
-			xpool_retain(src->celldata);
-			src->shared |= GRID_SHARE_CELLS;
-			dst->shared |= GRID_SHARE_CELLS;
-		}
-		if (src->extddata != NULL) {
-			xpool_retain(src->extddata);
-			src->shared |= GRID_SHARE_EXTD;
-			dst->shared |= GRID_SHARE_EXTD;
-		}
-	}
+	grid_share_viewport(f->viewport, gd->viewport, gd->sy);
 
 	/* Only copy OSC 66 spans if actually present in the visible viewport. */
 	if (gd->sized_text != NULL && text_sizing_visible(gd)) {
@@ -963,27 +926,11 @@ pane_actor_build_screen_snapshot(struct screen *src, int want_history)
 		dst->grid->scroll_added = src->grid->scroll_added;
 		dst->grid->scroll_collected = src->grid->scroll_collected;
 	} else {
-		u_int y;
-
 		dst->grid = grid_create(src->grid->sx, src->grid->sy,
 		    src->grid->hlimit);
 		dst->grid->flags = src->grid->flags;
-		for (y = 0; y < src->grid->sy; y++) {
-			struct grid_line *sg = &src->grid->viewport[y];
-			struct grid_line *dg = &dst->grid->viewport[y];
-
-			*dg = *sg;
-			if (sg->celldata != NULL) {
-				xpool_retain(sg->celldata);
-				sg->shared |= GRID_SHARE_CELLS;
-				dg->shared |= GRID_SHARE_CELLS;
-			}
-			if (sg->extddata != NULL) {
-				xpool_retain(sg->extddata);
-				sg->shared |= GRID_SHARE_EXTD;
-				dg->shared |= GRID_SHARE_EXTD;
-			}
-		}
+		grid_share_viewport(dst->grid->viewport, src->grid->viewport,
+		    src->grid->sy);
 		if (src->grid->sized_text != NULL &&
 		    text_sizing_visible(src->grid))
 			text_sizing_copy(dst->grid, 0, src->grid,
@@ -1026,8 +973,7 @@ pane_actor_screen_free_partial(struct screen *s)
 }
 
 static void
-pane_actor_update_pub_meta(struct pane_actor *actor, uint64_t bytes_delta,
-    uint64_t now_ns)
+pane_actor_update_pub_meta(struct pane_actor *actor, uint64_t bytes_delta)
 {
 	struct screen *s = &actor->live_screen;
 
@@ -1052,12 +998,9 @@ pane_actor_update_pub_meta(struct pane_actor *actor, uint64_t bytes_delta,
 	    __ATOMIC_RELEASE);
 	__atomic_store_n(&actor->pub_meta.scroll_generation,
 	    s->grid->scroll_generation, __ATOMIC_RELAXED);
-	if (bytes_delta != 0) {
+	if (bytes_delta != 0)
 		__atomic_add_fetch(&actor->pub_meta.bytes_received, bytes_delta,
 		    __ATOMIC_RELEASE);
-		__atomic_store_n(&actor->pub_meta.last_output_ns, now_ns,
-		    __ATOMIC_RELAXED);
-	}
 }
 
 static void
@@ -1094,7 +1037,6 @@ pane_actor_retire_grid_async(struct grid *gd)
 	pool.global_retired_grids = node;
 	__atomic_add_fetch(&pool.reflow_pending, 1, __ATOMIC_RELEASE);
 	__atomic_add_fetch(&pool.urgent_epoch, 1, __ATOMIC_ACQ_REL);
-	pthread_cond_signal(&pool.reflow_cond);
 	pthread_mutex_unlock(&pool.reflow_mutex);
 	pane_actor_wake_any_bg();
 }
@@ -1220,7 +1162,6 @@ pane_actor_enqueue(struct pane_actor *actor, int to_reflow)
 		    PAUSE_MAIN_URGENT)
 			__atomic_add_fetch(&pool.urgent_epoch, 1,
 			    __ATOMIC_SEQ_CST);
-		pthread_cond_signal(&pool.reflow_cond);
 		pthread_mutex_unlock(&pool.reflow_mutex);
 		pane_actor_wake_any_bg();
 		return;
@@ -1292,12 +1233,10 @@ static void
 pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 {
 	u_char			 stack_buf[PANE_READ_CHUNK];
-	struct pane_actor_config cfg;
 	uint32_t		 tier, preq;
 	uint64_t		 t0, now, max_ns;
 	size_t			 max_bytes, total_bytes = 0;
 	int			 hit_eagain = 0, hit_barrier = 0, se_full = 0;
-	int			 scroll_on_clear;
 
 	pane_worker_time = time(NULL);
 
@@ -1363,9 +1302,6 @@ pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 		}
 	}
 #endif
-
-	pane_actor_get_config(actor, &cfg);
-	scroll_on_clear = cfg.scroll_on_clear;
 
 	tier = __atomic_load_n(&actor->qos_tier, __ATOMIC_ACQUIRE);
 	if (tier <= PANE_QOS_VISIBLE) {
@@ -1446,7 +1382,7 @@ pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 		}
 
 		used = input_actor_parse(actor->ictx, actor,
-		    &actor->live_screen, buf, len, scroll_on_clear);
+		    &actor->live_screen, buf, len);
 		total_bytes += used;
 		if (used != 0) {
 			uint32_t pgen = __atomic_load_n(&actor->pipe_out_gen,
@@ -1497,7 +1433,7 @@ pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 	    actor->live_screen.saved_grid->images != NULL) ||
 	    input_has_kitty_images(actor->ictx)) ? 1 : 0, __ATOMIC_RELEASE);
 #endif
-	pane_actor_update_pub_meta(actor, total_bytes, now);
+	pane_actor_update_pub_meta(actor, total_bytes);
 	pane_actor_update_deadline(actor);
 
 	/* Service any sync snapshot that arrived during the last chunk. */
@@ -1560,10 +1496,7 @@ pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 			xpool_worker_drain();
 	}
 
-	/* Push barrier SE & apply hard-watermark reclaim before locking ctrl_mutex. */
-	if (hit_barrier)
-		(void)pane_actor_push_se(actor, SE_BARRIER_REQUIRED, 0,
-		    0, pane_worker_time, NULL, 0);
+	/* Apply hard-watermark reclaim before locking ctrl_mutex. */
 	if (!hit_barrier && !se_full && !hit_eagain &&
 	    !__atomic_load_n(&actor->eof_seen, __ATOMIC_ACQUIRE) &&
 	    tier >= PANE_QOS_BACKGROUND &&
@@ -1737,7 +1670,7 @@ pane_actor_run_live_reflow(struct pane_actor *actor)
 		cancelled = 0;
 	}
 
-	pane_actor_update_pub_meta(actor, 0, mono_ns());
+	pane_actor_update_pub_meta(actor, 0);
 
 	/*
 	 * Check whether a newer resize generation was dispatched while we ran.
@@ -2005,7 +1938,6 @@ pane_vis_worker_main(void *arg)
 
 	while (grid_rows_reclaim(64))
 		;
-	screen_write_worker_cleanup();
 	xpool_worker_cleanup();
 	return (NULL);
 }
@@ -2397,7 +2329,6 @@ pane_bg_worker_main(void *arg)
 
 	while (grid_rows_reclaim(64))
 		;
-	screen_write_worker_cleanup();
 	xpool_worker_cleanup();
 	return (NULL);
 }
@@ -2487,6 +2418,8 @@ pane_epoll_thread_main(__unused void *arg)
 		n = pane_poller_wait(&pool.poller, ready, nitems(ready),
 		    timeout_ms);
 		if (n < 0) {
+			__atomic_store_n(&pool.poller_errno, errno,
+			    __ATOMIC_RELEASE);
 			__atomic_store_n(&pool.epoll_failed, 1,
 			    __ATOMIC_RELEASE);
 			break;
@@ -2735,20 +2668,12 @@ pane_actors_init(void)
 	pthread_mutex_init(&pool.vis_mutex, NULL);
 	pthread_cond_init(&pool.vis_cond, NULL);
 	pthread_mutex_init(&pool.reflow_mutex, NULL);
-	pthread_cond_init(&pool.reflow_cond, NULL);
 	pthread_mutex_init(&pool.main_ready_mutex, NULL);
 	for (i = 0; i < PANE_BG_MAX; i++) {
 		pthread_mutex_init(&pool.bg[i].local_mutex, NULL);
 		pthread_cond_init(&pool.bg[i].local_cond, NULL);
 	}
-	__atomic_store_n(&server_time_atomic, time(NULL), __ATOMIC_RELAXED);
 	pool.initialized = 1;
-}
-
-void
-pane_actors_set_time(time_t t)
-{
-	__atomic_store_n(&server_time_atomic, t, __ATOMIC_RELAXED);
 }
 
 /* Populate actor->cfg from Main-owned pane/window/global options. */
@@ -2781,7 +2706,6 @@ pane_actor_refresh_config(struct window_pane *wp)
 	}
 
 	pthread_mutex_lock(&actor->ctrl_mutex);
-	cfg.gen = actor->cfg.gen + 1;
 	actor->cfg = cfg;
 	pthread_mutex_unlock(&actor->ctrl_mutex);
 }
@@ -2848,7 +2772,6 @@ pane_actor_move_screen_to_actor(struct window_pane *wp,
 	struct screen	*base = &wp->base;
 	struct screen	*live = &actor->live_screen;
 	struct grid	*shell_gd;
-	u_int		 y;
 
 	/* Free any leftover write_list on base before handoff. */
 	if (base->write_list != NULL)
@@ -2879,22 +2802,8 @@ pane_actor_move_screen_to_actor(struct window_pane *wp,
 	shell_gd = grid_create(live->grid->sx, live->grid->sy,
 	    live->grid->hlimit);
 	shell_gd->flags = live->grid->flags;
-	for (y = 0; y < live->grid->sy; y++) {
-		struct grid_line *sg = &live->grid->viewport[y];
-		struct grid_line *dg = &shell_gd->viewport[y];
-
-		*dg = *sg;
-		if (sg->celldata != NULL) {
-			xpool_retain(sg->celldata);
-			sg->shared |= GRID_SHARE_CELLS;
-			dg->shared |= GRID_SHARE_CELLS;
-		}
-		if (sg->extddata != NULL) {
-			xpool_retain(sg->extddata);
-			sg->shared |= GRID_SHARE_EXTD;
-			dg->shared |= GRID_SHARE_EXTD;
-		}
-	}
+	grid_share_viewport(shell_gd->viewport, live->grid->viewport,
+	    live->grid->sy);
 	if (live->grid->sized_text != NULL && text_sizing_visible(live->grid))
 		text_sizing_copy(shell_gd, 0, live->grid, live->grid->hsize,
 		    live->grid->sy);
@@ -2942,7 +2851,7 @@ pane_actor_move_screen_to_actor(struct window_pane *wp,
 		actor->sync_deadline_ns = 0;
 	}
 
-	pane_actor_update_pub_meta(actor, 0, mono_ns());
+	pane_actor_update_pub_meta(actor, 0);
 }
 
 /* Move authoritative data-plane screen state back from actor->live_screen -> wp->base. */
@@ -3062,9 +2971,7 @@ pane_actor_drain_se(struct window_pane *wp, struct pane_actor *actor,
 	while ((max_items == 0 || done < max_items) &&
 	    pane_actor_pop_se(actor, &se)) {
 		done++;
-		if (se.type == SE_ACTIVITY) {
-			saw_activity = 1;
-		} else if (se.type == SE_PIPE_DATA) {
+		if (se.type == SE_PIPE_DATA) {
 			if (wp->pipe_fd != -1 && wp->pipe_out &&
 			    wp->pipe_event != NULL && se.flags == wp->pipe_gen &&
 			    se.len != 0) {
@@ -3072,8 +2979,6 @@ pane_actor_drain_se(struct window_pane *wp, struct pane_actor *actor,
 				    se.payload : se.inline_buf;
 				bufferevent_write(wp->pipe_event, pdata, se.len);
 			}
-		} else if (se.type == SE_BARRIER_REQUIRED) {
-			/* Handled separately after drain loop. */
 		} else if (se.type == SE_EOF) {
 			actor->eof_delivered = 1;
 		} else {
@@ -3964,8 +3869,12 @@ pane_actor_main_drain_cb(__unused int fd, __unused short events,
 		pane_actor_handle_image_evict();
 #endif
 
-	if (__atomic_exchange_n(&pool.epoll_failed, 0, __ATOMIC_ACQ_REL))
-		fatalx("pane poller thread exited unexpectedly");
+	if (__atomic_exchange_n(&pool.epoll_failed, 0, __ATOMIC_ACQ_REL)) {
+		int err = __atomic_load_n(&pool.poller_errno, __ATOMIC_ACQUIRE);
+
+		fatalx("pane poller (%s) failed: %s (errno=%d)",
+		    pane_poller_thread_name(), strerror(err), err);
+	}
 
 	/* Steal newly notified actors into Main's 3 QoS buckets. */
 	pthread_mutex_lock(&pool.main_ready_mutex);
@@ -4162,7 +4071,6 @@ pane_actor_start(struct window_pane *wp)
 
 	tier = pane_actor_compute_tier(wp);
 	actor = xcalloc(1, sizeof *actor);
-	actor->pane_id = wp->id;
 	actor->wp = wp;
 	actor->pty_fd = wp->fd;
 	actor->preferred_worker = pool.rr_assign++;
@@ -4581,25 +4489,10 @@ pane_actor_pty_resize_flushed(struct window_pane *wp)
 }
 
 int
-pane_actor_resize_copy(struct window_pane *wp)
-{
-	struct pane_actor	*actor = wp != NULL ? wp->actor : NULL;
-	struct pane_copy_job	*purged;
-
-	if (actor == NULL || !pool.started ||
-	    __atomic_load_n(&pool.bg_live, __ATOMIC_ACQUIRE) == 0)
-		return (0);
-	pthread_mutex_lock(&actor->ctrl_mutex);
-	purged = pane_actor_cancel_and_purge_copy_locked(actor, NULL);
-	pthread_mutex_unlock(&actor->ctrl_mutex);
-	pane_actor_free_purged_copy_jobs(purged);
-	return (window_copy_actor_submit(wp, actor));
-}
-
-int
-pane_actor_submit_copy_job(struct pane_actor *actor, struct screen *src,
+pane_actor_submit_copy_job(struct window_pane *wp, struct screen *src,
     u_int sx, u_int sy, u_int cx, u_int cy, u_int mx, u_int my, uint64_t token)
 {
+	struct pane_actor	*actor = wp != NULL ? wp->actor : NULL;
 	struct pane_copy_job	*job, *purged;
 	size_t			 tabs_size;
 
@@ -4657,7 +4550,6 @@ pane_actor_submit_copy_job(struct pane_actor *actor, struct screen *src,
 		pool.copy_head = job;
 	pool.copy_tail = job;
 	__atomic_add_fetch(&pool.reflow_pending, 1, __ATOMIC_RELEASE);
-	pthread_cond_signal(&pool.reflow_cond);
 	pthread_mutex_unlock(&pool.reflow_mutex);
 	pane_actor_wake_any_bg();
 	return (1);
@@ -5010,9 +4902,6 @@ pane_actor_quiesce_pool(void)
 	pthread_mutex_lock(&pool.vis_mutex);
 	pthread_cond_broadcast(&pool.vis_cond);
 	pthread_mutex_unlock(&pool.vis_mutex);
-	pthread_mutex_lock(&pool.reflow_mutex);
-	pthread_cond_broadcast(&pool.reflow_cond);
-	pthread_mutex_unlock(&pool.reflow_mutex);
 	pane_actor_wake_any_bg();
 
 	if (pool.epoll_started) {
@@ -5130,13 +5019,6 @@ pane_actor_resume_pane(struct window_pane *wp)
 		actor->copy_rollback_needed = 0;
 		window_copy_actor_rollback(wp);
 	}
-}
-
-void
-pane_actor_verify_cloexec(void)
-{
-	pane_poller_verify_cloexec(&pool.poller);
-	pane_notify_verify_cloexec(&pool.main_notify);
 }
 
 u_int

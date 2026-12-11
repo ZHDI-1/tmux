@@ -1057,7 +1057,10 @@ struct grid_dirty_span {
 	u_int			 x1;
 };
 
-#define GRID_DIRTY_MAX_ROWS 16U
+#define GRID_DIRTY_MAX_ROWS 64U
+#define GRID_DIRTY_ROW_LIMIT(sy) \
+	((sy) / 2 < 16U ? 16U : \
+	((sy) / 2 > GRID_DIRTY_MAX_ROWS ? GRID_DIRTY_MAX_ROWS : (sy) / 2))
 
 struct grid_dirty {
 	u_int			 sx;
@@ -3139,17 +3142,11 @@ typedef void (*job_update_cb) (struct job *);
 typedef void (*job_complete_cb) (struct job *);
 typedef void (*job_free_cb) (void *);
 #define JOB_NOWAIT 0x1
-#define JOB_KEEPWRITE 0x2
-#define JOB_PTY 0x4
-#define JOB_DEFAULTSHELL 0x8
 #define JOB_SHOWSTDERR 0x10
 #define JOB_TRANSIENT 0x20
-struct job	*job_run(const char *, int, char **, struct environ *,
-		     struct session *, const char *, job_update_cb,
-		     job_complete_cb, job_free_cb, void *, int, int, int);
+struct job	*job_run(const char *, struct session *, const char *,
+		     job_update_cb, job_complete_cb, job_free_cb, void *, int);
 void		 job_free(struct job *);
-int		 job_transfer(struct job *, pid_t *, char *, size_t);
-void		 job_resize(struct job *, u_int, u_int);
 void		 job_check_died(pid_t, int);
 int		 job_get_status(struct job *);
 void		*job_get_data(struct job *);
@@ -3583,7 +3580,6 @@ int	 server_create_socket(uint64_t, char **);
 extern struct clients dead_clients;
 u_int	 server_client_how_many(void);
 void	 server_client_ensure_ranges(struct visible_ranges *, u_int);
-int	 server_client_ranges_is_empty(struct visible_ranges *);
 void	 server_client_set_key_table(struct client *, const char *);
 const char *server_client_get_key_table(struct client *);
 int	 server_client_check_nested(struct client *);
@@ -3833,8 +3829,9 @@ void	 grid_rows_pop(struct grid *, u_int);
 void	 grid_rows_share(struct grid *, struct grid *);
 void	 grid_clear_wrapped(struct grid *, u_int);
 void	 grid_rows_release(struct grid *);
+void	 grid_share_line(struct grid_line *, struct grid_line *);
+void	 grid_share_viewport(struct grid_line *, struct grid_line *, u_int);
 int	 grid_rows_reclaim(u_int);
-void	 grid_rows_reclaim_scrolled(u_int);
 void	 grid_scroll_history_resize(struct grid *);
 void	 grid_resize_viewport(struct grid *, u_int, u_int);
 void	 grid_clear(struct grid *, u_int, u_int, u_int, u_int, u_int);
@@ -3911,7 +3908,6 @@ char	*grid_view_string_cells(struct grid *, u_int, u_int, u_int);
 /* screen-write.c */
 void	 screen_write_make_list(struct screen *);
 void	 screen_write_free_list(struct screen *);
-void	 screen_write_worker_cleanup(void);
 void	 screen_write_start_pane(struct screen_write_ctx *,
 	     struct window_pane *, struct screen *);
 void	 screen_write_start(struct screen_write_ctx *, struct screen *);

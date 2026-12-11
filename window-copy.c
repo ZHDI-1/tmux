@@ -1260,36 +1260,19 @@ window_copy_resize(struct window_mode_entry *wme, u_int sx, u_int sy)
 		data->resize_token = 0;
 		return;
 	}
-	if (!data->viewmode && gd->hsize >= 4096 &&
-	    gd->sx != sx && pane_actor_resize_copy(wme->wp))
-		return;
+	if (!data->viewmode && gd->hsize >= 4096 && gd->sx != sx) {
+		u_int cx, cy;
+
+		window_copy_resize_position(data, &cx, &cy);
+		if (++window_copy_resize_token == 0)
+			window_copy_resize_token++;
+		data->resize_token = window_copy_resize_token;
+		if (pane_actor_submit_copy_job(wme->wp, data->backing, sx, sy,
+		    cx, cy, data->mx, data->my, data->resize_token))
+			return;
+		data->resize_token = 0;
+	}
 	window_copy_resize_now(wme, sx, sy);
-}
-
-int
-window_copy_actor_submit(struct window_pane *wp, struct pane_actor *actor)
-{
-	struct window_mode_entry *wme = TAILQ_FIRST(&wp->modes);
-	struct window_copy_mode_data *data;
-	u_int cx, cy;
-
-	if (wme == NULL || wme->mode->resize != window_copy_resize)
-		return (0);
-	data = wme->data;
-	if (data->viewmode)
-		return (0);
-	if (screen_size_x(&data->screen) == wp->sx &&
-	    screen_size_y(&data->screen) == wp->sy)
-		return (0);
-	window_copy_resize_position(data, &cx, &cy);
-	if (++window_copy_resize_token == 0)
-		window_copy_resize_token++;
-	data->resize_token = window_copy_resize_token;
-	if (pane_actor_submit_copy_job(actor, data->backing, wp->sx, wp->sy,
-	    cx, cy, data->mx, data->my, data->resize_token))
-		return (1);
-	window_copy_resize_now(wme, wp->sx, wp->sy);
-	return (0);
 }
 
 void
@@ -7063,8 +7046,8 @@ window_copy_pipe_buffer(struct session *s, const char *cmd, void *buf,
 	if (cmd == NULL || *cmd == '\0')
 		cmd = options_get_string(global_options, "copy-command");
 	if (cmd != NULL && *cmd != '\0') {
-		job = job_run(cmd, 0, NULL, NULL, s, NULL, NULL, NULL, NULL,
-		    NULL, JOB_NOWAIT, -1, -1);
+		job = job_run(cmd, s, NULL, NULL, NULL, NULL, NULL,
+		    JOB_NOWAIT);
 		if (job != NULL)
 			bufferevent_write(job_get_event(job), buf, len);
 	}

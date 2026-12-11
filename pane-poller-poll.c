@@ -73,8 +73,11 @@ int
 pane_poller_open(struct pane_poller *p)
 {
 	pane_poller_init_empty(p);
-	if (open_nb_cloexec_pipe(p->wake_pipe) != 0)
+	if (open_nb_cloexec_pipe(p->wake_pipe) != 0) {
+		log_debug("%s: wake pipe open failed: %s", __func__,
+		    strerror(errno));
 		return (-1);
+	}
 	pthread_mutex_init(&p->lock, NULL);
 	p->lock_init = 1;
 	return (0);
@@ -105,20 +108,15 @@ pane_poller_close(struct pane_poller *p)
 	}
 }
 
-void
-pane_poller_verify_cloexec(const struct pane_poller *p)
-{
-	(void)io256_set_cloexec(p->wake_pipe[0]);
-	(void)io256_set_cloexec(p->wake_pipe[1]);
-}
-
 int
 pane_poller_add_disabled(struct pane_poller *p, int fd, void *udata)
 {
 	size_t	i;
 
-	if (p->wake_pipe[0] < 0 || fd < 0)
+	if (p->wake_pipe[0] < 0 || fd < 0) {
+		errno = EBADF;
 		return (-1);
+	}
 	pthread_mutex_lock(&p->lock);
 	for (i = 0; i < p->nslots; i++) {
 		if (p->slots[i].fd == fd) {
@@ -165,8 +163,10 @@ pane_poller_rearm_oneshot(struct pane_poller *p, int fd, void *udata)
 	size_t	i;
 	int	found = 0, need_wake = 0;
 
-	if (p->wake_pipe[0] < 0 || fd < 0)
+	if (p->wake_pipe[0] < 0 || fd < 0) {
+		errno = EBADF;
 		return (-1);
+	}
 	pthread_mutex_lock(&p->lock);
 	for (i = 0; i < p->nslots; i++) {
 		if (p->slots[i].fd == fd) {
@@ -182,7 +182,11 @@ pane_poller_rearm_oneshot(struct pane_poller *p, int fd, void *udata)
 	pthread_mutex_unlock(&p->lock);
 	if (need_wake)
 		pipe_poke(p->wake_pipe[1]);
-	return (found ? 0 : -1);
+	if (!found) {
+		errno = ENOENT;
+		return (-1);
+	}
+	return (0);
 }
 
 void
@@ -303,11 +307,4 @@ pane_notify_close(struct pane_notify *n)
 		close(n->pipe_fd[1]);
 		n->pipe_fd[1] = -1;
 	}
-}
-
-void
-pane_notify_verify_cloexec(const struct pane_notify *n)
-{
-	(void)io256_set_cloexec(n->pipe_fd[0]);
-	(void)io256_set_cloexec(n->pipe_fd[1]);
 }

@@ -1759,7 +1759,7 @@ input_actor_check_ground_timeout(struct input_ctx *ictx, uint64_t now_ms)
 
 size_t
 input_actor_parse(struct input_ctx *ictx, struct pane_actor *actor,
-    struct screen *s, const u_char *buf, size_t len, int scroll_on_clear)
+    struct screen *s, const u_char *buf, size_t len)
 {
 	size_t used;
 
@@ -1768,7 +1768,7 @@ input_actor_parse(struct input_ctx *ictx, struct pane_actor *actor,
 	ictx->actor_yield = 0;
 	screen_write_start_headless(&ictx->ctx, s);
 	ictx->ctx.flags |= SCREEN_WRITE_INPUT;
-	if (scroll_on_clear)
+	if (ictx->actor_cfg.scroll_on_clear)
 		ictx->ctx.flags |= SCREEN_WRITE_SCROLL_ON_CLEAR;
 	used = input_parse(ictx, buf, len);
 	screen_write_stop(&ictx->ctx);
@@ -2124,6 +2124,22 @@ input_c0_dispatch(struct input_ctx *ictx)
 	return (0);
 }
 
+/* Shared ESC c (RIS) reset body used on Main and barrier replay. */
+static void
+input_apply_ris(struct input_ctx *ictx, struct window_pane *wp,
+    struct screen_write_ctx *sctx)
+{
+	if (wp != NULL && wp->program_state != NULL) {
+		window_pane_clear_program_status(wp, 1);
+		server_status_window(wp->window);
+		server_redraw_window_borders(wp->window);
+	}
+	colour_palette_clear(ictx->palette);
+	input_reset_cell(ictx);
+	screen_write_reset(sctx);
+	screen_write_fullredraw(sctx);
+}
+
 /* Execute escape sequence. */
 static int
 input_esc_dispatch(struct input_ctx *ictx)
@@ -2150,15 +2166,7 @@ input_esc_dispatch(struct input_ctx *ictx)
 			ictx->actor_paused = 1;
 			return (0);
 		}
-		if (ictx->wp != NULL && ictx->wp->program_state != NULL) {
-			window_pane_clear_program_status(ictx->wp, 1);
-			server_status_window(ictx->wp->window);
-			server_redraw_window_borders(ictx->wp->window);
-		}
-		colour_palette_clear(ictx->palette);
-		input_reset_cell(ictx);
-		screen_write_reset(sctx);
-		screen_write_fullredraw(sctx);
+		input_apply_ris(ictx, ictx->wp, sctx);
 		break;
 	case INPUT_ESC_IND:
 		screen_write_linefeed(sctx, 0, ictx->cell.cell.bg);
@@ -4853,15 +4861,7 @@ input_actor_run_barrier(struct window_pane *wp)
 		input_dcs_dispatch(ictx);
 		break;
 	case INPUT_BARRIER_RIS:
-		if (wp->program_state != NULL) {
-			window_pane_clear_program_status(wp, 1);
-			server_status_window(wp->window);
-			server_redraw_window_borders(wp->window);
-		}
-		colour_palette_clear(ictx->palette);
-		input_reset_cell(ictx);
-		screen_write_reset(sctx);
-		screen_write_fullredraw(sctx);
+		input_apply_ris(ictx, wp, sctx);
 		break;
 	case INPUT_BARRIER_CSI_SM_PRIV:
 		input_csi_dispatch_sm_private_from(ictx, idx);
@@ -5031,9 +5031,7 @@ input_actor_apply_se(struct window_pane *wp, const struct pane_side_effect *se)
 			}
 		}
 		break;
-	case SE_ACTIVITY:
 	case SE_PIPE_DATA:
-	case SE_BARRIER_REQUIRED:
 	case SE_EOF:
 		break;
 	}

@@ -33,12 +33,10 @@ struct pane_pending_io {
 };
 
 struct pane_runtime_ops {
-	const char *name;
-
 	/*
 	 * Quiesce all background I/O readers, pane workers, and reclaim/trim
 	 * threads. Commits or cancels in-flight work so wp->base and wp->ictx
-	 * hold canonical state and active_bg_threads() == 0 on success.
+	 * hold canonical state and all background threads have joined.
 	 */
 	int (*quiesce_all)(struct pane_runtime_quiesce_ctx **, char **);
 
@@ -56,27 +54,12 @@ struct pane_runtime_ops {
 	void (*resume_all)(struct pane_runtime_quiesce_ctx *);
 
 	/*
-	 * Verify every internal orchestrator FD (notify/wake pipes, traces,
-	 * worker pipes) carries FD_CLOEXEC before execve().
-	 */
-	void (*prepare_exec_fds)(struct pane_runtime_quiesce_ctx *);
-
-	/*
-	 * Free the quiesce context on the commit/exec path (or when discarding
-	 * without resuming).
-	 */
-	void (*quiesce_ctx_free)(struct pane_runtime_quiesce_ctx *);
-
-	/*
 	 * Attach a freshly restored live pane (with inherited wp->fd and
 	 * restored wp->base/wp->ictx) to the new binary's runtime, applying
 	 * pending->in_data strictly ahead of any new PTY reads.
 	 */
 	int (*attach_restored_pane)(struct window_pane *,
 	    const struct pane_pending_io *, char **);
-
-	/* Number of live background threads managed by this runtime. */
-	u_int (*active_bg_threads)(void);
 };
 
 const struct pane_runtime_ops	*pane_runtime_get_ops(void);

@@ -221,21 +221,6 @@ pane_runtime_v2_resume_all(struct pane_runtime_quiesce_ctx *ctx)
 	free(ctx);
 }
 
-static void
-pane_runtime_v2_prepare_exec_fds(__unused struct pane_runtime_quiesce_ctx *ctx)
-{
-	pane_actor_verify_cloexec();
-}
-
-static void
-pane_runtime_v2_quiesce_ctx_free(struct pane_runtime_quiesce_ctx *ctx)
-{
-	if (ctx == NULL)
-		return;
-	free(ctx->panes);
-	free(ctx);
-}
-
 static int
 pane_runtime_v2_attach_restored_pane(struct window_pane *wp,
     const struct pane_pending_io *pending, char **cause)
@@ -309,14 +294,10 @@ pane_runtime_v2_attach_restored_pane(struct window_pane *wp,
 }
 
 static const struct pane_runtime_ops pane_runtime_v2_ops = {
-	.name = "pane-actor-v2",
 	.quiesce_all = pane_runtime_v2_quiesce_all,
 	.export_pending_io = pane_runtime_v2_export_pending_io,
 	.resume_all = pane_runtime_v2_resume_all,
-	.prepare_exec_fds = pane_runtime_v2_prepare_exec_fds,
-	.quiesce_ctx_free = pane_runtime_v2_quiesce_ctx_free,
 	.attach_restored_pane = pane_runtime_v2_attach_restored_pane,
-	.active_bg_threads = pane_runtime_v2_active_bg_threads,
 };
 
 const struct pane_runtime_ops *

@@ -141,8 +141,6 @@ u_char		*image_raw_decode(const u_char *, size_t, size_t, u_int, u_int,
 		     u_int, int);
 
 /* image-grid.c */
-void		 image_grid_add(struct grid *, struct image *, u_int, u_int,
-		     u_int, u_int, u_int, u_int);
 void		 image_grid_overwrite(struct grid *, u_int, u_int, u_int,
 		     u_int);
 void		 image_grid_drop_lines(struct grid *, u_int, u_int);
@@ -187,8 +185,6 @@ int		 image_grid_get_at(struct grid *, u_int, u_int, struct image **,
 typedef const struct grid_cell *(*image_map_cb)(struct tty *, struct grid *,
 		     u_int, u_int, const struct grid_cell *, struct grid_cell *, int *);
 image_map_cb	 image_prepare_map(struct tty *, struct grid *, u_int);
-const struct grid_cell *image_map_cell(struct tty *, struct grid *, u_int,
-		     u_int, const struct grid_cell *, struct grid_cell *, int *);
 void		 image_draw_line(struct tty *, struct screen *, u_int, u_int,
 		     u_int, u_int, u_int);
 void		 image_redraw_start(struct tty *, u_int, u_int, u_int, u_int);

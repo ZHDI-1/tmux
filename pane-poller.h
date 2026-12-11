@@ -65,7 +65,6 @@ struct pane_notify {
 void		 pane_poller_init_empty(struct pane_poller *);
 int		 pane_poller_open(struct pane_poller *);
 void		 pane_poller_close(struct pane_poller *);
-void		 pane_poller_verify_cloexec(const struct pane_poller *);
 int		 pane_poller_add_disabled(struct pane_poller *, int, void *);
 void		 pane_poller_del(struct pane_poller *, int);
 int		 pane_poller_rearm_oneshot(struct pane_poller *, int, void *);
@@ -80,6 +79,5 @@ int		 pane_notify_read_fd(const struct pane_notify *);
 void		 pane_notify_poke(struct pane_notify *);
 void		 pane_notify_drain(struct pane_notify *);
 void		 pane_notify_close(struct pane_notify *);
-void		 pane_notify_verify_cloexec(const struct pane_notify *);
 
 #endif /* PANE_POLLER_H */
