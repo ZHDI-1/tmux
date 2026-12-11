@@ -3908,6 +3908,8 @@ pane_actor_apply_frame(struct window_pane *wp, struct pane_render_frame *f)
 	}
 
 	if (gd == NULL || gd->sx != f->sx || gd->sy != f->sy) {
+		if (base->write_list != NULL)
+			screen_write_free_list(base);
 		if (gd != NULL)
 			grid_destroy(gd);
 		base->grid = gd = grid_create(f->sx, f->sy, f->hlimit);

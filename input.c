@@ -4108,13 +4108,11 @@ input_osc_colour_reply(struct input_ctx *ictx, int add, u_int n, int idx, int c,
 static void
 input_pane_fullredraw(struct window_pane *wp)
 {
-	struct screen_write_ctx sctx;
-
 	if (wp == NULL || !TAILQ_EMPTY(&wp->modes))
 		return;
-	screen_write_start_pane(&sctx, wp, &wp->base);
-	screen_write_fullredraw(&sctx);
-	screen_write_stop(&sctx);
+	if (wp->base.grid != NULL)
+		grid_dirty_mark_full(wp->base.grid);
+	wp->flags |= PANE_REDRAW;
 }
 
 /* Handle the OSC 4 sequence for setting (multiple) palette entries. */
