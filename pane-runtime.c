@@ -73,7 +73,7 @@ pane_runtime_v2_quiesce_all(struct pane_runtime_quiesce_ctx **out, char **cause)
 	ctx->count = count;
 
 	/*
-	 * 1. Disable pane bufferevents (EV_READ|EV_WRITE so queued outbound
+	 * 1. Disable outbound pane bufferevents (EV_WRITE so queued outbound
 	 * bytes cannot drain mid-checkpoint) and pull every actor's
 	 * authoritative screen + ictx back to canonical wp->base / wp->ictx.
 	 */
@@ -83,9 +83,9 @@ pane_runtime_v2_quiesce_all(struct pane_runtime_quiesce_ctx **out, char **cause)
 			ctx->panes[idx].had_actor = (wp->actor != NULL);
 			if (wp->event != NULL) {
 				ctx->panes[idx].ev_enabled =
-				    bufferevent_get_enabled(wp->event);
-				bufferevent_disable(wp->event,
-				    EV_READ|EV_WRITE);
+				    bufferevent_get_enabled(wp->event) &
+				    EV_WRITE;
+				bufferevent_disable(wp->event, EV_WRITE);
 			}
 			pane_actor_quiesce_pane(wp);
 			screen_write_stop_sync(wp);
@@ -176,20 +176,12 @@ pane_runtime_v2_export_pending_io(struct window_pane *wp,
 {
 	memset(out, 0, sizeof *out);
 
-	/* 1. Bufferevent input bytes (Main fallback mode). */
-	if (wp->event != NULL &&
-	    evbuffer_copy_all(wp->event->input, &out->in_data, &out->in_len,
-	    cause) != 0) {
-		pane_pending_io_free(out);
-		return (-1);
-	}
-
-	/* 2. Unparsed tail bytes and pending EOF inside pane_actor. */
+	/* 1. Unparsed tail bytes and pending EOF inside pane_actor. */
 	if (wp->actor != NULL)
 		pane_actor_export_pending(wp, out);
 
 	/*
-	 * 3. Pending outbound writes queued toward the PTY master, followed by
+	 * 2. Pending outbound writes queued toward the PTY master, followed by
 	 * any already-generated terminal query replies queued in input_ctx.
 	 */
 	if (wp->event != NULL &&
@@ -254,8 +246,8 @@ pane_runtime_v2_attach_restored_pane(struct window_pane *wp,
 		return (0);
 
 	/*
-	 * Build wp->event while preserving the already-restored wp->ictx.
-	 * Do not enable EV_READ or start pane_actor yet!
+	 * Build outbound wp->event while preserving the already-restored
+	 * wp->ictx. Do not start pane_actor yet!
 	 */
 	window_pane_attach_restored_io(wp);
 
@@ -307,11 +299,12 @@ pane_runtime_v2_attach_restored_pane(struct window_pane *wp,
 		return (0);
 	}
 
-	/* 4. Attach pane to the pane-actor-v2 dual-pool orchestrator. */
-	if (pane_actor_start(wp))
-		bufferevent_enable(wp->event, EV_WRITE);
-	else
-		bufferevent_enable(wp->event, EV_READ|EV_WRITE);
+	/* 4. Attach pane to the single-track pane-actor-v2 orchestrator. */
+	if (!pane_actor_start(wp)) {
+		xasprintf(cause, "failed to start pane actor for %%%u", wp->id);
+		return (-1);
+	}
+	bufferevent_enable(wp->event, EV_WRITE);
 	return (0);
 }
 

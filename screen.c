@@ -124,6 +124,7 @@ screen_reinit(struct screen *s)
 	screen_reset_tabs(s);
 	grid_free_lines(s->grid, s->grid->hsize, s->grid->sy);
 	grid_clear_lines(s->grid, s->grid->hsize, s->grid->sy, 8);
+	grid_dirty_mark_full(s->grid);
 
 	screen_clear_selection(s);
 	screen_free_titles(s);
@@ -702,6 +703,7 @@ screen_alternate_on(struct screen *s, struct grid_cell *gc, int cursor)
 
 	s->saved_flags = s->grid->flags;
 	s->grid->flags &= ~GRID_HISTORY;
+	grid_dirty_mark_full(s->grid);
 
 	return 1;
 }
@@ -745,6 +747,7 @@ screen_alternate_off(struct screen *s, struct grid_cell *gc, int cursor)
 	/* Restore the saved grid. */
 	grid_duplicate_lines(s->grid, screen_hsize(s), s->saved_grid, 0,
 	    s->saved_grid->sy);
+	grid_dirty_mark_full(s->grid);
 
 	/*
 	 * Turn history back on (so resize can use it) and then resize back to

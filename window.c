@@ -1716,55 +1716,6 @@ window_pane_free(struct window_pane *wp)
 	free(wp);
 }
 
-static void
-window_pane_read_callback(struct bufferevent *bufev, void *data)
-{
-	struct window_pane	*wp = data;
-	struct evbuffer		*evb = bufev->input;
-	size_t			 size;
-	int			 nread;
-	u_int			 reads;
-	size_t			 budget = 64 * 1024;
-
-	if (wp->fd != -1 && budget != 0) {
-		for (reads = 0; reads < 16 && budget != 0; reads++) {
-			nread = evbuffer_read(evb, wp->fd, budget);
-			if (nread <= 0)
-				break; /* Leave EOF/error for the next bufferevent read. */
-			budget -= nread;
-		}
-	}
-	size = EVBUFFER_LENGTH(evb);
-
-	/*
-	 * Adaptive Visible Fast-Lane: promote bulk visible bursts (>= 4 KiB)
-	 * straight to the dedicated V pool before parsing on Main.
-	 */
-	if (size >= 4096 && pane_actor_maybe_promote_visible(wp, evb))
-		return;
-
-	if (wp->pipe_fd != -1 && wp->pipe_out && wp->pipe_event != NULL &&
-	    size != 0) {
-		struct evbuffer_iovec vec[32];
-		int i, n;
-
-		n = evbuffer_peek(evb, -1, NULL, vec, nitems(vec));
-		if (n > 0 && n <= (int)nitems(vec)) {
-			for (i = 0; i < n; i++) {
-				if (vec[i].iov_len != 0)
-					bufferevent_write(wp->pipe_event,
-					    vec[i].iov_base, vec[i].iov_len);
-			}
-		} else {
-			bufferevent_write(wp->pipe_event, EVBUFFER_DATA(evb),
-			    size);
-		}
-	}
-
-	log_debug("%%%u has %zu bytes", wp->id, size);
-	input_parse_pane(wp);
-}
-
 /* Called only on the main event loop; borrowed bytes survive until return. */
 void
 window_pane_io_data(struct window_pane *wp, const u_char *buf, size_t len)
@@ -1802,8 +1753,8 @@ void
 window_pane_attach_restored_io(struct window_pane *wp)
 {
 	setblocking(wp->fd, 0);
-	wp->event = bufferevent_new(wp->fd, window_pane_read_callback,
-	    NULL, window_pane_error_callback, wp);
+	wp->event = bufferevent_new(wp->fd, NULL, NULL,
+	    window_pane_error_callback, wp);
 	if (wp->event == NULL)
 		fatalx("out of memory");
 	if (wp->ictx == NULL)
@@ -1813,17 +1764,20 @@ window_pane_attach_restored_io(struct window_pane *wp)
 void
 window_pane_set_event(struct window_pane *wp)
 {
+	if (wp->fd == -1) {
+		wp->ictx = input_init(wp, &wp->palette);
+		return;
+	}
 	setblocking(wp->fd, 0);
-	wp->event = bufferevent_new(wp->fd, window_pane_read_callback,
-	    NULL, window_pane_error_callback, wp);
+	wp->event = bufferevent_new(wp->fd, NULL, NULL,
+	    window_pane_error_callback, wp);
 	if (wp->event == NULL)
 		fatalx("out of memory");
 	wp->ictx = input_init(wp, &wp->palette);
 
-	if (pane_actor_start(wp))
-		bufferevent_enable(wp->event, EV_WRITE);
-	else
-		bufferevent_enable(wp->event, EV_READ|EV_WRITE);
+	if (!pane_actor_start(wp))
+		fatalx("pane_actor_start failed");
+	bufferevent_enable(wp->event, EV_WRITE);
 }
 
 void

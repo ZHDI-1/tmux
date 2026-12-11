@@ -174,6 +174,9 @@ void		 image_redraw_area(struct screen_write_ctx *, u_int, u_int,
 		     u_int, u_int);
 void		 image_redraw_all(struct screen_write_ctx *);
 void		 image_redraw_scroll(struct screen_write_ctx *);
+int		 image_grid_mark_scroll_check(struct grid *, u_int, u_int);
+void		 image_redraw_scroll_region(struct window_pane *, u_int, u_int);
+void		 image_grid_apply_scroll(struct grid *, u_int, u_int, int);
 void		 image_damage_screen(struct screen_write_ctx *, u_int, u_int,
 		     u_int, u_int);
 void		 image_write(struct screen_write_ctx *, struct image *, u_int,

@@ -61,7 +61,6 @@ enum input_barrier_kind {
 	INPUT_BARRIER_RIS           = 3, /* ESC c full reset */
 	INPUT_BARRIER_CSI_SM_PRIV   = 4, /* CSI ? 47/1047/1049 h (multi-param from idx) */
 	INPUT_BARRIER_CSI_RM_PRIV   = 5, /* CSI ? 47/1047/1049 l (multi-param from idx) */
-	INPUT_BARRIER_CSI_DSR_THEME = 6, /* CSI ? 996 n */
 };
 
 /* Ordered asynchronous side effects pushed from PaneActor to Main. */
@@ -79,6 +78,7 @@ enum pane_side_effect_type {
 	SE_OSC133_CMD_END,   /* OSC 133 D (+ exit_status + ts) */
 	SE_WINDOW_RENAME,    /* ESC k ... ST */
 	SE_THEME_MODE,       /* CSI ?2031 h/l (flags: 1=on, 0=off) */
+	SE_DSR_THEME,        /* CSI ?996 n theme query reply */
 	SE_PTY_REPLY,        /* Class-(c) exact-offset reply (flags: add) */
 	SE_PIPE_DATA,        /* Ordered raw pane output for pipe-pane -O (flags: pipe_gen) */
 	SE_BARRIER_REQUIRED, /* Class-(d) sequence hit: actor in PA_HANDOFF_MAIN */
@@ -134,8 +134,6 @@ void	 pane_actor_unpin_main(struct window_pane *);
 
 /* Visibility, options & lock-free telemetry helpers (Main thread only). */
 void	 pane_actor_refresh_visibility(void);
-int	 pane_actor_maybe_promote_visible(struct window_pane *,
-	     struct evbuffer *);
 void	 pane_actor_refresh_config(struct window_pane *);
 void	 pane_actor_refresh_all_configs(void);
 u_int	 pane_actor_history_size(const struct window_pane *);
@@ -167,7 +165,7 @@ int	 window_copy_actor_submit(struct window_pane *, struct pane_actor *);
 int	 window_copy_actor_finish(struct window_pane *, struct pane_copy_job *);
 void	 window_copy_actor_rollback(struct window_pane *);
 int	 pane_actor_submit_copy_job(struct pane_actor *, struct screen *,
-	     u_int, u_int, u_int, u_int, uint64_t);
+	     u_int, u_int, u_int, u_int, u_int, u_int, uint64_t);
 
 /* Worker-side hooks called from input.c / image.c during headless parsing. */
 int	 pane_actor_push_se(struct pane_actor *, enum pane_side_effect_type,

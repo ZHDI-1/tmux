@@ -1286,7 +1286,7 @@ window_copy_actor_submit(struct window_pane *wp, struct pane_actor *actor)
 		window_copy_resize_token++;
 	data->resize_token = window_copy_resize_token;
 	if (pane_actor_submit_copy_job(actor, data->backing, wp->sx, wp->sy,
-	    cx, cy, data->resize_token))
+	    cx, cy, data->mx, data->my, data->resize_token))
 		return (1);
 	window_copy_resize_now(wme, wp->sx, wp->sy);
 	return (0);

@@ -1052,6 +1052,32 @@ struct grid_row_cursor {
 	struct grid_line override;
 };
 
+struct grid_dirty_span {
+	u_int			 x0;
+	u_int			 x1;
+};
+
+#define GRID_DIRTY_MAX_ROWS 16U
+
+struct grid_dirty {
+	u_int			 sx;
+	u_int			 sy;
+	u_int			 dirty_count;
+	int			 scrolled;
+	u_int			 scroll_rupper;
+	u_int			 scroll_rlower;
+	u_int			 scroll_bg;
+	int			 full;
+	int			 images_dirty;
+	struct grid_dirty_span	*rows;
+};
+
+struct pane_dirty_row {
+	u_int			 y;
+	u_int			 x0;
+	u_int			 x1;
+};
+
 /* Entire grid of cells. */
 struct grid {
 	int			 flags;
@@ -1084,6 +1110,7 @@ struct grid {
 #ifdef ENABLE_IMAGES
 	struct image_store	*images;
 #endif
+	struct grid_dirty	*dirty;
 };
 
 /* Opt-in allocator and radix accounting for isolated measurements. */
@@ -3682,7 +3709,6 @@ struct input_ctx *input_init(struct window_pane *, struct colour_palette *);
 void	 input_free(struct input_ctx *);
 void	 input_reset(struct input_ctx *, int);
 struct evbuffer *input_pending(struct input_ctx *);
-void	 input_parse_pane(struct window_pane *);
 void	 input_parse_buffer(struct window_pane *, const u_char *, size_t);
 void	 input_parse_screen(struct input_ctx *, struct screen *,
 	     screen_write_init_ctx_cb, void *, const u_char *, size_t);
@@ -3765,6 +3791,7 @@ int	 grid_cells_look_equal(const struct grid_cell *,
 struct grid *grid_create(u_int, u_int, u_int);
 void	 grid_destroy(struct grid *);
 void	 grid_free_lines(struct grid *, u_int, u_int);
+void	 grid_release_viewport_lines(struct grid *, u_int, u_int);
 int	 grid_compare(struct grid *, struct grid *);
 const char *grid_line_flags_string(int);
 const char *grid_cell_flags_string(int);
@@ -3828,6 +3855,14 @@ void	 grid_unwrap_position(struct grid *, u_int *, u_int *, u_int, u_int);
 u_int	 grid_line_length(struct grid *, u_int);
 u_int	 grid_line_limit(struct grid *, u_int);
 int	 grid_in_set(struct grid *, u_int, u_int, const char *);
+void	 grid_dirty_enable(struct grid *);
+void	 grid_dirty_free(struct grid *);
+void	 grid_dirty_reset(struct grid *);
+void	 grid_dirty_mark(struct grid *, u_int, u_int, u_int, u_int);
+void	 grid_dirty_mark_vp(struct grid *, u_int, u_int, u_int);
+void	 grid_dirty_mark_full(struct grid *);
+void	 grid_dirty_mark_images(struct grid *);
+void	 grid_dirty_scroll(struct grid *, u_int, u_int, int, u_int);
 
 /* grid-reader.c */
 void	 grid_reader_start(struct grid_reader *, struct grid *, u_int, u_int);
@@ -3919,6 +3954,9 @@ void	 screen_write_stop_sync(struct window_pane *);
 void	 screen_write_end_sync(struct screen_write_ctx *);
 void	 screen_write_sync_clear_dirty(struct window_pane *);
 void	 screen_write_sync_mark_all_dirty(struct window_pane *);
+void	 screen_write_redraw_pane_ranges(struct window_pane *, int, u_int,
+	     u_int, u_int, const struct pane_dirty_row *, u_int, int);
+void	 screen_write_schedule_offset(struct window_pane *);
 void	 screen_write_cursorup(struct screen_write_ctx *, u_int);
 void	 screen_write_cursordown(struct screen_write_ctx *, u_int);
 void	 screen_write_cursorright(struct screen_write_ctx *, u_int);

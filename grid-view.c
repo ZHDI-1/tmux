@@ -112,9 +112,21 @@ grid_view_scroll_region_up(struct grid *gd, u_int rupper, u_int rlower,
 {
 #ifdef ENABLE_IMAGES
 	struct image_saved	*saved;
+	int			 img_redraw = 0;
 #endif
+	struct grid_dirty	*dirty = gd->dirty;
+	u_int			 vp_upper = rupper, vp_lower = rlower;
 	u_int			 n = rlower - rupper;
 
+#ifdef ENABLE_IMAGES
+	if (dirty != NULL && gd->images != NULL &&
+	    image_grid_area_has_images(gd, 0, gd->hsize + vp_upper, gd->sx,
+	    vp_lower - vp_upper + 1) &&
+	    image_grid_mark_scroll_check(gd, gd->hsize + vp_upper,
+	    gd->hsize + vp_lower))
+		img_redraw = 1;
+#endif
+	gd->dirty = NULL;
 	if (gd->flags & GRID_HISTORY) {
 		grid_collect_history(gd, 0);
 		if (rupper == 0 && rlower == gd->sy - 1)
@@ -133,6 +145,7 @@ grid_view_scroll_region_up(struct grid *gd, u_int rupper, u_int rlower,
 	} else {
 		rupper = grid_view_y(gd, rupper);
 		if (n == 0) {
+			gd->dirty = dirty;
 			grid_clear_lines(gd, rupper, 1, bg);
 			return;
 		}
@@ -144,6 +157,15 @@ grid_view_scroll_region_up(struct grid *gd, u_int rupper, u_int rlower,
 		image_grid_restore_lines(gd, saved);
 #endif
 	}
+	gd->dirty = dirty;
+	if (dirty != NULL) {
+#ifdef ENABLE_IMAGES
+		if (img_redraw)
+			grid_dirty_mark_images(gd);
+		else
+#endif
+			grid_dirty_scroll(gd, vp_upper, vp_lower, 1, bg);
+	}
 }
 
 /* Scroll region down. */
@@ -153,7 +175,10 @@ grid_view_scroll_region_down(struct grid *gd, u_int rupper, u_int rlower,
 {
 #ifdef ENABLE_IMAGES
 	struct image_saved	*saved;
+	int			 img_redraw = 0;
 #endif
+	struct grid_dirty	*dirty = gd->dirty;
+	u_int			 vp_upper = rupper, vp_lower = rlower;
 	u_int			 n = rlower - rupper;
 
 	rupper = grid_view_y(gd, rupper);
@@ -163,12 +188,30 @@ grid_view_scroll_region_down(struct grid *gd, u_int rupper, u_int rlower,
 	}
 
 #ifdef ENABLE_IMAGES
+	if (dirty != NULL && gd->images != NULL &&
+	    image_grid_area_has_images(gd, 0, gd->hsize + vp_upper, gd->sx,
+	    vp_lower - vp_upper + 1) &&
+	    image_grid_mark_scroll_check(gd, gd->hsize + vp_upper,
+	    gd->hsize + vp_lower))
+		img_redraw = 1;
+#endif
+	gd->dirty = NULL;
+#ifdef ENABLE_IMAGES
 	saved = image_grid_save_lines(gd, rupper + 1, rupper, n, 1);
 #endif
 	grid_move_lines(gd, rupper + 1, rupper, n, bg);
 #ifdef ENABLE_IMAGES
 	image_grid_restore_lines(gd, saved);
 #endif
+	gd->dirty = dirty;
+	if (dirty != NULL) {
+#ifdef ENABLE_IMAGES
+		if (img_redraw)
+			grid_dirty_mark_images(gd);
+		else
+#endif
+			grid_dirty_scroll(gd, vp_upper, vp_lower, -1, bg);
+	}
 }
 
 /* Insert lines. */

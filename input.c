@@ -1624,42 +1624,6 @@ input_parse(struct input_ctx* ictx, const u_char* buf, size_t len)
 	return (off);
 }
 
-static void input_parse_vectors(struct window_pane *,
-				const struct evbuffer_iovec *, int);
-
-/* Parse input from pane. */
-void
-input_parse_pane(struct window_pane *wp)
-{
-	struct evbuffer		*evb;
-	struct evbuffer_iovec	 vec[32];
-	size_t			 size;
-	int			 n;
-
-	if (wp->event == NULL)
-		return;
-	evb = wp->event->input;
-	size = EVBUFFER_LENGTH(evb);
-	if (size == 0)
-		return;
-	wp->last_output_time = time(NULL);
-	n = evbuffer_peek(evb, -1, NULL, vec, nitems(vec));
-	if (n > 0 && n <= (int)nitems(vec))
-		input_parse_vectors(wp, vec, n);
-	else
-		input_parse_buffer(wp, EVBUFFER_DATA(evb), size);
-	evbuffer_drain(evb, size);
-}
-
-/* Parse given input. */
-void
-input_parse_buffer(struct window_pane *wp, const u_char *buf, size_t len)
-{
-	struct evbuffer_iovec vec = {.iov_base = (void *)buf, .iov_len = len};
-	if (len != 0)
-		input_parse_vectors(wp, &vec, 1);
-}
-
 /* Publish input activity once for each application of pane bytes. */
 static void
 input_pane_activity(struct window_pane *wp)
@@ -1676,14 +1640,15 @@ input_pane_activity(struct window_pane *wp)
 		wp->flags |= PANE_UNSEENCHANGES;
 }
 
-/* Keep one collection open while consuming borrowed evbuffer chains. */
-static void
-input_parse_vectors(struct window_pane *wp, const struct evbuffer_iovec *vec,
-    int count)
+/* Parse given input for a pane on Main (empty panes, replay, fuzzer). */
+void
+input_parse_buffer(struct window_pane *wp, const u_char *buf, size_t len)
 {
-	struct input_ctx *ictx = wp->ictx;
-	struct screen_write_ctx *sctx = &ictx->ctx;
-	int n;
+	struct input_ctx	*ictx = wp->ictx;
+	struct screen_write_ctx	*sctx = &ictx->ctx;
+
+	if (len == 0)
+		return;
 
 	pane_actor_pin_main(wp);
 	input_pane_activity(wp);
@@ -1694,12 +1659,9 @@ input_parse_vectors(struct window_pane *wp, const struct evbuffer_iovec *vec,
 		screen_write_start(sctx, &wp->base);
 	sctx->flags |= SCREEN_WRITE_INPUT;
 
-	for (n = 0; n < count; n++) {
-		log_debug("%s: %%%u %s, %zu bytes: %.*s", __func__, wp->id,
-			  ictx->state->name, vec[n].iov_len,
-			  (int)vec[n].iov_len, (const char *)vec[n].iov_base);
-		input_parse(ictx, vec[n].iov_base, vec[n].iov_len);
-	}
+	log_debug("%s: %%%u %s, %zu bytes: %.*s", __func__, wp->id,
+	    ictx->state->name, len, (int)len, (const char *)buf);
+	input_parse(ictx, buf, len);
 	screen_write_stop(sctx);
 	pane_actor_unpin_main(wp);
 }
@@ -2437,9 +2399,9 @@ input_csi_dispatch(struct input_ctx *ictx)
 		switch (input_get(ictx, 0, 0, 0)) {
 		case 996:
 			if (ictx->actor != NULL) {
-				ictx->barrier_kind = INPUT_BARRIER_CSI_DSR_THEME;
-				ictx->actor_paused = 1;
-				return (0);
+				input_emit_se(ictx, SE_DSR_THEME, 0, 0, 0,
+				    NULL, 0);
+				break;
 			}
 			input_report_current_theme(ictx);
 			break;
@@ -3718,10 +3680,19 @@ input_exit_osc(struct input_ctx *ictx)
 			server_status_window(wp->window);
 		}
 		break;
+	case 52:
+		if (ictx->actor != NULL) {
+			if (ictx->actor_cfg.set_clipboard != 2)
+				break;
+			ictx->barrier_kind = INPUT_BARRIER_OSC;
+			ictx->actor_paused = 1;
+			return;
+		}
+		input_osc_52(ictx, p);
+		break;
 	case 4:
 	case 10:
 	case 11:
-	case 52:
 	case 104:
 	case 110:
 	case 111:
@@ -3736,8 +3707,6 @@ input_exit_osc(struct input_ctx *ictx)
 			input_osc_10(ictx, p);
 		else if (option == 11)
 			input_osc_11(ictx, p);
-		else if (option == 52)
-			input_osc_52(ictx, p);
 		else if (option == 104)
 			input_osc_104(ictx, p);
 		else if (option == 110)
@@ -4900,9 +4869,6 @@ input_actor_run_barrier(struct window_pane *wp)
 	case INPUT_BARRIER_CSI_RM_PRIV:
 		input_csi_dispatch_rm_private_from(ictx, idx);
 		break;
-	case INPUT_BARRIER_CSI_DSR_THEME:
-		input_report_current_theme(ictx);
-		break;
 	case INPUT_BARRIER_NONE:
 		break;
 	}
@@ -5032,6 +4998,24 @@ input_actor_apply_se(struct window_pane *wp, const struct pane_side_effect *se)
 		if (se->flags != 0)
 			wp->last_theme = window_pane_get_theme(wp);
 		wp->flags &= ~PANE_THEMECHANGED;
+		break;
+	case SE_DSR_THEME:
+		wp->last_theme = window_pane_get_theme(wp);
+		wp->flags &= ~PANE_THEMECHANGED;
+		if (wp->event != NULL) {
+			if (wp->last_theme == THEME_DARK) {
+				log_debug("%s: %%%u dark theme", __func__,
+				    wp->id);
+				bufferevent_write(wp->event, "\033[?997;1n", 9);
+			} else if (wp->last_theme == THEME_LIGHT) {
+				log_debug("%s: %%%u light theme", __func__,
+				    wp->id);
+				bufferevent_write(wp->event, "\033[?997;2n", 9);
+			} else {
+				log_debug("%s: %%%u unknown theme", __func__,
+				    wp->id);
+			}
+		}
 		break;
 	case SE_PTY_REPLY:
 		if (ictx != NULL && se->len != 0) {
