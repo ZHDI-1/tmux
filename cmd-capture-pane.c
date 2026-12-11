@@ -34,7 +34,7 @@ static char	*cmd_capture_pane_append(char *, size_t *, size_t *, const char *,
 static char	*cmd_capture_pane_pending(struct args *, struct window_pane *,
 		     size_t *);
 static char	*cmd_capture_pane_hyperlinks(const struct grid_line *,
-		     struct screen *, u_int *, u_int *, size_t *);
+		     struct screen *, u_int *, u_int *, u_int, size_t *);
 
 const struct cmd_entry cmd_capture_pane_entry = {
 	.name = "capture-pane",
@@ -249,7 +249,7 @@ cmd_capture_pane_pending(struct args *args, struct window_pane *wp,
 
 static char *
 cmd_capture_pane_hyperlinks(const struct grid_line *gl, struct screen *s,
-    u_int *links, u_int *nlinks, size_t *len)
+    u_int *links, u_int *nlinks, u_int maxlinks, size_t *len)
 {
 	size_t capacity = 1;
 	struct grid_cell	 gc;
@@ -277,7 +277,7 @@ cmd_capture_pane_hyperlinks(const struct grid_line *gl, struct screen *s,
 		    NULL))
 			continue;
 
-		if (*nlinks == screen_size_x(s)) {
+		if (*nlinks == maxlinks) {
 			free(uri);
 			break;
 		}
@@ -324,7 +324,7 @@ cmd_capture_pane_format_history(struct screen *s, struct grid *gd, u_int top,
 		gl = grid_read_line(gd, &reader, i);
 		if (hyperlinks) {
 			line = cmd_capture_pane_hyperlinks(gl, s, links,
-			    &nlinks, &linelen);
+			    &nlinks, sx, &linelen);
 		} else {
 			if (gd->sized_text != NULL) {
 				line = grid_string_line_with_sized_text(gl,

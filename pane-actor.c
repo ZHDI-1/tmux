@@ -4279,6 +4279,19 @@ pane_actor_stop_to_main(struct window_pane *wp, int for_destroy,
 }
 
 static int
+pane_actor_can_drain_se_locked(struct window_pane *wp, struct pane_actor *actor)
+{
+	struct window_mode_entry *wme;
+
+	if (actor->in_drain_se)
+		return (0);
+	wme = TAILQ_FIRST(&wp->modes);
+	if (wme != NULL && wme->screen == NULL)
+		return (0);
+	return (actor->se_head != actor->se_tail);
+}
+
+static int
 pane_actor_can_drain_se(struct window_pane *wp, struct pane_actor *actor)
 {
 	struct window_mode_entry *wme;
@@ -4677,7 +4690,7 @@ retry:
 
 			if (__atomic_load_n(&actor->alt_layout_waiting,
 			    __ATOMIC_ACQUIRE) &&
-			    pane_actor_can_drain_se(wp, actor)) {
+			    pane_actor_can_drain_se_locked(wp, actor)) {
 				__atomic_fetch_and(&actor->pause_req, ~bit,
 				    __ATOMIC_RELEASE);
 				if (waiting && __atomic_sub_fetch(
