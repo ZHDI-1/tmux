@@ -1077,6 +1077,7 @@ static void *
 format_cb_history_bytes(struct format_tree *ft)
 {
 	struct window_pane	*wp = ft->wp;
+	struct screen		*snap, *s;
 	struct grid		*gd;
 	const struct grid_line	*gl;
 	size_t			 size = 0;
@@ -1085,8 +1086,9 @@ format_cb_history_bytes(struct format_tree *ft)
 
 	if (wp == NULL)
 		return (NULL);
-	pane_actor_sync_screen(wp, 1);
-	gd = wp->base.grid;
+	snap = pane_actor_capture_snapshot(wp, 1);
+	s = snap != NULL ? snap : &wp->base;
+	gd = s->grid;
 
 	for (i = 0; i < gd->hsize + gd->sy; i++) {
 		gl = grid_get_line(gd, i);
@@ -1097,6 +1099,7 @@ format_cb_history_bytes(struct format_tree *ft)
 	size += gd->spare.extdallocated * sizeof *gl->extddata;
 	size += (gd->hsize + gd->sy) * sizeof *gl;
 
+	pane_actor_snapshot_free(snap);
 	xasprintf(&value, "%zu", size);
 	return (value);
 }
@@ -1106,6 +1109,7 @@ static void *
 format_cb_history_all_bytes(struct format_tree *ft)
 {
 	struct window_pane	*wp = ft->wp;
+	struct screen		*snap, *s;
 	struct grid		*gd;
 	const struct grid_line	*gl;
 	u_int			 i, lines, cells = 0, extended_cells = 0;
@@ -1113,8 +1117,9 @@ format_cb_history_all_bytes(struct format_tree *ft)
 
 	if (wp == NULL)
 		return (NULL);
-	pane_actor_sync_screen(wp, 1);
-	gd = wp->base.grid;
+	snap = pane_actor_capture_snapshot(wp, 1);
+	s = snap != NULL ? snap : &wp->base;
+	gd = s->grid;
 
 	lines = gd->hsize + gd->sy;
 	for (i = 0; i < lines; i++) {
@@ -1125,6 +1130,7 @@ format_cb_history_all_bytes(struct format_tree *ft)
 
 	cells += gd->spare.cellsize;
 	extended_cells += gd->spare.extdallocated;
+	pane_actor_snapshot_free(snap);
 	xasprintf(&value, "%u,%zu,%u,%zu,%u,%zu", lines,
 	    lines * sizeof *gl, cells, cells * sizeof *gl->celldata,
 	    extended_cells, extended_cells * sizeof *gl->extddata);
@@ -1136,6 +1142,7 @@ static void *
 format_cb_pane_tabs(struct format_tree *ft)
 {
 	struct window_pane	*wp = ft->wp;
+	struct screen		*snap, *s;
 	struct evbuffer		*buffer;
 	u_int			 i;
 	int			 size;
@@ -1143,15 +1150,18 @@ format_cb_pane_tabs(struct format_tree *ft)
 
 	if (wp == NULL)
 		return (NULL);
-	pane_actor_sync_screen(wp, 0);
-	if (wp->base.tabs == NULL)
+	snap = pane_actor_capture_snapshot(wp, 0);
+	s = snap != NULL ? snap : &wp->base;
+	if (s->tabs == NULL) {
+		pane_actor_snapshot_free(snap);
 		return (NULL);
+	}
 
 	buffer = evbuffer_new();
 	if (buffer == NULL)
 		fatalx("out of memory");
-	for (i = 0; i < wp->base.grid->sx; i++) {
-		if (!bit_test(wp->base.tabs, i))
+	for (i = 0; i < s->grid->sx; i++) {
+		if (!bit_test(s->tabs, i))
 			continue;
 
 		if (EVBUFFER_LENGTH(buffer) > 0)
@@ -1161,6 +1171,7 @@ format_cb_pane_tabs(struct format_tree *ft)
 	if ((size = EVBUFFER_LENGTH(buffer)) != 0)
 		value = xmemdup(EVBUFFER_DATA(buffer), size);
 	evbuffer_free(buffer);
+	pane_actor_snapshot_free(snap);
 	return (value);
 }
 
@@ -1371,16 +1382,19 @@ static void *
 format_cb_cursor_character(struct format_tree *ft)
 {
 	struct window_pane	*wp = ft->wp;
+	struct screen		*snap, *s;
 	struct grid_cell	 gc;
 	char			*value = NULL;
 
 	if (wp == NULL)
 		return (NULL);
-	pane_actor_sync_screen(wp, 0);
+	snap = pane_actor_capture_snapshot(wp, 0);
+	s = snap != NULL ? snap : &wp->base;
 
-	grid_view_get_cell(wp->base.grid, wp->base.cx, wp->base.cy, &gc);
+	grid_view_get_cell(s->grid, s->cx, s->cy, &gc);
 	if (~gc.flags & GRID_FLAG_PADDING)
 		xasprintf(&value, "%.*s", (int)gc.data.size, gc.data.data);
+	pane_actor_snapshot_free(snap);
 	return (value);
 }
 
@@ -1422,9 +1436,16 @@ format_cb_mouse_word(struct format_tree *ft)
 			return (window_copy_get_word(wp, x, y));
 		return (NULL);
 	}
-	pane_actor_sync_screen(wp, 0);
-	gd = wp->base.grid;
-	return (format_grid_word(gd, x, gd->hsize + y));
+	{
+		struct screen *snap = pane_actor_capture_snapshot(wp, 0);
+		struct screen *s = snap != NULL ? snap : &wp->base;
+		char *value;
+
+		gd = s->grid;
+		value = format_grid_word(gd, x, gd->hsize + y);
+		pane_actor_snapshot_free(snap);
+		return (value);
+	}
 }
 
 /* Callback for mouse_hyperlink. */
@@ -1448,9 +1469,16 @@ format_cb_mouse_hyperlink(struct format_tree *ft)
 			return (window_copy_get_hyperlink(wp, x, y));
 		return (NULL);
 	}
-	pane_actor_sync_screen(wp, 0);
-	gd = wp->base.grid;
-	return (format_grid_hyperlink(gd, x, gd->hsize + y, wp->screen));
+	{
+		struct screen *snap = pane_actor_capture_snapshot(wp, 0);
+		struct screen *s = snap != NULL ? snap : &wp->base;
+		char *value;
+
+		gd = s->grid;
+		value = format_grid_hyperlink(gd, x, gd->hsize + y, s);
+		pane_actor_snapshot_free(snap);
+		return (value);
+	}
 }
 
 /* Callback for mouse_line. */
@@ -1474,9 +1502,16 @@ format_cb_mouse_line(struct format_tree *ft)
 			return (window_copy_get_line(wp, y));
 		return (NULL);
 	}
-	pane_actor_sync_screen(wp, 0);
-	gd = wp->base.grid;
-	return (format_grid_line(gd, gd->hsize + y));
+	{
+		struct screen *snap = pane_actor_capture_snapshot(wp, 0);
+		struct screen *s = snap != NULL ? snap : &wp->base;
+		char *value;
+
+		gd = s->grid;
+		value = format_grid_line(gd, gd->hsize + y);
+		pane_actor_snapshot_free(snap);
+		return (value);
+	}
 }
 
 /* Get mouse status position: 0 horizontal, 1 side, -1 unavailable. */

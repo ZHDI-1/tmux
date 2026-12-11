@@ -3490,7 +3490,7 @@ window_copy_cmd_refresh_now(struct window_copy_cmd_state *cs)
 #ifdef ENABLE_IMAGES
 	if (data->backing->grid->images != NULL ||
 	    data->screen.grid->images != NULL)
-		data->image_refresh = 1;
+		data->image_base_set = 0;
 #endif
 
 	return (WINDOW_COPY_CMD_REDRAW);

@@ -1585,6 +1585,7 @@ struct window_pane {
 	int		 pipe_fd;
 	pid_t		 pipe_pid;
 	struct bufferevent *pipe_event;
+	int		 pipe_in;
 	int		 pipe_out;
 	uint32_t	 pipe_gen;
 

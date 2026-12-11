@@ -1585,17 +1585,21 @@ pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 		__atomic_store_n(&actor->state, PA_QUEUED, __ATOMIC_SEQ_CST);
 		pane_actor_enqueue(actor, 0);
 	} else {
+#ifdef ENABLE_IMAGES
+		int my_has_images = __atomic_load_n(&actor->has_images,
+		    __ATOMIC_RELAXED);
+		uint64_t my_evict_epoch = actor->evict_epoch;
+#endif
 		__atomic_store_n(&actor->state, PA_IDLE, __ATOMIC_SEQ_CST);
 		if (preq & (PAUSE_SYNC_SNAP | PAUSE_SYNC_VIEWPORT))
 			pthread_cond_broadcast(&actor->ctrl_cond);
 #ifdef ENABLE_IMAGES
 		/*
-		 * Dekker recheck after publishing PA_IDLE: if a concurrent
-		 * eviction advanced image_evict_epoch while we were PA_RUNNING,
-		 * self-enqueue so evicted pixel refs are pruned promptly.
+		 * Dekker recheck after publishing PA_IDLE using the pre-idle
+		 * local snapshot so we never race with a successor worker
+		 * updating actor->evict_epoch.
 		 */
-		if (__atomic_load_n(&actor->has_images, __ATOMIC_RELAXED) &&
-		    actor->evict_epoch != image_get_evict_epoch()) {
+		if (my_has_images && my_evict_epoch != image_get_evict_epoch()) {
 			uint32_t exp = PA_IDLE;
 
 			if (__atomic_compare_exchange_n(&actor->state, &exp,
@@ -1785,12 +1789,27 @@ pane_actor_run_live_reflow(struct pane_actor *actor)
 		__atomic_store_n(&actor->state, PA_QUEUED, __ATOMIC_SEQ_CST);
 		pane_actor_enqueue(actor, 0);
 	} else {
+#ifdef ENABLE_IMAGES
+		int my_has_images = __atomic_load_n(&actor->has_images,
+		    __ATOMIC_RELAXED);
+		uint64_t my_evict_epoch = actor->evict_epoch;
+#endif
 		__atomic_store_n(&actor->state, PA_IDLE, __ATOMIC_SEQ_CST);
 		if (__atomic_load_n(&actor->pause_req, __ATOMIC_SEQ_CST) &
 		    (PAUSE_SYNC_SNAP | PAUSE_SYNC_VIEWPORT))
 			pthread_cond_broadcast(&actor->ctrl_cond);
 		if (__atomic_load_n(&actor->se_parked, __ATOMIC_ACQUIRE))
 			pane_actor_notify_main(actor);
+#ifdef ENABLE_IMAGES
+		else if (my_has_images &&
+		    my_evict_epoch != image_get_evict_epoch()) {
+			uint32_t exp = PA_IDLE;
+
+			if (__atomic_compare_exchange_n(&actor->state, &exp,
+			    PA_QUEUED, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+				pane_actor_enqueue(actor, 0);
+		}
+#endif
 		else
 			pane_actor_rearm_epoll(actor);
 	}
@@ -3154,6 +3173,16 @@ pane_actor_apply_frame(struct window_pane *wp, struct pane_render_frame *f)
 				    f->scroll_rupper, f->scroll_rlower,
 				    f->scroll_bg, f->dirty_rows, f->ndirty,
 				    f->from_sync);
+			} else if (wp->prompt != NULL && wp->window != NULL &&
+			    f->sx == wp->sx && f->sy == wp->sy &&
+			    !pane_actor_resize_pending(wp)) {
+				/*
+				 * Use span-aware damage rendering so an active
+				 * pane prompt is composited without overwriting
+				 * overlapping foreground floating panes.
+				 */
+				redraw_damage_window(wp->window, wp->xoff,
+				    wp->yoff, wp->sx, wp->sy);
 			} else {
 				wp->flags |= PANE_REDRAW;
 			}
@@ -4383,6 +4412,15 @@ pane_actor_destroy(struct window_pane *wp)
 		}
 		pane_actor_se_free_fields(&se);
 	}
+	if (wp->pipe_fd != -1 && wp->pipe_out && wp->pipe_event != NULL &&
+	    actor->unread_off < actor->unread_len &&
+	    __atomic_load_n(&actor->pipe_out_gen, __ATOMIC_ACQUIRE) ==
+	    wp->pipe_gen) {
+		bufferevent_write(wp->pipe_event,
+		    actor->unread_buf + actor->unread_off,
+		    actor->unread_len - actor->unread_off);
+		actor->unread_off = actor->unread_len = 0;
+	}
 	pane_actor_frame_free(__atomic_exchange_n(&actor->pending_frame, NULL,
 	    __ATOMIC_ACQ_REL));
 	pane_actor_screen_free_partial(actor->sync_snapshot);
@@ -5153,6 +5191,74 @@ pane_actor_resume_pane(struct window_pane *wp)
 		actor->copy_rollback_needed = 0;
 		window_copy_actor_rollback(wp);
 	}
+}
+
+struct pane_probe_barrier {
+	pthread_mutex_t	 mutex;
+	pthread_cond_t	 cond;
+	int		 started;
+	int		 release;
+};
+
+static void *
+pane_probe_thread_fn(void *arg)
+{
+	struct pane_probe_barrier *b = arg;
+
+	pthread_mutex_lock(&b->mutex);
+	b->started++;
+	pthread_cond_broadcast(&b->cond);
+	while (!b->release)
+		pthread_cond_wait(&b->cond, &b->mutex);
+	pthread_mutex_unlock(&b->mutex);
+	return (NULL);
+}
+
+/*
+ * Preflight check run by --restart-check before commit: verifies both poller +
+ * notify descriptors AND that two concurrent runtime threads (dispatcher +
+ * minimum background worker) can be created simultaneously in this task/cgroup.
+ */
+int
+pane_actor_probe_runtime(char **cause)
+{
+	struct pane_probe_barrier	b;
+	pthread_t			t[2];
+	int				i, n = 0, rc = 0;
+
+	if (pane_poller_probe(cause) != 0)
+		return (-1);
+
+	memset(&b, 0, sizeof b);
+	pthread_mutex_init(&b.mutex, NULL);
+	pthread_cond_init(&b.cond, NULL);
+	for (i = 0; i < 2; i++) {
+		rc = pane_actor_spawn_thread(&t[i], pane_probe_thread_fn, &b);
+		if (rc != 0)
+			break;
+		n++;
+	}
+	pthread_mutex_lock(&b.mutex);
+	if (rc == 0) {
+		while (b.started < 2)
+			pthread_cond_wait(&b.cond, &b.mutex);
+	}
+	b.release = 1;
+	pthread_cond_broadcast(&b.cond);
+	pthread_mutex_unlock(&b.mutex);
+	for (i = 0; i < n; i++)
+		pthread_join(t[i], NULL);
+	pthread_cond_destroy(&b.cond);
+	pthread_mutex_destroy(&b.mutex);
+
+	if (rc != 0) {
+		if (cause != NULL)
+			xasprintf(cause, "pane actor thread probe failed: %s",
+			    strerror(rc));
+		errno = rc;
+		return (-1);
+	}
+	return (0);
 }
 
 u_int

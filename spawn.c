@@ -195,6 +195,15 @@ spawn_window(struct spawn_context *sc, char **cause)
 		    -1);
 		if ((w = window_create(sx, sy, xpixel, ypixel)) == NULL) {
 			winlink_remove(&s->windows, sc->wl);
+			if (s->curw == NULL) {
+				s->curw = TAILQ_FIRST(&s->lastw);
+				if (s->curw != NULL)
+					winlink_stack_remove(&s->lastw, s->curw);
+				else
+					s->curw = RB_MIN(winlinks, &s->windows);
+				if (s->curw != NULL)
+					session_group_synchronize_from(s);
+			}
 			xasprintf(cause, "couldn't create window %d", idx);
 			return (NULL);
 		}
@@ -210,8 +219,20 @@ spawn_window(struct spawn_context *sc, char **cause)
 	/* Spawn the pane. */
 	wp = spawn_pane(sc, cause);
 	if (wp == NULL) {
-		if (~sc->flags & SPAWN_RESPAWN)
+		if (~sc->flags & SPAWN_RESPAWN) {
+			int was_curw = (s->curw == sc->wl);
+
 			winlink_remove(&s->windows, sc->wl);
+			if (was_curw) {
+				s->curw = TAILQ_FIRST(&s->lastw);
+				if (s->curw != NULL)
+					winlink_stack_remove(&s->lastw, s->curw);
+				else
+					s->curw = RB_MIN(winlinks, &s->windows);
+				if (s->curw != NULL)
+					session_group_synchronize_from(s);
+			}
+		}
 		return (NULL);
 	}
 
@@ -490,8 +511,13 @@ spawn_pane(struct spawn_context *sc, char **cause)
 			server_client_remove_pane(new_wp);
 			layout_close_pane(new_wp);
 			window_remove_pane(w, new_wp);
-		} else if (new_wp->pipe_event != NULL) {
-			bufferevent_disable(new_wp->pipe_event, EV_READ);
+		} else {
+			if (new_wp->ictx == NULL)
+				new_wp->ictx = input_init(new_wp,
+				    &new_wp->palette);
+			if (new_wp->pipe_event != NULL)
+				bufferevent_disable(new_wp->pipe_event,
+				    EV_READ);
 		}
 		sigprocmask(SIG_SETMASK, &oldset, NULL);
 		environ_free(child);

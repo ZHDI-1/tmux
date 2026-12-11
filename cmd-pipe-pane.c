@@ -175,6 +175,7 @@ cmd_pipe_pane_exec(struct cmd *self, struct cmdq_item *item)
 		close(pipe_fd[1]);
 
 		wp->pipe_fd = pipe_fd[0];
+		wp->pipe_in = in;
 		wp->pipe_out = out;
 		if (out) {
 			if (++wp->pipe_gen == 0)

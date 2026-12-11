@@ -1680,6 +1680,7 @@ window_pane_destroy(struct window_pane *wp)
 	}
 
 	if (wp->pipe_fd != -1) {
+		wp->pipe_in = 0;
 		wp->pipe_out = 0;
 		bufferevent_free(wp->pipe_event);
 		wp->pipe_event = NULL;
@@ -1786,14 +1787,19 @@ window_pane_set_event(struct window_pane *wp)
 	if (!pane_actor_start(wp)) {
 		int saved = errno != 0 ? errno : EIO;
 
-		input_free(wp->ictx);
-		wp->ictx = NULL;
+		/*
+		 * Keep wp->ictx alive so a retained pane on respawn rollback
+		 * still has a valid Main-owned parser; newly created panes
+		 * free wp->ictx during window_pane_destroy().
+		 */
 		bufferevent_free(wp->event);
 		wp->event = NULL;
 		errno = saved;
 		return (-1);
 	}
 	bufferevent_enable(wp->event, EV_WRITE);
+	if (wp->pipe_event != NULL && wp->pipe_in)
+		bufferevent_enable(wp->pipe_event, EV_READ);
 	return (0);
 }
 
@@ -3272,6 +3278,7 @@ void
 window_pane_close_pipe(struct window_pane *wp)
 {
 	if (wp->pipe_fd != -1) {
+		wp->pipe_in = 0;
 		wp->pipe_out = 0;
 		pane_actor_set_pipe_out(wp, 0);
 		bufferevent_free(wp->pipe_event);

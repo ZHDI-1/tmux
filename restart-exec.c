@@ -38,7 +38,7 @@
 #include <unistd.h>
 
 #include "tmux.h"
-#include "pane-poller.h"
+#include "pane-actor.h"
 #include "restart-exec.h"
 #include "restart-format.h"
 #include "restart-staging.h"
@@ -1291,9 +1291,9 @@ restart_exec_check_mode(void)
 			break;
 		}
 	}
-	if (has_live_pty && pane_poller_probe(&cause) != 0) {
+	if (has_live_pty && pane_actor_probe_runtime(&cause) != 0) {
 		fprintf(stderr, "%s\n",
-		    cause != NULL ? cause : "pane poller probe failed");
+		    cause != NULL ? cause : "pane runtime probe failed");
 		free(cause);
 		restart_staging_free(st);
 		return (1);

@@ -111,6 +111,7 @@ extern int		grid_memory_enabled;
 
 /* Lifecycle & global pool initialization. */
 void	 pane_actors_init(void);
+int	 pane_actor_probe_runtime(char **);
 
 /* Per-pane actor lifecycle (replaces old pane_io_* API). */
 int	 pane_actor_start(struct window_pane *);
