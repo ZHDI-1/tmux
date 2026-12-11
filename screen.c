@@ -156,7 +156,8 @@ screen_free(struct screen *s)
 
 	if (SCREEN_IS_ALTERNATE(s))
 		grid_destroy(s->saved_grid);
-	grid_destroy(s->grid);
+	if (s->grid != NULL)
+		grid_destroy(s->grid);
 
 	if (s->hyperlinks != NULL)
 		hyperlinks_free(s->hyperlinks);

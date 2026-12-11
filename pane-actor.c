@@ -1152,14 +1152,16 @@ pane_actor_save_unread(struct pane_actor *actor, const u_char *buf, size_t len)
 	__atomic_store_n(&actor->has_unread, 1, __ATOMIC_RELEASE);
 }
 
-static void
-pane_actor_retire_grid_async(struct grid *gd)
+void
+pane_actor_retire_grid(struct grid *gd)
 {
 	struct pane_retired_grid *node;
 
 	if (gd == NULL)
 		return;
-	if (gd->hsize < 4096) {
+	if (gd->hsize < 4096 || !pool.started ||
+	    __atomic_load_n(&pool.stopping, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&pool.bg_live, __ATOMIC_ACQUIRE) == 0) {
 		grid_destroy(gd);
 		return;
 	}
@@ -2078,11 +2080,13 @@ pane_actor_run_live_reflow(struct pane_actor *actor)
 	    __ATOMIC_ACQ_REL) == 0)
 		pane_actor_notify_main(actor);
 
-	/* Resolve any MODE_SYNC started during debounce before resizing/publishing. */
+	/* Resolve any MODE_SYNC started before or during debounce before resizing/publishing. */
 	if (s->mode & MODE_SYNC) {
 		s->mode &= ~MODE_SYNC;
 		actor->sync_deadline_ns = 0;
 		actor->sync_flushed = 1;
+		grid_dirty_mark_full(s->grid);
+		__atomic_store_n(&actor->force_full_frame, 1, __ATOMIC_RELEASE);
 		pane_actor_update_deadline(actor);
 	}
 
@@ -2133,10 +2137,10 @@ pane_actor_run_live_reflow(struct pane_actor *actor)
 			s->rlower = work.rlower;
 			free(s->tabs);
 			s->tabs = work.tabs;
-			pane_actor_retire_grid_async(old_grid);
+			pane_actor_retire_grid(old_grid);
 			actor->viewport_dirty = 1;
 		} else {
-			pane_actor_retire_grid_async(work.grid);
+			pane_actor_retire_grid(work.grid);
 			free(work.tabs);
 		}
 	} else {
@@ -3081,6 +3085,7 @@ pane_epoll_thread_main(__unused void *arg)
 	void			*ready[128];
 	int			 n, i, timeout_ms, have_bp = 0;
 
+	pane_worker_thread = 1;
 	io256_set_thread_name(pane_poller_thread_name());
 
 	for (;;) {
@@ -3189,6 +3194,7 @@ pane_epoll_thread_main(__unused void *arg)
 	if (__atomic_load_n(&pool.epoll_failed, __ATOMIC_ACQUIRE) &&
 	    !__atomic_load_n(&pool.stopping, __ATOMIC_ACQUIRE))
 		pane_notify_poke(&pool.main_notify);
+	xpool_worker_cleanup();
 	return (NULL);
 }
 
@@ -3579,7 +3585,7 @@ pane_actor_move_screen_to_main(struct window_pane *wp,
 		screen_write_free_list(base);
 	if (base->grid != NULL) {
 		if (base->grid->hsize >= 4096)
-			pane_actor_retire_grid_async(base->grid);
+			pane_actor_retire_grid(base->grid);
 		else
 			grid_destroy(base->grid);
 	}
@@ -3988,7 +3994,7 @@ pane_actor_install_snapshot(struct window_pane *wp, struct screen *snap,
 		screen_write_free_list(base);
 	if (base->grid != NULL) {
 		if (base->grid->hsize >= 4096)
-			pane_actor_retire_grid_async(base->grid);
+			pane_actor_retire_grid(base->grid);
 		else
 			grid_destroy(base->grid);
 	}
@@ -4030,6 +4036,7 @@ pane_actor_stop_to_main(struct window_pane *wp, int for_destroy,
 {
 	struct pane_actor		*actor = wp != NULL ? wp->actor : NULL;
 	struct pane_render_frame	*f;
+	struct screen			*stale_snap;
 	int				 waiting = 0, moved_screen = 0;
 	int				 had_pending_frame = 0;
 
@@ -4086,12 +4093,14 @@ pane_actor_stop_to_main(struct window_pane *wp, int for_destroy,
 	__atomic_store_n(&actor->resize_completed, 0, __ATOMIC_RELEASE);
 	actor->resize_gen++;
 	/* Discard any pending sync_snapshot before moving authoritative screen. */
-	if (actor->sync_snapshot != NULL) {
-		pane_actor_screen_free_partial(actor->sync_snapshot);
+	stale_snap = actor->sync_snapshot;
+	if (stale_snap != NULL) {
 		actor->sync_snapshot = NULL;
 		actor->sync_ready = 0;
 	}
 	pthread_mutex_unlock(&actor->ctrl_mutex);
+	if (stale_snap != NULL)
+		pane_actor_snapshot_free(stale_snap);
 
 	/*
 	 * Consume any unconsumed viewport frame. If a completed synchronized
@@ -4755,9 +4764,8 @@ pane_actor_snapshot_free(struct screen *snap)
 {
 	if (snap == NULL)
 		return;
-	if (snap->grid != NULL && snap->grid->hsize >= 4096 && pool.started &&
-	    !__atomic_load_n(&pool.stopping, __ATOMIC_ACQUIRE)) {
-		pane_actor_retire_grid_async(snap->grid);
+	if (snap->grid != NULL) {
+		pane_actor_retire_grid(snap->grid);
 		snap->grid = NULL;
 	}
 	pane_actor_screen_free_partial(snap);
@@ -4881,19 +4889,11 @@ pane_actor_main_process_one(struct pane_actor *actor)
 
 	/* 7. Deliver EOF last (after all preceding output & side effects). */
 	if (actor->eof_delivered && !actor->eof_notified) {
-		actor->eof_notified = 1;
-		pane_actor_stop_to_main(wp, 0, 0);
-		if (actor->unread_off < actor->unread_len) {
-			size_t n = actor->unread_len - actor->unread_off;
-			u_char *tmp = xmalloc(n);
+		int skip_resize = !options_get_number(wp->options,
+		    "remain-on-exit");
 
-			memcpy(tmp, actor->unread_buf + actor->unread_off, n);
-			actor->unread_off = actor->unread_len = 0;
-			__atomic_store_n(&actor->has_unread, 0,
-			    __ATOMIC_RELEASE);
-			window_pane_io_data(wp, tmp, n);
-			free(tmp);
-		}
+		actor->eof_notified = 1;
+		pane_actor_stop_to_main(wp, 0, skip_resize);
 		window_pane_io_eof(wp); /* May destroy wp & actor! */
 	}
 }
@@ -5159,22 +5159,14 @@ pane_actor_refresh_visibility(void)
 		uint32_t st = __atomic_load_n(&a->state, __ATOMIC_ACQUIRE);
 
 		a->last_qos_tier = new_tier;
-		if (new_tier == old_tier) {
-			/* Re-enter pool if pane became eligible again. */
-			if (st == PA_MAIN_OWNED &&
-			    pane_actor_eligible_for_pool(a->wp))
-				pane_actor_handover_to_pool(a->wp);
+		if (new_tier == old_tier)
 			continue;
-		}
 		__atomic_store_n(&a->qos_tier, new_tier, __ATOMIC_RELEASE);
 
 		if (old_tier == PANE_QOS_BACKGROUND &&
 		    new_tier <= PANE_QOS_VISIBLE) {
 			/* Transitioned HIDDEN -> VISIBLE: sync viewport directly. */
-			if (st == PA_MAIN_OWNED &&
-			    pane_actor_eligible_for_pool(a->wp))
-				pane_actor_handover_to_pool(a->wp);
-			else if (st != PA_MAIN_OWNED && st != PA_QUIESCED)
+			if (st != PA_MAIN_OWNED && st != PA_QUIESCED)
 				pane_actor_sync_screen(a->wp, 0);
 			if (a->wp->screen == &a->wp->base)
 				a->wp->flags |= PANE_REDRAW | PANE_REDRAWSCROLLBAR;
@@ -5186,9 +5178,6 @@ pane_actor_refresh_visibility(void)
 			pane_actor_frame_free(f);
 			__atomic_store_n(&a->force_full_frame, 1,
 			    __ATOMIC_RELEASE);
-			if (st == PA_MAIN_OWNED &&
-			    pane_actor_eligible_for_pool(a->wp))
-				pane_actor_handover_to_pool(a->wp);
 		}
 	}
 }
@@ -5506,7 +5495,8 @@ pane_actor_destroy(struct window_pane *wp)
 		window_pane_pipe_tx_arm(wp);
 	pane_actor_frame_free(__atomic_exchange_n(&actor->pending_frame, NULL,
 	    __ATOMIC_ACQ_REL));
-	pane_actor_screen_free_partial(actor->sync_snapshot);
+	pane_actor_snapshot_free(actor->sync_snapshot);
+	actor->sync_snapshot = NULL;
 	free(actor->unread_buf);
 	free(actor->se_ring);
 	pthread_cond_destroy(&actor->ctrl_cond);
@@ -5584,15 +5574,8 @@ pane_actor_resize_timer_cb(__unused int fd, __unused short events, void *arg)
 		return;
 
 	st = __atomic_load_n(&actor->state, __ATOMIC_ACQUIRE);
-	if (st == PA_MAIN_OWNED) {
-		/* Pane fell back to Main during debounce: resize synchronously. */
+	if (st == PA_MAIN_OWNED || st == PA_QUIESCED) {
 		actor->resize_requested = 0;
-		screen_write_stop_sync(wp);
-		screen_resize(&wp->base, wp->sx, wp->sy,
-		    wp->base.saved_grid == NULL);
-		actor->live_sx = wp->sx;
-		actor->live_sy = wp->sy;
-		wp->flags |= PANE_REDRAW | PANE_REDRAWSCROLLBAR;
 		return;
 	}
 
@@ -5615,7 +5598,8 @@ pane_actor_resize_timer_cb(__unused int fd, __unused short events, void *arg)
 			}
 			pthread_mutex_unlock(&actor->ctrl_mutex);
 		}
-		if (cur_sx == wp->sx && cur_sy == wp->sy) {
+		if (cur_sx == wp->sx && cur_sy == wp->sy &&
+		    !(pane_actor_base_mode(wp) & MODE_SYNC)) {
 			struct window_pane_resize *first =
 			    TAILQ_FIRST(&wp->resize_queue);
 			struct window_pane_resize *last =
@@ -5662,9 +5646,7 @@ pane_actor_resize(struct window_pane *wp)
 	struct timeval		 tv = { .tv_usec = PANE_RESIZE_DEBOUNCE_US };
 	uint32_t		 st;
 
-	if (actor == NULL ||
-	    pane_actor_is_alternate(wp) ||
-	    (pane_actor_base_mode(wp) & MODE_SYNC))
+	if (actor == NULL || pane_actor_is_alternate(wp))
 		return (0);
 	st = __atomic_load_n(&actor->state, __ATOMIC_ACQUIRE);
 	if (st == PA_MAIN_OWNED || st == PA_QUIESCED)
@@ -5826,7 +5808,7 @@ pane_actor_copy_job_free(struct pane_copy_job *job)
 	if (job->screen.grid != NULL) {
 		if (job->screen.grid->hsize >= 4096 && pool.started &&
 		    !__atomic_load_n(&pool.stopping, __ATOMIC_ACQUIRE))
-			pane_actor_retire_grid_async(job->screen.grid);
+			pane_actor_retire_grid(job->screen.grid);
 		else
 			grid_destroy(job->screen.grid);
 	}
@@ -5845,7 +5827,7 @@ pane_actor_search_job_free(struct pane_search_job *job)
 		if (!pane_worker_thread && job->grid->hsize >= 4096 &&
 		    pool.started &&
 		    !__atomic_load_n(&pool.stopping, __ATOMIC_ACQUIRE))
-			pane_actor_retire_grid_async(job->grid);
+			pane_actor_retire_grid(job->grid);
 		else
 			grid_destroy(job->grid);
 	}
@@ -6034,7 +6016,7 @@ pane_actor_apply_copy_job(struct pane_copy_job *job, struct screen *dst,
 	}
 
 	if (old_grid->hsize >= 4096 && pool.started)
-		pane_actor_retire_grid_async(old_grid);
+		pane_actor_retire_grid(old_grid);
 	else
 		grid_destroy(old_grid);
 	pane_actor_copy_job_free(job);

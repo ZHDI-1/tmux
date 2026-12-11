@@ -152,7 +152,7 @@ static void	window_copy_clear_selection(struct window_mode_entry *);
 static u_int	window_copy_copy_line_length(struct window_mode_entry *,
 		    u_int, int *);
 static void	window_copy_copy_line(struct window_mode_entry *, char **,
-		    size_t *, u_int, u_int, u_int);
+		    size_t *, size_t *, u_int, u_int, u_int);
 static int	window_copy_in_set(struct window_mode_entry *, u_int, u_int,
 		    const char *);
 static u_int	window_copy_find_length(struct window_mode_entry *, u_int);
@@ -650,6 +650,8 @@ window_copy_free(struct window_mode_entry *wme)
 
 	if (data->ictx != NULL)
 		input_free(data->ictx);
+	pane_actor_retire_grid(data->backing->grid);
+	data->backing->grid = NULL;
 	screen_free(data->backing);
 	free(data->backing);
 
@@ -3397,6 +3399,8 @@ window_copy_do_refresh(struct window_mode_entry *wme, int follow)
 	oy_from_top = screen_hsize(data->backing) - data->oy;
 
 	if (!window_copy_sync_backing(wme, src)) {
+		pane_actor_retire_grid(data->backing->grid);
+		data->backing->grid = NULL;
 		screen_free(data->backing);
 		free(data->backing);
 		data->backing = window_copy_clone_screen(src,
@@ -7441,10 +7445,11 @@ window_copy_get_grid_range(struct window_mode_entry *wme, u_int sx, u_int sy,
 	struct window_copy_mode_data	*data = wme->data;
 	struct grid			*gd = data->backing->grid;
 	char				*buf;
-	size_t				 off;
+	size_t				 off, cap;
 	u_int				 i, first, last;
 
-	buf = xmalloc(1);
+	cap = 256;
+	buf = xmalloc(cap);
 	off = 0;
 	for (i = sy; i <= ey; i++) {
 		first = 0;
@@ -7453,7 +7458,7 @@ window_copy_get_grid_range(struct window_mode_entry *wme, u_int sx, u_int sy,
 			first = sx;
 		if (i == ey)
 			last = ex;
-		window_copy_copy_line(wme, &buf, &off, i, first, last);
+		window_copy_copy_line(wme, &buf, &off, &cap, i, first, last);
 	}
 	if (off != 0 && buf[off - 1] == '\n')
 		off--;
@@ -7462,6 +7467,8 @@ window_copy_get_grid_range(struct window_mode_entry *wme, u_int sx, u_int sy,
 		*len = 0;
 		return (NULL);
 	}
+	if (cap > off)
+		buf = xrealloc(buf, off);
 	*len = off;
 	return (buf);
 }
@@ -7473,7 +7480,7 @@ window_copy_get_selection(struct window_mode_entry *wme, size_t *len)
 	struct window_copy_mode_data	*data = wme->data;
 	struct screen			*s = &data->screen;
 	char				*buf;
-	size_t				 off;
+	size_t				 off, cap;
 	u_int				 i, xx, yy, sx, sy, ex, ey, ey_last;
 	u_int				 firstsx, lastex, restex, restsx, selx;
 	int				 keys, wrapped;
@@ -7487,7 +7494,8 @@ window_copy_get_selection(struct window_mode_entry *wme, size_t *len)
 		return (buf);
 	}
 
-	buf = xmalloc(1);
+	cap = 256;
+	buf = xmalloc(cap);
 	off = 0;
 
 	*buf = '\0';
@@ -7567,7 +7575,7 @@ window_copy_get_selection(struct window_mode_entry *wme, size_t *len)
 
 	/* Copy the lines. */
 	for (i = sy; i <= ey; i++) {
-		window_copy_copy_line(wme, &buf, &off, i,
+		window_copy_copy_line(wme, &buf, &off, &cap, i,
 		    (i == sy ? firstsx : restsx),
 		    (i == ey ? lastex : restex));
 	}
@@ -7583,6 +7591,8 @@ window_copy_get_selection(struct window_mode_entry *wme, size_t *len)
 		if (!wrapped || lastex != ey_last)
 			off -= 1;
 	}
+	if (off != 0 && cap > off)
+		buf = xrealloc(buf, off);
 	*len = off;
 	return (buf);
 }
@@ -7742,8 +7752,36 @@ window_copy_copy_line_length(struct window_mode_entry *wme, u_int sy,
 }
 
 static void
+window_copy_buf_append(char **buf, size_t *off, size_t *cap, const void *src,
+    size_t len)
+{
+	size_t	need;
+
+	if (len == 0)
+		return;
+	if (len > SIZE_MAX - *off)
+		fatalx("buffer overflow");
+	need = *off + len;
+	if (need > *cap) {
+		size_t ncap = *cap != 0 ? *cap : 256;
+
+		while (ncap < need) {
+			if (ncap > SIZE_MAX / 2) {
+				ncap = need;
+				break;
+			}
+			ncap *= 2;
+		}
+		*buf = xrealloc(*buf, ncap);
+		*cap = ncap;
+	}
+	memcpy(*buf + *off, src, len);
+	*off = need;
+}
+
+static void
 window_copy_copy_line(struct window_mode_entry *wme, char **buf, size_t *off,
-    u_int sy, u_int sx, u_int ex)
+    size_t *cap, u_int sy, u_int sx, u_int ex)
 {
 	struct window_copy_mode_data	*data = wme->data;
 	struct grid			*gd = data->backing->grid;
@@ -7774,11 +7812,8 @@ window_copy_copy_line(struct window_mode_entry *wme, char **buf, size_t *off,
 			if (span != NULL && i >= span->x) {
 				block = span->block;
 				if (i == span->x && span->row_offset == 0) {
-					*buf = xrealloc(*buf, *off +
-					    block->text_len);
-					memcpy(*buf + *off, block->text,
-					    block->text_len);
-					*off += block->text_len;
+					window_copy_buf_append(buf, off, cap,
+					    block->text, block->text_len);
 				}
 				i = span->x + block->bx - 1;
 				span = TAILQ_NEXT(span, entry);
@@ -7799,16 +7834,15 @@ window_copy_copy_line(struct window_mode_entry *wme, char **buf, size_t *off,
 				}
 			}
 
-			*buf = xrealloc(*buf, (*off) + ud.size);
-			memcpy(*buf + *off, ud.data, ud.size);
-			*off += ud.size;
+			window_copy_buf_append(buf, off, cap, ud.data, ud.size);
 		}
 	}
 
 	/* Only add a newline if the line wasn't wrapped. */
 	if (!wrapped || ex != xx) {
-		*buf = xrealloc(*buf, (*off) + 1);
-		(*buf)[(*off)++] = '\n';
+		char nl = '\n';
+
+		window_copy_buf_append(buf, off, cap, &nl, 1);
 	}
 }
 

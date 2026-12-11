@@ -20,7 +20,6 @@
 #include "pane-runtime.h"
 #include "restart-staging.h"
 #include <event2/buffer.h>
-#include <event2/bufferevent.h>
 
 struct pane_runtime_saved {
 	struct window_pane	*wp;

@@ -202,7 +202,7 @@ screen_write_set_client_cb(struct tty_ctx *ttyctx, struct client *c)
 		return (0);
 
 	if (!(ttyctx->flags & TTY_CTX_ALLOW_REDRAW)) {
-		if (wp->flags & (PANE_REDRAW|PANE_DROP))
+		if (wp->flags & PANE_REDRAW)
 			return (-1);
 		if (c->flags & CLIENT_REDRAWWINDOW) {
 			/*
@@ -326,7 +326,7 @@ screen_write_sync_dirty_range(struct screen_write_ctx *ctx, u_int y,
 	u_int			 sx = screen_size_x(s);
 	bitstr_t		*bs;
 
-	if (wp == NULL || (wp->flags & (PANE_REDRAW|PANE_DROP)) ||
+	if (wp == NULL || (wp->flags & PANE_REDRAW) ||
 	    y >= screen_size_y(s) || x >= sx || nx == 0)
 		return;
 	if (nx > sx - x)
@@ -378,7 +378,7 @@ screen_write_should_draw_lines(struct screen_write_ctx *ctx, u_int y, u_int ny)
 	if (s->grid->flags & GRID_TEXTSIZING_REDRAW)
 		screen_write_text_sizing_redraw(ctx);
 	if ((ctx->flags & SCREEN_WRITE_HEADLESS) ||
-	    (wp != NULL && (wp->flags & (PANE_REDRAW|PANE_DROP))))
+	    (wp != NULL && (wp->flags & PANE_REDRAW)))
 		return (0);
 	if (s->mode & MODE_SYNC) {
 		if (wp != NULL && y < sy && ny != 0) {
@@ -1537,7 +1537,7 @@ screen_write_redraw_pane_ranges(struct window_pane *wp, int scrolled,
 
 	if (wp == NULL || wp->window == NULL || wp->screen != s)
 		return;
-	if (wp->flags & (PANE_REDRAW | PANE_DROP))
+	if (wp->flags & PANE_REDRAW)
 		return;
 	if (scrolled == 0 && nrows == 0)
 		return;
@@ -1705,7 +1705,7 @@ screen_write_sync_scroll_dirty(struct screen_write_ctx *ctx)
 		screen_write_should_draw_lines(ctx, s->rupper, ry);
 		return;
 	}
-	if (wp->flags & (PANE_REDRAW|PANE_DROP))
+	if (wp->flags & PANE_REDRAW)
 		return;
 	bs = screen_write_sync_allocate_dirty(wp, screen_size_x(s), sy);
 
@@ -3229,7 +3229,7 @@ screen_write_collect_flush(struct screen_write_ctx *ctx, int scroll_only,
 		ctx->bg = 8;
 		return;
 	}
-	if (wp != NULL && (wp->flags & (PANE_REDRAW|PANE_DROP)))
+	if (wp != NULL && (wp->flags & PANE_REDRAW))
 		goto discard;
 	if (s->mode & MODE_SYNC) {
 		if (ctx->scrolled != 0)

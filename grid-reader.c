@@ -554,19 +554,23 @@ grid_reader_output_range(struct grid_reader *gr, u_int *sx, u_int *sy,
 	int			 next_prompt, in_range, end_ok;
 	int			 found;
 
-	/* Find the last prompt at or before the cursor. */
+	/* Find the last prompt at or before the cursor (scan backward). */
 	total = gd->hsize + gd->sy;
-	for (y = 0; y < total; y++) {
-		gl = grid_get_line(gd, y);
-		od = &gl->osc133_data;
-		if (~gl->flags & GRID_LINE_START_PROMPT)
-			continue;
-		if (y > cursor_y)
-			break;
-		if (y == cursor_y && od->prompt_col > cursor_x)
-			break;
-		prompt_y = y;
-		prompt_x = od->prompt_col;
+	if (total != 0) {
+		y = cursor_y < total ? cursor_y : total - 1;
+		for (;;) {
+			gl = grid_get_line(gd, y);
+			od = &gl->osc133_data;
+			if ((gl->flags & GRID_LINE_START_PROMPT) &&
+			    (y < cursor_y || od->prompt_col <= cursor_x)) {
+				prompt_y = y;
+				prompt_x = od->prompt_col;
+				break;
+			}
+			if (y == 0)
+				break;
+			y--;
+		}
 	}
 
 	/* With no prompt, its A marker may have left history, so start at 0. */

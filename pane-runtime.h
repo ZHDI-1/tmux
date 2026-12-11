@@ -48,7 +48,7 @@ struct pane_runtime_ops {
 	    char **);
 
 	/*
-	 * Resume all readers, timers, and bufferevents after a failed/aborted
+	 * Resume all pane actors, timers, and I/O channels after a failed/aborted
 	 * upgrade without losing any buffered bytes.
 	 */
 	void (*resume_all)(struct pane_runtime_quiesce_ctx *);

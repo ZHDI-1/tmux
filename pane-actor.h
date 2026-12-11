@@ -208,6 +208,7 @@ int	 pane_actor_finished(struct window_pane *);
 struct screen *pane_actor_capture_snapshot(struct window_pane *, int);
 struct screen *pane_actor_capture_alt_snapshot(struct window_pane *, int *);
 void	 pane_actor_snapshot_free(struct screen *);
+void	 pane_actor_retire_grid(struct grid *);
 void	 pane_actor_drain_pending_se(struct window_pane *);
 int	 pane_actor_copy_pending(struct window_pane *, u_char **, size_t *);
 int	 pane_actor_clear_history(struct window_pane *, int);
