@@ -594,7 +594,7 @@ screen_write_flush(struct screen_write_ctx *ctx)
 
 /* Reset screen state. */
 void
-screen_write_reset(struct screen_write_ctx *ctx)
+screen_write_reset_ex(struct screen_write_ctx *ctx, int extended_keys_always)
 {
 	struct screen	*s = ctx->s;
 
@@ -603,11 +603,18 @@ screen_write_reset(struct screen_write_ctx *ctx)
 
 	s->mode = MODE_CURSOR|MODE_WRAP;
 
-	if (options_get_number(global_options, "extended-keys") == 2)
+	if (extended_keys_always)
 		s->mode = (s->mode & ~EXTENDED_KEY_MODES)|MODE_KEYS_EXTENDED;
 
 	screen_write_clearscreen(ctx, 8);
 	screen_write_set_cursor(ctx, 0, 0);
+}
+
+void
+screen_write_reset(struct screen_write_ctx *ctx)
+{
+	screen_write_reset_ex(ctx,
+	    options_get_number(global_options, "extended-keys") == 2);
 }
 
 /* Write character. */

@@ -152,11 +152,7 @@ struct input_ctx {
 	uint64_t			 ground_timer_deadline;
 	struct pane_actor		*actor;
 	struct pane_actor_config	 actor_cfg;
-	int				 actor_paused;
 	int				 actor_yield;
-	enum input_barrier_kind		 barrier_kind;
-	u_int				 barrier_idx;
-	const struct input_state	*barrier_next_state;
 #ifdef ENABLE_IMAGES
 	void				*kitty_state;
 #endif
@@ -178,8 +174,8 @@ static void	input_start_request_timer(struct input_ctx *);
 static struct input_request *input_make_request(struct input_ctx *,
 		    enum input_request_type);
 static void	input_free_request(struct input_request *);
-static int	input_add_request(struct input_ctx *, enum input_request_type,
-		    int);
+static int	input_add_request_end(struct input_ctx *,
+		    enum input_request_type, int, enum input_end_type);
 static int	input_split(struct input_ctx *);
 static int	input_get(struct input_ctx *, u_int, int, int);
 static void	input_set_state(struct input_ctx *,
@@ -187,18 +183,29 @@ static void	input_set_state(struct input_ctx *,
 static void	input_reset_cell(struct input_ctx *);
 static void	input_report_current_theme(struct input_ctx *);
 static void	input_osc_4(struct input_ctx *, const char *);
+static void	input_osc_4_ex(struct input_ctx *, const char *,
+		    enum input_end_type, int);
 static void	input_osc_7(struct input_ctx *, const char *);
 static void	input_osc_8(struct input_ctx *, const char *);
 static void	input_osc_9(struct input_ctx *, const char *);
 static void	input_osc_9_9(struct input_ctx *, const char *);
 static void	input_osc_10(struct input_ctx *, const char *);
+static void	input_osc_10_ex(struct input_ctx *, const char *,
+		    enum input_end_type, int);
 static void	input_osc_11(struct input_ctx *, const char *);
+static void	input_osc_11_ex(struct input_ctx *, const char *,
+		    enum input_end_type, int);
 static void	input_osc_12(struct input_ctx *, const char *);
 static void	input_osc_52(struct input_ctx *, const char *);
+static void	input_osc_52_end(struct input_ctx *, const char *,
+		    enum input_end_type);
 static void	input_osc_66(struct input_ctx *, const char *);
 static void	input_osc_104(struct input_ctx *, const char *);
+static void	input_osc_104_ex(struct input_ctx *, const char *, int);
 static void	input_osc_110(struct input_ctx *, const char *);
+static void	input_osc_110_ex(struct input_ctx *, const char *, int);
 static void	input_osc_111(struct input_ctx *, const char *);
+static void	input_osc_111_ex(struct input_ctx *, const char *, int);
 static void	input_osc_112(struct input_ctx *, const char *);
 static void	input_osc_133(struct input_ctx *, const char *);
 static void	input_osc_7501(struct input_ctx *, const char *);
@@ -1083,10 +1090,6 @@ input_set_state(struct input_ctx *ictx, const struct input_transition *itr)
 {
 	if (ictx->state->exit != NULL)
 		ictx->state->exit(ictx);
-	if (ictx->actor_paused) {
-		ictx->barrier_next_state = itr->state;
-		return;
-	}
 	ictx->state = itr->state;
 	if (ictx->state->enter != NULL)
 		ictx->state->enter(ictx);
@@ -1581,11 +1584,6 @@ input_parse(struct input_ctx* ictx, const u_char* buf, size_t len)
 		 * returns non-zero.
 		 */
 		if (itr->handler != NULL && itr->handler(ictx) != 0) {
-			if (ictx->actor_paused) {
-				ictx->barrier_next_state = NULL;
-				since = off;
-				break;
-			}
 			if (ictx->state != &input_state_ground && off - 1 > since) {
 				evbuffer_add(ictx->since_ground, buf + since,
 				    off - 1 - since);
@@ -1596,20 +1594,10 @@ input_parse(struct input_ctx* ictx, const u_char* buf, size_t len)
 				break;
 			continue;
 		}
-		if (ictx->actor_paused) {
-			ictx->barrier_next_state = itr->state;
-			since = off;
-			break;
-		}
 
 		/* And switch state, if necessary. */
-		if (itr->state != NULL) {
+		if (itr->state != NULL)
 			input_set_state(ictx, itr);
-			if (ictx->actor_paused) {
-				since = off;
-				break;
-			}
-		}
 
 		/* Only the unfinished sequence is needed after this parse. */
 		if (ictx->state == &input_state_ground)
@@ -1688,12 +1676,6 @@ input_parse_screen(struct input_ctx *ictx, struct screen *s,
  * ========================================================================= */
 
 int
-input_actor_is_paused(const struct input_ctx *ictx)
-{
-	return (ictx != NULL && ictx->actor_paused);
-}
-
-int
 input_actor_did_yield(const struct input_ctx *ictx)
 {
 	return (ictx != NULL && ictx->actor_yield != 0);
@@ -1714,11 +1696,7 @@ input_actor_prepare_handover(struct input_ctx *ictx, struct pane_actor *actor)
 	if (ictx->ground_timer_armed)
 		event_del(&ictx->ground_timer);
 	ictx->actor = actor;
-	ictx->actor_paused = 0;
 	ictx->actor_yield = 0;
-	ictx->barrier_kind = INPUT_BARRIER_NONE;
-	ictx->barrier_idx = 0;
-	ictx->barrier_next_state = NULL;
 }
 
 void
@@ -2162,9 +2140,14 @@ input_esc_dispatch(struct input_ctx *ictx)
 	switch (entry->type) {
 	case INPUT_ESC_RIS:
 		if (ictx->actor != NULL) {
-			ictx->barrier_kind = INPUT_BARRIER_RIS;
-			ictx->actor_paused = 1;
-			return (0);
+			input_reset_cell(ictx);
+			screen_write_reset_ex(sctx,
+			    ictx->actor_cfg.extended_keys == 2);
+			grid_dirty_mark_full(sctx->s->grid);
+			pane_actor_mark_full_redraw(ictx->actor);
+			input_emit_se(ictx, SE_RIS, 0, 0, pane_worker_time,
+			    NULL, 0);
+			break;
 		}
 		input_apply_ris(ictx, ictx->wp, sctx);
 		break;
@@ -2722,15 +2705,58 @@ input_csi_dispatch_rm(struct input_ctx *ictx)
 	}
 }
 
-/* Handle CSI private RM from parameter index start_i. */
+/* Worker-local alternate screen transitions (no Main handoff). */
 static void
-input_csi_dispatch_rm_private_from(struct input_ctx *ictx, u_int start_i)
+input_actor_alternate_on(struct input_ctx *ictx, struct grid_cell *gc,
+    int cursor)
+{
+	int		wait_layout;
+	uint32_t	flags;
+
+	if (!ictx->actor_cfg.alternate_screen)
+		return;
+	screen_write_collect_end(&ictx->ctx);
+	if (!screen_alternate_on(ictx->ctx.s, gc, cursor))
+		return;
+	grid_dirty_mark_full(ictx->ctx.s->grid);
+	wait_layout = (ictx->actor_cfg.pane_scrollbars_reserve != 0);
+	flags = SE_ALT_ENTER | (wait_layout ? SE_ALT_WAIT : 0);
+	pane_actor_note_alt_transition(ictx->actor, 1, wait_layout);
+	input_emit_se(ictx, SE_ALT_LAYOUT, flags, 0, pane_worker_time, NULL, 0);
+	if (wait_layout)
+		ictx->actor_yield = 1;
+}
+
+static void
+input_actor_alternate_off(struct input_ctx *ictx, struct grid_cell *gc,
+    int cursor)
+{
+	int		wait_layout;
+	uint32_t	flags;
+
+	if (!ictx->actor_cfg.alternate_screen)
+		return;
+	screen_write_collect_end(&ictx->ctx);
+	if (!screen_alternate_off(ictx->ctx.s, gc, cursor))
+		return;
+	grid_dirty_mark_full(ictx->ctx.s->grid);
+	wait_layout = (ictx->actor_cfg.pane_scrollbars_reserve != 0);
+	flags = (wait_layout ? SE_ALT_WAIT : 0);
+	pane_actor_note_alt_transition(ictx->actor, 0, wait_layout);
+	input_emit_se(ictx, SE_ALT_LAYOUT, flags, 0, pane_worker_time, NULL, 0);
+	if (wait_layout)
+		ictx->actor_yield = 1;
+}
+
+/* Handle CSI private RM. */
+static void
+input_csi_dispatch_rm_private(struct input_ctx *ictx)
 {
 	struct screen_write_ctx	*sctx = &ictx->ctx;
 	struct grid_cell	*gc = &ictx->cell.cell;
 	u_int			 i;
 
-	for (i = start_i; i < ictx->param_list_len; i++) {
+	for (i = 0; i < ictx->param_list_len; i++) {
 		switch (input_get(ictx, i, 0, -1)) {
 		case -1:
 			break;
@@ -2772,22 +2798,16 @@ input_csi_dispatch_rm_private_from(struct input_ctx *ictx, u_int start_i)
 			break;
 		case 47:
 		case 1047:
-			if (ictx->actor != NULL) {
-				ictx->barrier_kind = INPUT_BARRIER_CSI_RM_PRIV;
-				ictx->barrier_idx = i;
-				ictx->actor_paused = 1;
-				return;
-			}
-			screen_write_alternateoff(sctx, gc, 0);
+			if (ictx->actor != NULL)
+				input_actor_alternate_off(ictx, gc, 0);
+			else
+				screen_write_alternateoff(sctx, gc, 0);
 			break;
 		case 1049:
-			if (ictx->actor != NULL) {
-				ictx->barrier_kind = INPUT_BARRIER_CSI_RM_PRIV;
-				ictx->barrier_idx = i;
-				ictx->actor_paused = 1;
-				return;
-			}
-			screen_write_alternateoff(sctx, gc, 1);
+			if (ictx->actor != NULL)
+				input_actor_alternate_off(ictx, gc, 1);
+			else
+				screen_write_alternateoff(sctx, gc, 1);
 			break;
 		case 2004:
 			screen_write_mode_clear(sctx, MODE_BRACKETPASTE);
@@ -2818,12 +2838,6 @@ input_csi_dispatch_rm_private_from(struct input_ctx *ictx, u_int start_i)
 	}
 }
 
-static void
-input_csi_dispatch_rm_private(struct input_ctx *ictx)
-{
-	input_csi_dispatch_rm_private_from(ictx, 0);
-}
-
 /* Handle CSI SM. */
 static void
 input_csi_dispatch_sm(struct input_ctx *ictx)
@@ -2848,16 +2862,16 @@ input_csi_dispatch_sm(struct input_ctx *ictx)
 	}
 }
 
-/* Handle CSI private SM from parameter index start_i. */
+/* Handle CSI private SM. */
 static void
-input_csi_dispatch_sm_private_from(struct input_ctx *ictx, u_int start_i)
+input_csi_dispatch_sm_private(struct input_ctx *ictx)
 {
 	struct screen_write_ctx	*sctx = &ictx->ctx;
 	struct window_pane	*wp = ictx->wp;
 	struct grid_cell	*gc = &ictx->cell.cell;
 	u_int			 i;
 
-	for (i = start_i; i < ictx->param_list_len; i++) {
+	for (i = 0; i < ictx->param_list_len; i++) {
 		switch (input_get(ictx, i, 0, -1)) {
 		case -1:
 			break;
@@ -2905,22 +2919,16 @@ input_csi_dispatch_sm_private_from(struct input_ctx *ictx, u_int start_i)
 			break;
 		case 47:
 		case 1047:
-			if (ictx->actor != NULL) {
-				ictx->barrier_kind = INPUT_BARRIER_CSI_SM_PRIV;
-				ictx->barrier_idx = i;
-				ictx->actor_paused = 1;
-				return;
-			}
-			screen_write_alternateon(sctx, gc, 0);
+			if (ictx->actor != NULL)
+				input_actor_alternate_on(ictx, gc, 0);
+			else
+				screen_write_alternateon(sctx, gc, 0);
 			break;
 		case 1049:
-			if (ictx->actor != NULL) {
-				ictx->barrier_kind = INPUT_BARRIER_CSI_SM_PRIV;
-				ictx->barrier_idx = i;
-				ictx->actor_paused = 1;
-				return;
-			}
-			screen_write_alternateon(sctx, gc, 1);
+			if (ictx->actor != NULL)
+				input_actor_alternate_on(ictx, gc, 1);
+			else
+				screen_write_alternateon(sctx, gc, 1);
 			break;
 		case 2004:
 			screen_write_mode_set(sctx, MODE_BRACKETPASTE);
@@ -2947,12 +2955,6 @@ input_csi_dispatch_sm_private_from(struct input_ctx *ictx, u_int start_i)
 			break;
 		}
 	}
-}
-
-static void
-input_csi_dispatch_sm_private(struct input_ctx *ictx)
-{
-	input_csi_dispatch_sm_private_from(ictx, 0);
 }
 
 /* Handle CSI graphics SM. */
@@ -3581,9 +3583,10 @@ input_dcs_dispatch(struct input_ctx *ictx)
 			return (input_handle_decrqss(ictx));
 		if (ictx->actor_cfg.allow_passthrough && len >= prefixlen &&
 		    strncmp(buf, prefix, prefixlen) == 0) {
-			ictx->barrier_kind = INPUT_BARRIER_DCS;
-			ictx->actor_paused = 1;
-			return (0);
+			input_emit_se(ictx, SE_DCS_PASSTHROUGH,
+			    ictx->actor_cfg.allow_passthrough == 2 ? 1U : 0U,
+			    0, pane_worker_time, buf + prefixlen,
+			    len - prefixlen);
 		}
 		return (0);
 	}
@@ -3690,11 +3693,11 @@ input_exit_osc(struct input_ctx *ictx)
 		break;
 	case 52:
 		if (ictx->actor != NULL) {
-			if (ictx->actor_cfg.set_clipboard != 2)
-				break;
-			ictx->barrier_kind = INPUT_BARRIER_OSC;
-			ictx->actor_paused = 1;
-			return;
+			if (ictx->actor_cfg.set_clipboard == 2)
+				input_emit_se(ictx, SE_OSC52_CLIPBOARD,
+				    (uint32_t)ictx->input_end, 0,
+				    pane_worker_time, p, strlen(p));
+			break;
 		}
 		input_osc_52(ictx, p);
 		break;
@@ -3705,9 +3708,10 @@ input_exit_osc(struct input_ctx *ictx)
 	case 110:
 	case 111:
 		if (ictx->actor != NULL) {
-			ictx->barrier_kind = INPUT_BARRIER_OSC;
-			ictx->actor_paused = 1;
-			return;
+			input_emit_se(ictx, SE_OSC_PALETTE,
+			    (uint32_t)ictx->input_end, (int)option,
+			    pane_worker_time, p, strlen(p));
+			break;
 		}
 		if (option == 4)
 			input_osc_4(ictx, p);
@@ -4072,9 +4076,23 @@ input_osc_colour_reply(struct input_ctx *ictx, int add, u_int n, int idx, int c,
 	}
 }
 
+/* Trigger a full pane redraw on Main without touching worker-owned ictx->ctx. */
+static void
+input_pane_fullredraw(struct window_pane *wp)
+{
+	struct screen_write_ctx sctx;
+
+	if (wp == NULL || !TAILQ_EMPTY(&wp->modes))
+		return;
+	screen_write_start_pane(&sctx, wp, &wp->base);
+	screen_write_fullredraw(&sctx);
+	screen_write_stop(&sctx);
+}
+
 /* Handle the OSC 4 sequence for setting (multiple) palette entries. */
 static void
-input_osc_4(struct input_ctx *ictx, const char *p)
+input_osc_4_ex(struct input_ctx *ictx, const char *p,
+    enum input_end_type end_type, int from_se)
 {
 	char			*copy, *s, *next = NULL;
 	long			 idx;
@@ -4098,11 +4116,12 @@ input_osc_4(struct input_ctx *ictx, const char *p)
 			c = colour_palette_get(palette, idx|COLOUR_FLAG_256);
 			if (c != -1) {
 				input_osc_colour_reply(ictx, 1, 4, idx, c,
-				    ictx->input_end);
+				    end_type);
 				s = next;
 				continue;
 			}
-			input_add_request(ictx, INPUT_REQUEST_PALETTE, idx);
+			input_add_request_end(ictx, INPUT_REQUEST_PALETTE, idx,
+			    end_type);
 			s = next;
 			continue;
 		}
@@ -4116,9 +4135,19 @@ input_osc_4(struct input_ctx *ictx, const char *p)
 	}
 	if (bad)
 		log_debug("bad OSC 4: %s", p);
-	if (redraw)
-		screen_write_fullredraw(&ictx->ctx);
+	if (redraw) {
+		if (from_se)
+			input_pane_fullredraw(ictx->wp);
+		else
+			screen_write_fullredraw(&ictx->ctx);
+	}
 	free(copy);
+}
+
+static void
+input_osc_4(struct input_ctx *ictx, const char *p)
+{
+	input_osc_4_ex(ictx, p, ictx->input_end, 0);
 }
 
 /* Handle the OSC 8 sequence for embedding hyperlinks. */
@@ -4299,7 +4328,8 @@ bad:
 
 /* Handle the OSC 10 sequence for setting and querying foreground colour. */
 static void
-input_osc_10(struct input_ctx *ictx, const char *p)
+input_osc_10_ex(struct input_ctx *ictx, const char *p,
+    enum input_end_type end_type, int from_se)
 {
 	struct window_pane	*wp = ictx->wp;
 	struct grid_cell	 defaults;
@@ -4313,7 +4343,7 @@ input_osc_10(struct input_ctx *ictx, const char *p)
 			c = window_pane_get_fg(wp);
 		else
 			c = defaults.fg;
-		input_osc_colour_reply(ictx, 1, 10, 0, c, ictx->input_end);
+		input_osc_colour_reply(ictx, 1, 10, 0, c, end_type);
 		return;
 	}
 
@@ -4325,13 +4355,22 @@ input_osc_10(struct input_ctx *ictx, const char *p)
 		ictx->palette->fg = c;
 		if (wp != NULL)
 			wp->flags |= PANE_STYLECHANGED;
-		screen_write_fullredraw(&ictx->ctx);
+		if (from_se)
+			input_pane_fullredraw(wp);
+		else
+			screen_write_fullredraw(&ictx->ctx);
 	}
+}
+
+static void
+input_osc_10(struct input_ctx *ictx, const char *p)
+{
+	input_osc_10_ex(ictx, p, ictx->input_end, 0);
 }
 
 /* Handle the OSC 110 sequence for resetting foreground colour. */
 static void
-input_osc_110(struct input_ctx *ictx, const char *p)
+input_osc_110_ex(struct input_ctx *ictx, const char *p, int from_se)
 {
 	struct window_pane	*wp = ictx->wp;
 
@@ -4341,13 +4380,23 @@ input_osc_110(struct input_ctx *ictx, const char *p)
 		ictx->palette->fg = 8;
 		if (wp != NULL)
 			wp->flags |= PANE_STYLECHANGED;
-		screen_write_fullredraw(&ictx->ctx);
+		if (from_se)
+			input_pane_fullredraw(wp);
+		else
+			screen_write_fullredraw(&ictx->ctx);
 	}
+}
+
+static void
+input_osc_110(struct input_ctx *ictx, const char *p)
+{
+	input_osc_110_ex(ictx, p, 0);
 }
 
 /* Handle the OSC 11 sequence for setting and querying background colour. */
 static void
-input_osc_11(struct input_ctx *ictx, const char *p)
+input_osc_11_ex(struct input_ctx *ictx, const char *p,
+    enum input_end_type end_type, int from_se)
 {
 	struct window_pane	*wp = ictx->wp;
 	int			 c;
@@ -4356,7 +4405,7 @@ input_osc_11(struct input_ctx *ictx, const char *p)
 		if (wp == NULL)
 			return;
 		c = window_pane_get_bg(wp);
-		input_osc_colour_reply(ictx, 1, 11, 0, c, ictx->input_end);
+		input_osc_colour_reply(ictx, 1, 11, 0, c, end_type);
 		return;
 	}
 
@@ -4368,13 +4417,22 @@ input_osc_11(struct input_ctx *ictx, const char *p)
 		ictx->palette->bg = c;
 		if (wp != NULL)
 			wp->flags |= (PANE_STYLECHANGED|PANE_THEMECHANGED);
-		screen_write_fullredraw(&ictx->ctx);
+		if (from_se)
+			input_pane_fullredraw(wp);
+		else
+			screen_write_fullredraw(&ictx->ctx);
 	}
+}
+
+static void
+input_osc_11(struct input_ctx *ictx, const char *p)
+{
+	input_osc_11_ex(ictx, p, ictx->input_end, 0);
 }
 
 /* Handle the OSC 111 sequence for resetting background colour. */
 static void
-input_osc_111(struct input_ctx *ictx, const char *p)
+input_osc_111_ex(struct input_ctx *ictx, const char *p, int from_se)
 {
 	struct window_pane	*wp = ictx->wp;
 
@@ -4384,8 +4442,17 @@ input_osc_111(struct input_ctx *ictx, const char *p)
 		ictx->palette->bg = 8;
 		if (wp != NULL)
 			wp->flags |= (PANE_STYLECHANGED|PANE_THEMECHANGED);
-		screen_write_fullredraw(&ictx->ctx);
+		if (from_se)
+			input_pane_fullredraw(wp);
+		else
+			screen_write_fullredraw(&ictx->ctx);
 	}
+}
+
+static void
+input_osc_111(struct input_ctx *ictx, const char *p)
+{
+	input_osc_111_ex(ictx, p, 0);
 }
 
 /* Handle the OSC 12 sequence for setting and querying cursor colour. */
@@ -4647,7 +4714,8 @@ input_osc_133(struct input_ctx *ictx, const char *p)
 
 /* Handle OSC 52 reply. */
 static void
-input_osc_52_reply(struct input_ctx *ictx, char clip)
+input_osc_52_reply(struct input_ctx *ictx, char clip,
+    enum input_end_type end_type)
 {
 	struct bufferevent	*ev = input_get_event(ictx);
 	struct paste_buffer	*pb;
@@ -4662,13 +4730,14 @@ input_osc_52_reply(struct input_ctx *ictx, char clip)
 		if ((pb = paste_get_top(NULL)) == NULL)
 			return;
 		buf = paste_buffer_data(pb, &len);
-		if (ictx->input_end == INPUT_END_BEL)
+		if (end_type == INPUT_END_BEL)
 			input_reply_clipboard(ev, buf, len, "\007", clip);
 		else
 			input_reply_clipboard(ev, buf, len, "\033\\", clip);
 		return;
 	}
-	input_add_request(ictx, INPUT_REQUEST_CLIPBOARD, ictx->input_end);
+	input_add_request_end(ictx, INPUT_REQUEST_CLIPBOARD, end_type,
+	    end_type);
 }
 
 /*
@@ -4678,7 +4747,7 @@ input_osc_52_reply(struct input_ctx *ictx, char clip)
  */
 static int
 input_osc_52_parse(struct input_ctx *ictx, const char *p, u_char **out,
-    int *outlen, char *clip)
+    int *outlen, char *clip, enum input_end_type end_type)
 {
 	const char	*end;
 	size_t		 len;
@@ -4702,7 +4771,7 @@ input_osc_52_parse(struct input_ctx *ictx, const char *p, u_char **out,
 	log_debug("%s: %.*s %s", __func__, (int)(end - p - 1), p, clip);
 
 	if (strcmp(end, "?") == 0) {
-		input_osc_52_reply(ictx, *clip);
+		input_osc_52_reply(ictx, *clip, end_type);
 		return (0);
 	}
 
@@ -4722,7 +4791,8 @@ input_osc_52_parse(struct input_ctx *ictx, const char *p, u_char **out,
 
 /* Handle the OSC 52 sequence for setting the clipboard. */
 static void
-input_osc_52(struct input_ctx *ictx, const char *p)
+input_osc_52_end(struct input_ctx *ictx, const char *p,
+    enum input_end_type end_type)
 {
 	struct window_pane	*wp = ictx->wp;
 	struct screen_write_ctx	 ctx;
@@ -4730,7 +4800,7 @@ input_osc_52(struct input_ctx *ictx, const char *p)
 	int			 outlen;
 	char			 clip[sizeof "cpqs01234567"] = "";
 
-	if (!input_osc_52_parse(ictx, p, &out, &outlen, clip))
+	if (!input_osc_52_parse(ictx, p, &out, &outlen, clip, end_type))
 		return;
 
 	if (wp == NULL) {
@@ -4745,9 +4815,15 @@ input_osc_52(struct input_ctx *ictx, const char *p)
 	}
 }
 
+static void
+input_osc_52(struct input_ctx *ictx, const char *p)
+{
+	input_osc_52_end(ictx, p, ictx->input_end);
+}
+
 /* Handle the OSC 104 sequence for unsetting (multiple) palette entries. */
 static void
-input_osc_104(struct input_ctx *ictx, const char *p)
+input_osc_104_ex(struct input_ctx *ictx, const char *p, int from_se)
 {
 	char	*copy, *s;
 	long	 idx;
@@ -4755,7 +4831,10 @@ input_osc_104(struct input_ctx *ictx, const char *p)
 
 	if (*p == '\0') {
 		colour_palette_clear(ictx->palette);
-		screen_write_fullredraw(&ictx->ctx);
+		if (from_se)
+			input_pane_fullredraw(ictx->wp);
+		else
+			screen_write_fullredraw(&ictx->ctx);
 		return;
 	}
 
@@ -4777,9 +4856,19 @@ input_osc_104(struct input_ctx *ictx, const char *p)
 	}
 	if (bad)
 		log_debug("bad OSC 104: %s", p);
-	if (redraw)
-		screen_write_fullredraw(&ictx->ctx);
+	if (redraw) {
+		if (from_se)
+			input_pane_fullredraw(ictx->wp);
+		else
+			screen_write_fullredraw(&ictx->ctx);
+	}
 	free(copy);
+}
+
+static void
+input_osc_104(struct input_ctx *ictx, const char *p)
+{
+	input_osc_104_ex(ictx, p, 0);
 }
 
 /* Send a clipboard reply. */
@@ -4823,65 +4912,7 @@ input_set_buffer_size(size_t buffer_size)
 	__atomic_store_n(&input_buffer_size, buffer_size, __ATOMIC_RELAXED);
 }
 
-/* Execute a suspended Class-(d) barrier handler on Main and complete transition. */
-void
-input_actor_run_barrier(struct window_pane *wp)
-{
-	struct input_ctx		*ictx = wp != NULL ? wp->ictx : NULL;
-	struct screen_write_ctx		*sctx;
-	enum input_barrier_kind		 kind;
-	u_int				 idx;
-	const struct input_state	*next_st;
-
-	if (ictx == NULL || !ictx->actor_paused)
-		return;
-	kind = ictx->barrier_kind;
-	idx = ictx->barrier_idx;
-	next_st = ictx->barrier_next_state;
-
-	ictx->actor = NULL;
-	ictx->actor_paused = 0;
-	ictx->actor_yield = 0;
-	ictx->barrier_kind = INPUT_BARRIER_NONE;
-	ictx->barrier_idx = 0;
-	ictx->barrier_next_state = NULL;
-
-	sctx = &ictx->ctx;
-	if (TAILQ_EMPTY(&wp->modes))
-		screen_write_start_pane(sctx, wp, &wp->base);
-	else
-		screen_write_start(sctx, &wp->base);
-	sctx->flags |= SCREEN_WRITE_INPUT;
-
-	switch (kind) {
-	case INPUT_BARRIER_OSC:
-		input_exit_osc(ictx);
-		break;
-	case INPUT_BARRIER_DCS:
-		input_dcs_dispatch(ictx);
-		break;
-	case INPUT_BARRIER_RIS:
-		input_apply_ris(ictx, wp, sctx);
-		break;
-	case INPUT_BARRIER_CSI_SM_PRIV:
-		input_csi_dispatch_sm_private_from(ictx, idx);
-		break;
-	case INPUT_BARRIER_CSI_RM_PRIV:
-		input_csi_dispatch_rm_private_from(ictx, idx);
-		break;
-	case INPUT_BARRIER_NONE:
-		break;
-	}
-
-	if (next_st != NULL) {
-		ictx->state = next_st;
-		if (ictx->state->enter != NULL)
-			ictx->state->enter(ictx);
-	}
-	screen_write_stop(sctx);
-}
-
-/* Apply an asynchronous Class-(b)/(c) side effect from PaneActor on Main. */
+/* Apply an ordered asynchronous side effect from PaneActor on Main. */
 void
 input_actor_apply_se(struct window_pane *wp, const struct pane_side_effect *se)
 {
@@ -5031,6 +5062,67 @@ input_actor_apply_se(struct window_pane *wp, const struct pane_side_effect *se)
 			}
 		}
 		break;
+	case SE_RIS:
+		if (wp->program_state != NULL) {
+			window_pane_clear_program_status(wp, 1);
+			if (w != NULL) {
+				server_status_window(w);
+				server_redraw_window_borders(w);
+			}
+		}
+		colour_palette_clear(&wp->palette);
+		wp->flags |= PANE_STYLECHANGED | PANE_THEMECHANGED;
+		input_pane_fullredraw(wp);
+		break;
+	case SE_DCS_PASSTHROUGH: {
+		long long ap = options_get_number(wp->options,
+		    "allow-passthrough");
+		if (ap != 0) {
+			struct screen_write_ctx sctx;
+
+			if (TAILQ_EMPTY(&wp->modes))
+				screen_write_start_pane(&sctx, wp, &wp->base);
+			else
+				screen_write_start(&sctx, &wp->base);
+			screen_write_rawstring(&sctx,
+			    (u_char *)(uintptr_t)s, (u_int)se->len, ap == 2);
+			screen_write_stop(&sctx);
+		}
+		break;
+	}
+	case SE_OSC52_CLIPBOARD:
+		if (ictx != NULL)
+			input_osc_52_end(ictx, s,
+			    (enum input_end_type)se->flags);
+		break;
+	case SE_OSC_PALETTE: {
+		enum input_end_type end_type = (enum input_end_type)se->flags;
+
+		if (ictx == NULL)
+			break;
+		switch (se->status) {
+		case 4:
+			input_osc_4_ex(ictx, s, end_type, 1);
+			break;
+		case 10:
+			input_osc_10_ex(ictx, s, end_type, 1);
+			break;
+		case 11:
+			input_osc_11_ex(ictx, s, end_type, 1);
+			break;
+		case 104:
+			input_osc_104_ex(ictx, s, 1);
+			break;
+		case 110:
+			input_osc_110_ex(ictx, s, 1);
+			break;
+		case 111:
+			input_osc_111_ex(ictx, s, 1);
+			break;
+		}
+		break;
+	}
+	case SE_ALT_LAYOUT:
 	case SE_PIPE_DATA:
 	case SE_EOF:
 		break;
@@ -5101,7 +5193,8 @@ input_free_request(struct input_request *ir)
 
 /* Add a request. */
 static int
-input_add_request(struct input_ctx *ictx, enum input_request_type type, int idx)
+input_add_request_end(struct input_ctx *ictx, enum input_request_type type,
+    int idx, enum input_end_type end_type)
 {
 	struct window_pane	*wp = ictx->wp;
 	struct window		*w;
@@ -5131,7 +5224,7 @@ input_add_request(struct input_ctx *ictx, enum input_request_type type, int idx)
 	ir = input_make_request(ictx, type);
 	ir->c = c;
 	ir->idx = idx;
-	ir->end = ictx->input_end;
+	ir->end = end_type;
 	TAILQ_INSERT_TAIL(&c->input_requests, ir, centry);
 
 	switch (type) {

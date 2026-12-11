@@ -1521,7 +1521,9 @@ options_push_changes(struct options *oo, const char *name)
 	    strcmp(name, "cursor-style") == 0 ||
 	    strcmp(name, "allow-set-title") == 0 ||
 	    strcmp(name, "allow-rename") == 0 ||
-	    strcmp(name, "allow-passthrough") == 0)
+	    strcmp(name, "allow-passthrough") == 0 ||
+	    strcmp(name, "alternate-screen") == 0 ||
+	    strcmp(name, "pane-scrollbars") == 0)
 		pane_actor_refresh_all_configs();
 	if (strcmp(name, "history-limit") == 0) {
 		RB_FOREACH(s, sessions, &sessions)

@@ -48,19 +48,12 @@ enum pane_actor_state {
 	PA_IDLE         = 1, /* Actor-owned, sleeping (fd armed in epoll or EOF) */
 	PA_QUEUED       = 2, /* Actor-owned, sitting in visible or background runqueue */
 	PA_RUNNING      = 3, /* Exclusively executing on 1 pool worker thread */
-	PA_HANDOFF_MAIN = 4, /* Paused on a Class-(d) barrier sequence waiting for Main */
-	PA_QUIESCED     = 5, /* Quiesced for live upgrade or teardown */
+	PA_QUIESCED     = 4, /* Quiesced for live upgrade or teardown */
 };
 
-/* Deferred Class-(d) barrier kinds suspended inside input_ctx until Main runs. */
-enum input_barrier_kind {
-	INPUT_BARRIER_NONE          = 0,
-	INPUT_BARRIER_OSC           = 1, /* OSC 4/10/11/52/104/110/111 */
-	INPUT_BARRIER_DCS           = 2, /* DCS tmux passthrough */
-	INPUT_BARRIER_RIS           = 3, /* ESC c full reset */
-	INPUT_BARRIER_CSI_SM_PRIV   = 4, /* CSI ? 47/1047/1049 h (multi-param from idx) */
-	INPUT_BARRIER_CSI_RM_PRIV   = 5, /* CSI ? 47/1047/1049 l (multi-param from idx) */
-};
+/* Flags for SE_ALT_LAYOUT. */
+#define SE_ALT_ENTER	(1U << 0)
+#define SE_ALT_WAIT	(1U << 1)
 
 /* Ordered asynchronous side effects pushed from PaneActor to Main. */
 enum pane_side_effect_type {
@@ -77,7 +70,12 @@ enum pane_side_effect_type {
 	SE_WINDOW_RENAME,    /* ESC k ... ST */
 	SE_THEME_MODE,       /* CSI ?2031 h/l (flags: 1=on, 0=off) */
 	SE_DSR_THEME,        /* CSI ?996 n theme query reply */
-	SE_PTY_REPLY,        /* Class-(c) exact-offset reply (flags: add) */
+	SE_RIS,              /* ESC c Main-side program_status + palette clear */
+	SE_DCS_PASSTHROUGH,  /* DCS tmux; passthrough rawstring (flags: all) */
+	SE_OSC52_CLIPBOARD,  /* OSC 52 set/query clipboard (flags: input_end) */
+	SE_OSC_PALETTE,      /* OSC 4/10/11/104/110/111 (status: opt, flags: end) */
+	SE_ALT_LAYOUT,       /* CSI ?47/1047/1049 h/l Main layout/scrollbar sync */
+	SE_PTY_REPLY,        /* Exact-offset reply (flags: add) */
 	SE_PIPE_DATA,        /* Ordered raw pane output for pipe-pane -O (flags: pipe_gen) */
 	SE_EOF,              /* PTY read returned 0 or fatal errno */
 };
@@ -101,6 +99,8 @@ struct pane_actor_config {
 	uint8_t		allow_set_title;
 	uint8_t		allow_rename;
 	uint8_t		allow_passthrough;
+	uint8_t		alternate_screen;
+	uint8_t		pane_scrollbars_reserve;
 	u_int		xpixel, ypixel;
 };
 
@@ -168,6 +168,8 @@ int	 pane_actor_push_se(struct pane_actor *, enum pane_side_effect_type,
 	     uint32_t, int, time_t, const void *, size_t);
 void	 pane_actor_get_config(struct pane_actor *, struct pane_actor_config *);
 void	 pane_actor_note_sync_mode(struct pane_actor *, int);
+void	 pane_actor_mark_full_redraw(struct pane_actor *);
+void	 pane_actor_note_alt_transition(struct pane_actor *, int, int);
 #ifdef ENABLE_IMAGES
 void	 pane_actor_notify_image_evict(void);
 void	 pane_actor_poll_image_evict(void);
@@ -178,10 +180,8 @@ int	 input_has_kitty_images(const struct input_ctx *);
 /* Input parser actor entry points implemented in input.c. */
 size_t	 input_actor_parse(struct input_ctx *, struct pane_actor *,
 	     struct screen *, const u_char *, size_t);
-int	 input_actor_is_paused(const struct input_ctx *);
 int	 input_actor_did_yield(const struct input_ctx *);
 uint64_t input_actor_ground_deadline(const struct input_ctx *);
-void	 input_actor_run_barrier(struct window_pane *);
 void	 input_actor_apply_se(struct window_pane *,
 	     const struct pane_side_effect *);
 void	 input_actor_prepare_handover(struct input_ctx *, struct pane_actor *);
