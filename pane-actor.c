@@ -371,6 +371,7 @@ struct pane_actor_pool {
 	pthread_mutex_t		 main_ready_mutex;
 	struct pane_actor	*main_ready_head, *main_ready_tail;
 	struct pane_capture_job	*capture_complete_head, *capture_complete_tail;
+	u_int			 capture_active; /* Main only */
 	struct pane_actor	*main_q_head[3], *main_q_tail[3];
 	u_int			 main_skip[3]; /* Main only: P2/P3 starvation guard */
 	int			 main_notified_efd; /* atomic */
@@ -1958,14 +1959,13 @@ pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 			pane_actor_enqueue(actor, 0);
 		}
 	} else if (pipe_full) {
+		__atomic_store_n(&actor->pipe_parked, 1, __ATOMIC_SEQ_CST);
 		if (window_pane_tx_pending(actor->pipe_tx) >=
 		    PANE_SE_LOW_BYTES) {
 			if (__atomic_load_n(&actor->live_resize_pending,
 			    __ATOMIC_ACQUIRE))
 				__atomic_store_n(&actor->resize_read_held, 1,
 				    __ATOMIC_RELEASE);
-			__atomic_store_n(&actor->pipe_parked, 1,
-			    __ATOMIC_RELEASE);
 			__atomic_store_n(&actor->state, PA_IDLE,
 			    __ATOMIC_SEQ_CST);
 			if (preq & PAUSE_MAIN_URGENT)
@@ -2102,7 +2102,7 @@ pane_actor_run_live_reflow(struct pane_actor *actor)
 	/* Keep a snapshot backup in case cooperative cancellation aborts mid-reflow. */
 	if (__atomic_load_n(&actor->cancel_resize, __ATOMIC_ACQUIRE)) {
 		cancelled = 1;
-	} else if (s->grid->sx != sx) {
+	} else if (s->grid->sx != sx && s->saved_grid == NULL) {
 		struct screen work;
 		size_t tabs_size;
 
@@ -3334,7 +3334,7 @@ pane_pool_ensure_started(void)
 	/* Start initial background worker; tear down pool if no worker started. */
 	pane_pool_ensure_bg_workers(1);
 	if (__atomic_load_n(&pool.bg_live, __ATOMIC_ACQUIRE) == 0) {
-		pane_actor_quiesce_pool();
+		pane_actor_quiesce_pool(1);
 		errno = EAGAIN;
 		return (0);
 	}
@@ -3691,6 +3691,13 @@ pane_actor_handle_alt_layout(struct window_pane *wp, struct pane_actor *actor,
 			if (event_initialized(&wp->resize_timer))
 				evtimer_del(&wp->resize_timer);
 			layout_fix_panes(w, NULL);
+			if (actor->resize_requested ||
+			    __atomic_load_n(&actor->live_resize_pending,
+			    __ATOMIC_ACQUIRE) ||
+			    actor->live_sx != wp->sx ||
+			    actor->live_sy != wp->sy)
+				(void)pane_actor_resize_sync(wp, wp->sx, wp->sy,
+				    actor->live_sx);
 			if (pending || !TAILQ_EMPTY(&wp->resize_queue)) {
 				window_pane_send_resize(wp, wp->sx, wp->sy);
 				window_pane_clear_resizes(wp, NULL);
@@ -3728,7 +3735,8 @@ pane_actor_handle_alt_layout(struct window_pane *wp, struct pane_actor *actor,
 			    __ATOMIC_ACQUIRE) &&
 			    !__atomic_load_n(&actor->pty_resize_waiting,
 			    __ATOMIC_ACQUIRE)) {
-				if (actor->unread_off < actor->unread_len ||
+				if (__atomic_load_n(&actor->has_unread,
+				    __ATOMIC_ACQUIRE) ||
 				    __atomic_load_n(&actor->force_full_frame,
 				    __ATOMIC_ACQUIRE)) {
 					uint32_t exp = PA_IDLE;
@@ -3769,13 +3777,15 @@ pane_actor_drain_se(struct window_pane *wp, struct pane_actor *actor,
 			if (se.flags & SE_TX_ARM)
 				window_pane_pty_tx_arm(wp);
 			if (se.flags & SE_TX_ERROR)
-				window_pane_pty_tx_error(wp);
+				window_pane_pty_tx_schedule_error(wp);
 		} else if (se.type == SE_PIPE_TX_EVENT) {
 			if (se.flags & SE_TX_ARM)
 				window_pane_pipe_tx_arm(wp);
 			if ((se.flags & SE_TX_ERROR) &&
+			    wp->pipe_fd != -1 && wp->pipe_out &&
 			    (uint32_t)se.status == wp->pipe_gen)
-				window_pane_pipe_error(wp);
+				window_pane_pipe_schedule_error(wp,
+				    (uint32_t)se.status);
 		} else if (se.type == SE_ALT_LAYOUT) {
 			pane_actor_handle_alt_layout(wp, actor, se.flags);
 		} else if (se.type == SE_EOF) {
@@ -4666,7 +4676,8 @@ retry:
 			uint32_t exp = PA_IDLE;
 
 			if (__atomic_load_n(&actor->alt_layout_waiting,
-			    __ATOMIC_ACQUIRE) && !actor->in_drain_se) {
+			    __ATOMIC_ACQUIRE) &&
+			    pane_actor_can_drain_se(wp, actor)) {
 				__atomic_fetch_and(&actor->pause_req, ~bit,
 				    __ATOMIC_RELEASE);
 				if (waiting && __atomic_sub_fetch(
@@ -4834,6 +4845,9 @@ pane_actor_main_process_one(struct pane_actor *actor)
 		}
 		pthread_mutex_unlock(&actor->ctrl_mutex);
 	}
+	/* 1c. Unpark pipe_parked if pipe_tx already drained/closed before park. */
+	if (__atomic_load_n(&actor->pipe_parked, __ATOMIC_ACQUIRE))
+		pane_actor_pipe_unpark(wp);
 
 	/* 2. Complete any finished copy-mode async resize or search jobs. */
 	pthread_mutex_lock(&actor->ctrl_mutex);
@@ -4907,7 +4921,11 @@ pane_actor_main_process_one(struct pane_actor *actor)
 	/* 7. Deliver EOF last (after all preceding output & side effects). */
 	if (actor->eof_delivered && !actor->eof_notified) {
 		int skip_resize = !options_get_number(wp->options,
-		    "remain-on-exit");
+		    "remain-on-exit") &&
+		    (wp->flags & PANE_STATUSREADY) &&
+		    (wp->pipe_fd == -1 ||
+		    window_pane_tx_pending(&wp->pipe_tx) == 0) &&
+		    wp->wait_item == NULL && wp->editor == NULL;
 
 		actor->eof_notified = 1;
 		pane_actor_stop_to_main(wp, 0, skip_resize);
@@ -5018,6 +5036,8 @@ pane_actor_main_drain_cb(__unused int fd, __unused short events,
 	while ((capjob = cap_list) != NULL) {
 		cap_list = capjob->next;
 		capjob->next = NULL;
+		if (pool.capture_active > 0)
+			pool.capture_active--;
 		cmd_capture_pane_actor_finish(capjob, 0);
 	}
 
@@ -5537,7 +5557,7 @@ pane_actor_pipe_unpark(struct window_pane *wp)
 	struct pane_actor *actor = wp != NULL ? wp->actor : NULL;
 
 	if (actor == NULL ||
-	    !__atomic_load_n(&actor->pipe_parked, __ATOMIC_ACQUIRE))
+	    !__atomic_load_n(&actor->pipe_parked, __ATOMIC_SEQ_CST))
 		return;
 	if (window_pane_tx_pending(&wp->pipe_tx) >= PANE_SE_LOW_BYTES)
 		return;
@@ -5729,7 +5749,8 @@ pane_actor_pty_resize_flushed(struct window_pane *wp)
 		    __ATOMIC_ACQUIRE) &&
 		    !__atomic_load_n(&actor->pipe_parked, __ATOMIC_ACQUIRE) &&
 		    !__atomic_load_n(&actor->se_parked, __ATOMIC_ACQUIRE)) {
-			if (actor->unread_off < actor->unread_len) {
+			if (__atomic_load_n(&actor->has_unread,
+			    __ATOMIC_ACQUIRE)) {
 				uint32_t exp = PA_IDLE;
 
 				if (__atomic_compare_exchange_n(&actor->state,
@@ -5963,8 +5984,15 @@ pane_actor_submit_capture_job(struct pane_capture_job *job)
 	pool.capture_tail = job;
 	__atomic_add_fetch(&pool.reflow_pending, 1, __ATOMIC_RELEASE);
 	pthread_mutex_unlock(&pool.reflow_mutex);
+	pool.capture_active++;
 	pane_actor_wake_any_bg();
 	return (1);
+}
+
+int
+pane_actor_has_pending_captures(void)
+{
+	return (pool.capture_active != 0);
 }
 
 void
@@ -6287,27 +6315,38 @@ pane_actor_quiesce_pane(struct window_pane *wp)
 	pane_actor_stop_to_main(wp, 0, 0);
 
 	/* Cancel, purge queued copy-mode jobs immediately, and wait for running. */
-	pthread_mutex_lock(&actor->ctrl_mutex);
-	purged = pane_actor_cancel_and_purge_copy_locked(actor, &had_copy);
-	spurged = pane_actor_cancel_and_purge_search_locked(actor,
-	    PANE_SEARCH_CANCEL_ALL, &scomp);
-	while (actor->copy_jobs_inflight > 0 || actor->search_jobs_inflight > 0)
-		pthread_cond_wait(&actor->ctrl_cond, &actor->ctrl_mutex);
-	comp = actor->copy_complete;
-	actor->copy_complete = NULL;
-	for (k = 0; k < 2; k++) {
-		if (actor->search_complete[k] != NULL) {
-			actor->search_complete[k]->next = scomp;
-			scomp = actor->search_complete[k];
-			actor->search_complete[k] = NULL;
+	{
+		int had_search = 0;
+
+		pthread_mutex_lock(&actor->ctrl_mutex);
+		purged = pane_actor_cancel_and_purge_copy_locked(actor,
+		    &had_copy);
+		spurged = pane_actor_cancel_and_purge_search_locked(actor,
+		    PANE_SEARCH_CANCEL_ALL, &scomp);
+		if (spurged != NULL || scomp != NULL ||
+		    actor->search_jobs_inflight > 0)
+			had_search = 1;
+		while (actor->copy_jobs_inflight > 0 ||
+		    actor->search_jobs_inflight > 0)
+			pthread_cond_wait(&actor->ctrl_cond,
+			    &actor->ctrl_mutex);
+		comp = actor->copy_complete;
+		actor->copy_complete = NULL;
+		for (k = 0; k < 2; k++) {
+			if (actor->search_complete[k] != NULL) {
+				actor->search_complete[k]->next = scomp;
+				scomp = actor->search_complete[k];
+				actor->search_complete[k] = NULL;
+				had_search = 1;
+			}
 		}
+		pthread_mutex_unlock(&actor->ctrl_mutex);
+		pane_actor_free_purged_copy_jobs(purged);
+		pane_actor_copy_job_free(comp);
+		pane_actor_free_search_list(spurged);
+		pane_actor_free_search_list(scomp);
+		actor->copy_rollback_needed = had_copy || had_search;
 	}
-	pthread_mutex_unlock(&actor->ctrl_mutex);
-	pane_actor_free_purged_copy_jobs(purged);
-	pane_actor_copy_job_free(comp);
-	pane_actor_free_search_list(spurged);
-	pane_actor_free_search_list(scomp);
-	actor->copy_rollback_needed = had_copy;
 
 	/* Finish synchronized output before resizing or checkpointing. */
 	screen_write_stop_sync(wp);
@@ -6328,7 +6367,7 @@ pane_actor_quiesce_pane(struct window_pane *wp)
 }
 
 void
-pane_actor_quiesce_pool(void)
+pane_actor_quiesce_pool(int for_exit)
 {
 	u_int				 i, live;
 	struct pane_actor		*a;
@@ -6397,15 +6436,27 @@ pane_actor_quiesce_pool(void)
 	while ((capjob = pool.capture_head) != NULL) {
 		pool.capture_head = capjob->next;
 		capjob->next = NULL;
-		cmd_capture_pane_actor_finish(capjob, 1);
+		if (pool.capture_active > 0)
+			pool.capture_active--;
+		if (!for_exit && !capjob->print_stdout) {
+			int no_cancel = 0;
+
+			cmd_capture_pane_actor_run(capjob, &no_cancel);
+			cmd_capture_pane_actor_finish(capjob, 0);
+		} else {
+			cmd_capture_pane_actor_finish(capjob, for_exit ? 2 : 1);
+		}
 	}
 	pool.capture_tail = NULL;
 	while ((capjob = pool.capture_complete_head) != NULL) {
 		pool.capture_complete_head = capjob->next;
 		capjob->next = NULL;
-		cmd_capture_pane_actor_finish(capjob, 1);
+		if (pool.capture_active > 0)
+			pool.capture_active--;
+		cmd_capture_pane_actor_finish(capjob, for_exit ? 2 : 0);
 	}
 	pool.capture_complete_tail = NULL;
+	pool.capture_active = 0;
 	while ((rg = pool.global_retired_grids) != NULL) {
 		pool.global_retired_grids = rg->next;
 		grid_destroy(rg->grid);

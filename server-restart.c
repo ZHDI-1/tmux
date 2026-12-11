@@ -261,6 +261,12 @@ restart_preflight_policy(const char *target, int flags, char **cause)
 			    "(use -f to force)");
 			return (-1);
 		}
+		if (pane_actor_has_pending_captures()) {
+			xasprintf(cause,
+			    "active async capture-pane job(s) running "
+			    "(use -f to force)");
+			return (-1);
+		}
 	}
 	return (0);
 }

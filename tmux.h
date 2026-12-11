@@ -1487,10 +1487,16 @@ struct pane_tx_chan {
 	pthread_mutex_t	 mutex;
 	struct evbuffer	*buf;
 	struct event	 ev;
+	struct event	 err_ev;
 	int		 fd;
 	uint32_t	 gen;
 	int		 ev_init;
 	int		 ev_added;
+	int		 arm_pending;
+	int		 err_init;
+	int		 err_added;
+	int		 err_pending;
+	uint32_t	 err_gen;
 	int		 paused;
 };
 
@@ -4165,6 +4171,7 @@ int		 window_pane_pty_tx_export(struct window_pane *, u_char **,
 		     size_t *, char **);
 void		 window_pane_pty_tx_arm(struct window_pane *);
 void		 window_pane_pty_tx_error(struct window_pane *);
+void		 window_pane_pty_tx_schedule_error(struct window_pane *);
 void		 window_pane_pipe_open(struct window_pane *, int, int, int,
 		     uint32_t);
 void		 window_pane_close_pipe(struct window_pane *);
@@ -4172,6 +4179,7 @@ void		 window_pane_pipe_tx_arm(struct window_pane *);
 void		 window_pane_pipe_disable_read(struct window_pane *);
 void		 window_pane_pipe_enable_read(struct window_pane *);
 void		 window_pane_pipe_error(struct window_pane *);
+void		 window_pane_pipe_schedule_error(struct window_pane *, uint32_t);
 void		 window_pane_resize(struct window_pane *, u_int, u_int);
 void		 window_pane_clear_resizes(struct window_pane *,
 		     struct window_pane_resize *);

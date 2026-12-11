@@ -1553,7 +1553,10 @@ window_pane_tx_write(struct pane_tx_chan *tx, const void *data, size_t len,
 				if (evbuffer_add(tx->buf, p + off,
 				    len - off) != 0)
 					fatalx("out of memory");
-				need_arm = 1;
+				if (!tx->arm_pending) {
+					tx->arm_pending = 1;
+					need_arm = 1;
+				}
 				break;
 			}
 			need_err = 1;
@@ -1563,8 +1566,10 @@ window_pane_tx_write(struct pane_tx_chan *tx, const void *data, size_t len,
 	} else {
 		if (evbuffer_add(tx->buf, p, len) != 0)
 			fatalx("out of memory");
-		if (!tx->paused)
+		if (!tx->paused && !tx->arm_pending) {
+			tx->arm_pending = 1;
 			need_arm = 1;
+		}
 	}
 	buffered = EVBUFFER_LENGTH(tx->buf);
 	pthread_mutex_unlock(&tx->mutex);
@@ -1615,6 +1620,7 @@ window_pane_pty_tx_cb(__unused int fd, __unused short events, void *data)
 		need_err = 1;
 		break;
 	}
+	tx->arm_pending = need_arm;
 	pthread_mutex_unlock(&tx->mutex);
 
 	if (need_arm && tx->ev_init && !tx->ev_added) {
@@ -1623,6 +1629,34 @@ window_pane_pty_tx_cb(__unused int fd, __unused short events, void *data)
 	}
 	if (need_err)
 		window_pane_pty_tx_error(wp);
+}
+
+static void
+window_pane_pty_tx_err_cb(__unused int fd, __unused short events, void *data)
+{
+	struct window_pane	*wp = data;
+	struct pane_tx_chan	*tx = &wp->pty_tx;
+
+	tx->err_added = 0;
+	tx->err_pending = 0;
+	if (tx->paused) {
+		tx->err_pending = 1;
+		return;
+	}
+	window_pane_pty_tx_error(wp);
+}
+
+static void
+window_pane_pipe_err_cb(__unused int fd, __unused short events, void *data)
+{
+	struct window_pane	*wp = data;
+	struct pane_tx_chan	*tx = &wp->pipe_tx;
+	uint32_t		 gen = tx->err_gen;
+
+	tx->err_added = 0;
+	tx->err_pending = 0;
+	if (wp->pipe_fd != -1 && wp->pipe_out && gen == wp->pipe_gen)
+		window_pane_pipe_error(wp);
 }
 
 static void
@@ -1654,6 +1688,7 @@ window_pane_pipe_tx_cb(__unused int fd, __unused short events, void *data)
 	}
 	if (tx->buf != NULL)
 		rem = EVBUFFER_LENGTH(tx->buf);
+	tx->arm_pending = need_arm;
 	pthread_mutex_unlock(&tx->mutex);
 
 	if (need_arm && tx->ev_init && !tx->ev_added) {
@@ -1712,8 +1747,12 @@ window_pane_pty_tx_arm(struct window_pane *wp)
 
 	pthread_mutex_lock(&tx->mutex);
 	if (tx->fd != -1 && !tx->paused && tx->buf != NULL &&
-	    EVBUFFER_LENGTH(tx->buf) != 0)
+	    EVBUFFER_LENGTH(tx->buf) != 0) {
 		need_arm = 1;
+		tx->arm_pending = 1;
+	} else {
+		tx->arm_pending = 0;
+	}
 	pthread_mutex_unlock(&tx->mutex);
 
 	if (need_arm && tx->ev_init && !tx->ev_added) {
@@ -1732,6 +1771,37 @@ window_pane_pty_tx_error(struct window_pane *wp)
 }
 
 void
+window_pane_pty_tx_schedule_error(struct window_pane *wp)
+{
+	struct pane_tx_chan	*tx = &wp->pty_tx;
+	struct timeval		 tv = { 0, 0 };
+
+	if (tx->paused) {
+		tx->err_pending = 1;
+		return;
+	}
+	if (tx->err_init && !tx->err_added) {
+		evtimer_add(&tx->err_ev, &tv);
+		tx->err_added = 1;
+	}
+}
+
+void
+window_pane_pipe_schedule_error(struct window_pane *wp, uint32_t gen)
+{
+	struct pane_tx_chan	*tx = &wp->pipe_tx;
+	struct timeval		 tv = { 0, 0 };
+
+	if (wp->pipe_fd == -1 || !wp->pipe_out || gen != wp->pipe_gen)
+		return;
+	tx->err_gen = gen;
+	if (tx->err_init && !tx->err_added) {
+		evtimer_add(&tx->err_ev, &tv);
+		tx->err_added = 1;
+	}
+}
+
+void
 window_pane_write_pty(struct window_pane *wp, const void *data, size_t len)
 {
 	int need_arm = 0, need_err = 0;
@@ -1745,7 +1815,7 @@ window_pane_write_pty(struct window_pane *wp, const void *data, size_t len)
 		wp->pty_tx.ev_added = 1;
 	}
 	if (need_err)
-		window_pane_pty_tx_error(wp);
+		window_pane_pty_tx_schedule_error(wp);
 }
 
 void
@@ -1763,7 +1833,7 @@ window_pane_write_pipe(struct window_pane *wp, const void *data, size_t len)
 		wp->pipe_tx.ev_added = 1;
 	}
 	if (need_err && err_gen == wp->pipe_gen)
-		window_pane_pipe_error(wp);
+		window_pane_pipe_schedule_error(wp, err_gen);
 }
 
 void
@@ -1775,9 +1845,15 @@ window_pane_pty_tx_open(struct window_pane *wp, int paused)
 		event_del(&tx->ev);
 		tx->ev_added = 0;
 	}
+	if (tx->err_added) {
+		evtimer_del(&tx->err_ev);
+		tx->err_added = 0;
+	}
+	tx->err_pending = 0;
 	pthread_mutex_lock(&tx->mutex);
 	tx->fd = wp->fd;
 	tx->paused = paused;
+	tx->arm_pending = 0;
 	if (tx->buf == NULL) {
 		tx->buf = evbuffer_new();
 		if (tx->buf == NULL)
@@ -1790,8 +1866,11 @@ window_pane_pty_tx_open(struct window_pane *wp, int paused)
 	if (wp->fd != -1) {
 		event_set(&tx->ev, wp->fd, EV_WRITE, window_pane_pty_tx_cb, wp);
 		tx->ev_init = 1;
+		evtimer_set(&tx->err_ev, window_pane_pty_tx_err_cb, wp);
+		tx->err_init = 1;
 	} else {
 		tx->ev_init = 0;
+		tx->err_init = 0;
 	}
 }
 
@@ -1803,6 +1882,7 @@ window_pane_pty_tx_close(struct window_pane *wp)
 	pthread_mutex_lock(&tx->mutex);
 	tx->fd = -1;
 	tx->paused = 0;
+	tx->arm_pending = 0;
 	if (tx->buf != NULL) {
 		evbuffer_free(tx->buf);
 		tx->buf = NULL;
@@ -1814,6 +1894,12 @@ window_pane_pty_tx_close(struct window_pane *wp)
 		tx->ev_added = 0;
 	}
 	tx->ev_init = 0;
+	if (tx->err_added) {
+		evtimer_del(&tx->err_ev);
+		tx->err_added = 0;
+	}
+	tx->err_init = 0;
+	tx->err_pending = 0;
 }
 
 void
@@ -1823,10 +1909,16 @@ window_pane_pty_tx_pause(struct window_pane *wp)
 
 	pthread_mutex_lock(&tx->mutex);
 	tx->paused = 1;
+	tx->arm_pending = 0;
 	pthread_mutex_unlock(&tx->mutex);
 	if (tx->ev_added) {
 		event_del(&tx->ev);
 		tx->ev_added = 0;
+	}
+	if (tx->err_added) {
+		evtimer_del(&tx->err_ev);
+		tx->err_added = 0;
+		tx->err_pending = 1;
 	}
 }
 
@@ -1838,13 +1930,23 @@ window_pane_pty_tx_resume(struct window_pane *wp)
 
 	pthread_mutex_lock(&tx->mutex);
 	tx->paused = 0;
-	if (tx->fd != -1 && tx->buf != NULL && EVBUFFER_LENGTH(tx->buf) != 0)
+	if (tx->fd != -1 && tx->buf != NULL && EVBUFFER_LENGTH(tx->buf) != 0) {
 		need_arm = 1;
+		tx->arm_pending = 1;
+	} else {
+		tx->arm_pending = 0;
+	}
 	pthread_mutex_unlock(&tx->mutex);
 
 	if (need_arm && tx->ev_init && !tx->ev_added) {
 		event_add(&tx->ev, NULL);
 		tx->ev_added = 1;
+	}
+	if (tx->err_pending && tx->err_init && !tx->err_added) {
+		struct timeval tv = { 0, 0 };
+
+		evtimer_add(&tx->err_ev, &tv);
+		tx->err_added = 1;
 	}
 }
 
@@ -1921,6 +2023,7 @@ window_pane_pipe_open(struct window_pane *wp, int fd, int in, int out,
 	tx->fd = out ? fd : -1;
 	tx->gen = gen;
 	tx->paused = 0;
+	tx->arm_pending = 0;
 	if (out && tx->buf == NULL) {
 		tx->buf = evbuffer_new();
 		if (tx->buf == NULL)
@@ -1930,11 +2033,19 @@ window_pane_pipe_open(struct window_pane *wp, int fd, int in, int out,
 	}
 	pthread_mutex_unlock(&tx->mutex);
 
+	if (tx->err_added) {
+		evtimer_del(&tx->err_ev);
+		tx->err_added = 0;
+	}
+	tx->err_pending = 0;
 	if (out) {
 		event_set(&tx->ev, fd, EV_WRITE, window_pane_pipe_tx_cb, wp);
 		tx->ev_init = 1;
+		evtimer_set(&tx->err_ev, window_pane_pipe_err_cb, wp);
+		tx->err_init = 1;
 	} else {
 		tx->ev_init = 0;
+		tx->err_init = 0;
 	}
 	tx->ev_added = 0;
 
@@ -1960,8 +2071,12 @@ window_pane_pipe_tx_arm(struct window_pane *wp)
 
 	pthread_mutex_lock(&tx->mutex);
 	if (tx->fd != -1 && !tx->paused && tx->buf != NULL &&
-	    EVBUFFER_LENGTH(tx->buf) != 0)
+	    EVBUFFER_LENGTH(tx->buf) != 0) {
 		need_arm = 1;
+		tx->arm_pending = 1;
+	} else {
+		tx->arm_pending = 0;
+	}
 	pthread_mutex_unlock(&tx->mutex);
 
 	if (need_arm && tx->ev_init && !tx->ev_added) {
@@ -3780,12 +3895,15 @@ window_pane_close_pipe(struct window_pane *wp)
 
 		wp->pipe_in = 0;
 		wp->pipe_out = 0;
+		if (++wp->pipe_gen == 0)
+			wp->pipe_gen = 1;
 		pane_actor_set_pipe_out(wp, 0);
 
 		/* Clear fd under mutex BEFORE closing so workers never race! */
 		pthread_mutex_lock(&tx->mutex);
 		tx->fd = -1;
 		tx->paused = 0;
+		tx->arm_pending = 0;
 		if (tx->buf != NULL) {
 			evbuffer_free(tx->buf);
 			tx->buf = NULL;
@@ -3797,6 +3915,12 @@ window_pane_close_pipe(struct window_pane *wp)
 			tx->ev_added = 0;
 		}
 		tx->ev_init = 0;
+		if (tx->err_added) {
+			evtimer_del(&tx->err_ev);
+			tx->err_added = 0;
+		}
+		tx->err_init = 0;
+		tx->err_pending = 0;
 		window_pane_pipe_disable_read(wp);
 		wp->pipe_read_init = 0;
 

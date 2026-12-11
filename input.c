@@ -1884,7 +1884,9 @@ input_reply(struct input_ctx *ictx, int add, const char *fmt, ...)
 
 	if (pane_worker_thread && ictx->actor != NULL) {
 		if (add && pane_actor_must_queue_reply(ictx->actor)) {
-			input_emit_se(ictx, SE_PTY_REPLY, 1U, 0,
+			pane_actor_reply_barrier_inc(ictx->actor);
+			input_emit_se(ictx, SE_PTY_REPLY,
+			    1U | SE_FLAG_REPLY_BARRIER, 0,
 			    pane_worker_time, reply, strlen(reply));
 		} else {
 			pane_actor_write_pty_direct(ictx->actor, reply,

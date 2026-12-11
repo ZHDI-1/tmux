@@ -90,7 +90,7 @@ pane_runtime_v2_quiesce_all(struct pane_runtime_quiesce_ctx **out, char **cause)
 	 * 2. Stop & pthread_join epoll + V visible + M background worker
 	 * threads and server_trim_thread, draining all TLS retired rows/xpool.
 	 */
-	pane_actor_quiesce_pool();
+	pane_actor_quiesce_pool(0);
 	server_reclaim_quiesce();
 
 	bg = pane_runtime_v2_active_bg_threads();

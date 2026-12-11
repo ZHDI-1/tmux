@@ -254,6 +254,7 @@ int	 pane_actor_submit_search_job(struct window_pane *,
 void	 pane_actor_cancel_search_jobs(struct window_pane *, uint32_t);
 void	 pane_actor_search_job_free(struct pane_search_job *);
 int	 pane_actor_submit_capture_job(struct pane_capture_job *);
+int	 pane_actor_has_pending_captures(void);
 void	 pane_actor_capture_job_free(struct pane_capture_job *);
 
 /* Copy-mode & async capture callbacks implemented in window-copy.c / cmd-capture-pane.c. */
@@ -296,7 +297,7 @@ void	 input_actor_check_ground_timeout(struct input_ctx *, uint64_t);
 
 /* Live Upgrade quiescence hooks called by pane-runtime.c (pane-actor-v2). */
 void	 pane_actor_quiesce_pane(struct window_pane *);
-void	 pane_actor_quiesce_pool(void);
+void	 pane_actor_quiesce_pool(int);
 void	 pane_actor_export_pending(struct window_pane *,
 	     struct pane_pending_io *);
 void	 pane_actor_resume_pool(void);

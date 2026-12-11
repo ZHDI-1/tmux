@@ -295,16 +295,16 @@ cmd_capture_pane_hyperlinks(const struct grid_line *gl, struct screen *s,
 }
 
 static char *
-cmd_capture_pane_format_history(struct screen *s, u_int top, u_int bottom,
-    int join_lines, int number_lines, int flags, int show_flags, int show_time,
-    int hyperlinks, size_t *len, const int *cancel_ptr, int *cancelled_out)
+cmd_capture_pane_format_history(struct screen *s, struct grid *gd, u_int top,
+    u_int bottom, int join_lines, int number_lines, int flags, int show_flags,
+    int show_time, int hyperlinks, size_t *len, const int *cancel_ptr,
+    int *cancelled_out)
 {
 	size_t			 capacity = 0, linelen;
-	struct grid		*gd = s->grid;
 	const struct grid_line	*gl;
 	struct grid_row_cursor	 reader = { 0 };
 	struct grid_cell	*gc = NULL;
-	u_int			*links = NULL, nlinks = 0, i, sx = screen_size_x(s);
+	u_int			*links = NULL, nlinks = 0, i, sx = gd->sx;
 	char			*buf = NULL, *line, b[64], *cp;
 	int			 n;
 
@@ -403,9 +403,9 @@ cmd_capture_pane_actor_run(struct pane_capture_job *job, const int *cancel_ptr)
 		    cancel_ptr, &job->cancelled);
 	} else {
 		job->out_buf = cmd_capture_pane_format_history(job->snap,
-		    job->top, job->bottom, job->join_lines, job->number_lines,
-		    job->flags, job->show_flags, job->show_time,
-		    job->hyperlinks, &job->out_len, cancel_ptr,
+		    job->snap->grid, job->top, job->bottom, job->join_lines,
+		    job->number_lines, job->flags, job->show_flags,
+		    job->show_time, job->hyperlinks, &job->out_len, cancel_ptr,
 		    &job->cancelled);
 	}
 }
@@ -440,6 +440,8 @@ cmd_capture_pane_actor_finish(struct pane_capture_job *job, int cancelled)
 				job->out_buf = NULL;
 			}
 		}
+	} else if (cancelled != 2 && (c == NULL || (~c->flags & CLIENT_DEAD))) {
+		cmdq_error(item, "capture cancelled");
 	}
 	cmdq_continue(item);
 	pane_actor_capture_job_free(job);
@@ -676,7 +678,7 @@ cmd_capture_pane_exec(struct cmd *self, struct cmdq_item *item)
 		pane_actor_capture_job_free(job);
 	}
 
-	buf = cmd_capture_pane_format_history(s, top, bottom, join_lines,
+	buf = cmd_capture_pane_format_history(s, gd, top, bottom, join_lines,
 	    number_lines, flags, show_flags, show_time, hyperlinks, &len,
 	    NULL, NULL);
 	pane_actor_snapshot_free(snap);

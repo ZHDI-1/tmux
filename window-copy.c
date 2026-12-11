@@ -511,7 +511,6 @@ window_copy_common_init(struct window_mode_entry *wme)
 	struct window_pane		*wp = wme->wp;
 	struct window_copy_mode_data	*data;
 	struct options			*oo = wp->window->options;
-	struct screen			*base = &wp->base;
 	struct screen			*s;
 
 	wme->data = data = xcalloc(1, sizeof *data);
@@ -542,7 +541,7 @@ window_copy_common_init(struct window_mode_entry *wme)
 	data->jumpchar = NULL;
 	data->line_numbers = 1;
 
-	screen_init(s, screen_size_x(base), screen_size_y(base), 0);
+	screen_init(s, wp->sx, wp->sy, 0);
 	screen_set_copy_cursor(s, oo);
 	data->modekeys = options_get_number(oo, "mode-keys");
 
@@ -617,15 +616,14 @@ window_copy_view_init(struct window_mode_entry *wme,
 {
 	struct window_pane		*wp = wme->wp;
 	struct window_copy_mode_data	*data;
-	struct screen			*base = &wp->base;
-	u_int				 sx = screen_size_x(base);
+	u_int				 sx = wp->sx;
 
 	data = window_copy_common_init(wme);
 	data->viewmode = 1;
 	data->line_numbers = 0;
 
 	data->backing = xmalloc(sizeof *data->backing);
-	screen_init(data->backing, sx, screen_size_y(base), UINT_MAX);
+	screen_init(data->backing, sx, wp->sy, UINT_MAX);
 	data->ictx = input_init(NULL, NULL);
 	data->mx = data->cx;
 	data->my = screen_hsize(data->backing) + data->cy - data->oy;
@@ -650,6 +648,8 @@ window_copy_free(struct window_mode_entry *wme)
 
 	if (data->ictx != NULL)
 		input_free(data->ictx);
+	if (data->backing->write_list != NULL)
+		screen_write_free_list(data->backing);
 	pane_actor_retire_grid(data->backing->grid);
 	data->backing->grid = NULL;
 	screen_free(data->backing);
@@ -1305,16 +1305,20 @@ window_copy_resize(struct window_mode_entry *wme, u_int sx, u_int sy)
 void
 window_copy_actor_rollback(struct window_pane *wp)
 {
-	struct window_mode_entry *wme = TAILQ_FIRST(&wp->modes);
+	struct window_mode_entry *wme;
 	struct window_copy_mode_data *data;
 
-	if (wme == NULL || wme->mode->resize != window_copy_resize)
-		return;
-	data = wme->data;
-	if (data->resize_token == 0)
-		return;
-	data->resize_token = 0;
-	window_copy_resize(wme, wp->sx, wp->sy);
+	TAILQ_FOREACH(wme, &wp->modes, entry) {
+		if (wme->mode->resize != window_copy_resize)
+			continue;
+		data = wme->data;
+		data->search_jump_token = 0;
+		data->search_marks_token = 0;
+		if (wme == TAILQ_FIRST(&wp->modes) && data->resize_token != 0) {
+			data->resize_token = 0;
+			window_copy_resize(wme, wp->sx, wp->sy);
+		}
+	}
 }
 
 int
@@ -3399,6 +3403,8 @@ window_copy_do_refresh(struct window_mode_entry *wme, int follow)
 	oy_from_top = screen_hsize(data->backing) - data->oy;
 
 	if (!window_copy_sync_backing(wme, src)) {
+		if (data->backing->write_list != NULL)
+			screen_write_free_list(data->backing);
 		pane_actor_retire_grid(data->backing->grid);
 		data->backing->grid = NULL;
 		screen_free(data->backing);
@@ -5499,15 +5505,32 @@ void
 window_copy_search_actor_finish(struct window_pane *wp,
     struct pane_search_job *job)
 {
-	struct window_mode_entry	*wme = TAILQ_FIRST(&wp->modes);
+	struct window_mode_entry	*wme;
 	struct window_copy_mode_data	*data;
 	struct screen			*s;
 	struct grid			*gd;
 	u_int				 fx, fy, at, start, old_oy;
 
-	if (wme == NULL || wme->mode->resize != window_copy_resize)
+	TAILQ_FOREACH(wme, &wp->modes, entry) {
+		if (wme->mode->resize != window_copy_resize)
+			continue;
+		data = wme->data;
+		if ((job->kind == PANE_SEARCH_KIND_JUMP &&
+		    data->search_jump_token == job->token) ||
+		    (job->kind == PANE_SEARCH_KIND_MARKS &&
+		    data->search_marks_token == job->token))
+			break;
+	}
+	if (wme == NULL)
 		goto discard;
 	data = wme->data;
+	if (wme != TAILQ_FIRST(&wp->modes)) {
+		if (job->kind == PANE_SEARCH_KIND_JUMP)
+			data->search_jump_token = 0;
+		else
+			data->search_marks_token = 0;
+		goto discard;
+	}
 	s = data->backing;
 	gd = s->grid;
 
@@ -5525,29 +5548,34 @@ window_copy_search_actor_finish(struct window_pane *wp,
 			wp->flags |= PANE_REDRAW;
 			goto discard;
 		}
-		if (job->found) {
-			if (job->found_py >= gd->hsize + gd->sy ||
-			    job->found_px >= gd->sx)
-				goto discard;
-			window_copy_scroll_to(wme, job->found_px,
-			    job->found_py, 1);
-			window_copy_search_marks(wme, NULL, job->regex, 1);
+		if (job->found || job->skip_midmark) {
+			if (job->found) {
+				if (job->found_py >= gd->hsize + gd->sy ||
+				    job->found_px >= gd->sx)
+					goto discard;
+				window_copy_scroll_to(wme, job->found_px,
+				    job->found_py, 1);
+				window_copy_search_marks(wme, NULL, job->regex,
+				    1);
+			}
 			fx = data->cx;
 			fy = screen_hsize(s) - data->oy + data->cy;
 
-			if (job->direction && !job->skip_midmark &&
+			if (job->found && job->direction && !job->skip_midmark &&
 			    window_copy_search_mark_at(data, fx, fy, &at) == 0 &&
 			    at > 0 && data->searchmark != NULL &&
 			    data->searchmark[at] == data->searchmark[at - 1]) {
 				window_copy_move_after_search_mark(data, &fx,
 				    &fy, job->wrapflag);
-				window_copy_search_submit_jump(wme, NULL,
+				if (window_copy_search_submit_jump(wme, NULL,
 				    job->direction, job->regex, fx, fy,
 				    job->endline, job->cis, job->wrapflag,
 				    job->keys, job->visible_only, job->repeat,
 				    job->is_incremental, 1, job->saved_cx,
-				    job->saved_cy, job->saved_oy);
-				goto discard;
+				    job->saved_cy, job->saved_oy) != 0)
+					goto discard;
+				fx = data->cx;
+				fy = screen_hsize(s) - data->oy + data->cy;
 			}
 
 			if (job->direction) {
@@ -5590,7 +5618,7 @@ window_copy_search_actor_finish(struct window_pane *wp,
 			if (!job->visible_only)
 				window_copy_search_submit_marks(wme, NULL,
 				    job->regex, data->searchindex);
-			if (job->repeat > 1)
+			if (job->found && job->repeat > 1)
 				window_copy_search_ex(wme, job->direction,
 				    job->regex, job->repeat - 1, 0, 0, 0, 0);
 		} else {

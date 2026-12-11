@@ -327,7 +327,7 @@ server_start(struct tmuxproc *client, uint64_t flags, struct event_base *base,
 
 	job_kill_all();
 	prompt_save_history();
-	pane_actor_quiesce_pool();
+	pane_actor_quiesce_pool(1);
 	server_reclaim_quiesce();
 
 	exit(0);
