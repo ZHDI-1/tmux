@@ -4110,11 +4110,26 @@ input_osc_colour_reply(struct input_ctx *ictx, int add, u_int n, int idx, int c,
 static void
 input_pane_fullredraw(struct window_pane *wp)
 {
+	int	x0, y0, x1, y1;
+
 	if (wp == NULL || !TAILQ_EMPTY(&wp->modes))
 		return;
 	if (wp->base.grid != NULL)
 		grid_dirty_mark_full(wp->base.grid);
 	wp->flags |= PANE_REDRAW;
+	if (wp->window != NULL) {
+		x0 = wp->xoff;
+		y0 = wp->yoff;
+		x1 = x0 + (int)wp->sx;
+		y1 = y0 + (int)wp->sy;
+		if (x0 < 0)
+			x0 = 0;
+		if (y0 < 0)
+			y0 = 0;
+		if (x1 > x0 && y1 > y0)
+			redraw_damage_window(wp->window, x0, y0, x1 - x0,
+			    y1 - y0);
+	}
 }
 
 /* Handle the OSC 4 sequence for setting (multiple) palette entries. */
