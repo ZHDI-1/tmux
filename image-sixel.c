@@ -22,6 +22,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -139,6 +140,8 @@ struct sixel_pending {
 struct sixel_item {
 	u_int			 id;
 	struct sixel_image	*si;
+	char			*wire_data;
+	size_t			 wire_len;
 	size_t			 size;
 
 	u_int			 cw;
@@ -150,9 +153,12 @@ struct sixel_item {
 
 RB_HEAD(sixel_tree, sixel_item);
 TAILQ_HEAD(sixel_items, sixel_item);
+/* Leaf lock (Level 5, may call image_exists -> image_mutex). */
+static pthread_mutex_t sixel_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct sixel_tree sixel_tree = RB_INITIALIZER(&sixel_tree);
 static struct sixel_items sixel_cache = TAILQ_HEAD_INITIALIZER(sixel_cache);
 static size_t sixel_cache_size;
+static uint64_t sixel_client_cell; /* atomic: (cw << 32) | ch, 0 = none */
 
 /* RGB histogram entry. */
 struct sixel_hgram {
@@ -701,6 +707,8 @@ sixel_write(struct screen_write_ctx *ctx, struct sixel_image *si, u_int bg)
 	if (im == NULL)
 		return;
 	image_write(ctx, im, bg, 0);
+	if (pane_worker_thread)
+		sixel_preencode(im);
 	image_free(im);
 }
 
@@ -1302,7 +1310,7 @@ sixel_image_size(struct sixel_image *si)
 	    si->ncolours * sizeof *si->colours);
 }
 
-/* Remove an image from the global SIXEL output cache. */
+/* Remove an image from the global SIXEL output cache (caller holds sixel_cache_mutex). */
 static void
 sixel_remove_cache(struct sixel_item *cache)
 {
@@ -1310,10 +1318,11 @@ sixel_remove_cache(struct sixel_item *cache)
 	TAILQ_REMOVE(&sixel_cache, cache, entry);
 	sixel_cache_size -= cache->size;
 	sixel_free(cache->si);
+	free(cache->wire_data);
 	free(cache);
 }
 
-/* Drop SIXEL cache entries whose source images have gone away. */
+/* Drop SIXEL cache entries whose source images have gone away (caller holds sixel_cache_mutex). */
 static void
 sixel_collect_images(void)
 {
@@ -1325,35 +1334,44 @@ sixel_collect_images(void)
 	}
 }
 
-/* Get a cached image at the given cell size. */
-static struct sixel_image *
-sixel_get_image(struct image *im, u_int cw, u_int ch)
+/* Record primary attached Sixel client cell geometry (0,0 if none attached). */
+void
+sixel_set_client_cell(u_int cw, u_int ch)
 {
-	struct sixel_image	*si;
-	struct image_geom	*ig = image_get_geometry(im);
-	size_t			 size;
-	u_int			 id = image_get_id(im);
-	struct sixel_item	*cache, find = { .id = id, .cw = cw, .ch = ch };
+	uint64_t packed = (cw != 0 && ch != 0) ?
+	    (((uint64_t)cw << 32) | (uint64_t)ch) : 0;
 
+	__atomic_store_n(&sixel_client_cell, packed, __ATOMIC_RELAXED);
+}
+
+/*
+ * Insert a pre-encoded (si, wire_data, wire_len) into the global SIXEL cache.
+ * Returns 1 if cached (cache takes ownership of si and wire_data), or 0 if
+ * not cached (duplicate or over limit; caller retains ownership).
+ */
+static int
+sixel_cache_insert(u_int id, u_int cw, u_int ch, struct sixel_image *si,
+    char *wire_data, size_t wire_len)
+{
+	struct sixel_item	*cache, find = { .id = id, .cw = cw, .ch = ch };
+	size_t			 size;
+
+	size = (sizeof *cache) + sixel_image_size(si) + wire_len;
+	if (size > SIXEL_CACHE_SIZE_LIMIT)
+		return (0);
+
+	pthread_mutex_lock(&sixel_cache_mutex);
 	cache = RB_FIND(sixel_tree, &sixel_tree, &find);
 	if (cache != NULL) {
 		TAILQ_REMOVE(&sixel_cache, cache, entry);
 		TAILQ_INSERT_TAIL(&sixel_cache, cache, entry);
-		return (cache->si);
-	}
-
-	si = sixel_make_image(im, 0, 0, ig->sx, ig->sy, cw, ch);
-	if (si == NULL)
-		return (NULL);
-
-	size = (sizeof *cache) + sixel_image_size(si);
-	if (size > SIXEL_CACHE_SIZE_LIMIT) {
-		sixel_free(si);
-		return (NULL);
+		pthread_mutex_unlock(&sixel_cache_mutex);
+		return (0);
 	}
 	if (sixel_cache_size > SIXEL_CACHE_SIZE_LIMIT - size)
 		sixel_collect_images();
-	while (sixel_cache_size > SIXEL_CACHE_SIZE_LIMIT - size)
+	while (sixel_cache_size > SIXEL_CACHE_SIZE_LIMIT - size &&
+	    !TAILQ_EMPTY(&sixel_cache))
 		sixel_remove_cache(TAILQ_FIRST(&sixel_cache));
 
 	cache = xcalloc(1, sizeof *cache);
@@ -1362,11 +1380,61 @@ sixel_get_image(struct image *im, u_int cw, u_int ch)
 	cache->ch = ch;
 	cache->size = size;
 	cache->si = si;
+	cache->wire_data = wire_data;
+	cache->wire_len = wire_len;
 	RB_INSERT(sixel_tree, &sixel_tree, cache);
 	TAILQ_INSERT_TAIL(&sixel_cache, cache, entry);
-
 	sixel_cache_size += size;
-	return (si);
+	pthread_mutex_unlock(&sixel_cache_mutex);
+	return (1);
+}
+
+/*
+ * Pre-encode full image palette, dithering, and SIXEL wire string on a worker
+ * thread when a SIXEL-capable client is attached so Main's draw path hits an
+ * O(1) cached wire buffer.
+ */
+void
+sixel_preencode(struct image *im)
+{
+	uint64_t		 packed;
+	struct image_geom	*ig;
+	struct sixel_image	*si;
+	struct sixel_item	 find;
+	char			*wire_data;
+	size_t			 wire_len = 0;
+	u_int			 id, cw, ch;
+	int			 exists;
+
+	if (im == NULL)
+		return;
+	packed = __atomic_load_n(&sixel_client_cell, __ATOMIC_RELAXED);
+	if (packed == 0)
+		return;
+	cw = (u_int)(packed >> 32);
+	ch = (u_int)(packed & 0xffffffffU);
+	if (cw == 0 || ch == 0)
+		return;
+
+	id = image_get_id(im);
+	find.id = id;
+	find.cw = cw;
+	find.ch = ch;
+	pthread_mutex_lock(&sixel_cache_mutex);
+	exists = (RB_FIND(sixel_tree, &sixel_tree, &find) != NULL);
+	pthread_mutex_unlock(&sixel_cache_mutex);
+	if (exists)
+		return;
+
+	ig = image_get_geometry(im);
+	si = sixel_make_image(im, 0, 0, ig->sx, ig->sy, cw, ch);
+	if (si == NULL)
+		return;
+	wire_data = sixel_print(si, &wire_len);
+	if (!sixel_cache_insert(id, cw, ch, si, wire_data, wire_len)) {
+		sixel_free(si);
+		free(wire_data);
+	}
 }
 
 /* Copy a rectangle from a SIXEL image. */
@@ -1424,15 +1492,73 @@ static char *
 sixel_from_image(struct image *im, u_int x, u_int y, u_int sx, u_int sy,
     u_int cw, u_int ch, size_t *size)
 {
-	struct sixel_image	*si, *cached;
-	char			*data;
+	struct image_geom	*ig = image_get_geometry(im);
+	struct sixel_image	*si = NULL, *full_si;
+	struct sixel_item	*cache, find;
+	char			*data, *wire_data;
+	size_t			 wire_len = 0;
+	u_int			 id = image_get_id(im);
+	int			 uncropped;
 
-	/* Get a cached image, or convert just the requested cells. */
-	cached = sixel_get_image(im, cw, ch);
-	if (cached != NULL)
-		si = sixel_crop(cached, x, y, sx, sy, cw, ch);
-	else
-		si = sixel_make_image(im, x, y, sx, sy, cw, ch);
+	uncropped = (x == 0 && y == 0 && sx == ig->sx && sy == ig->sy);
+	find.id = id;
+	find.cw = cw;
+	find.ch = ch;
+
+	/* Fast path: cache hit under sixel_cache_mutex. */
+	pthread_mutex_lock(&sixel_cache_mutex);
+	cache = RB_FIND(sixel_tree, &sixel_tree, &find);
+	if (cache != NULL) {
+		TAILQ_REMOVE(&sixel_cache, cache, entry);
+		TAILQ_INSERT_TAIL(&sixel_cache, cache, entry);
+		if (uncropped && cache->wire_data != NULL) {
+			data = xmalloc(cache->wire_len + 1);
+			memcpy(data, cache->wire_data, cache->wire_len + 1);
+			if (size != NULL)
+				*size = cache->wire_len;
+			pthread_mutex_unlock(&sixel_cache_mutex);
+			return (data);
+		}
+		si = sixel_crop(cache->si, x, y, sx, sy, cw, ch);
+		pthread_mutex_unlock(&sixel_cache_mutex);
+		if (si == NULL)
+			return (NULL);
+		data = sixel_print(si, size);
+		sixel_free(si);
+		return (data);
+	}
+	pthread_mutex_unlock(&sixel_cache_mutex);
+
+	/* Cache miss: build full indexed image + wire string outside locks. */
+	full_si = sixel_make_image(im, 0, 0, ig->sx, ig->sy, cw, ch);
+	if (full_si != NULL) {
+		wire_data = sixel_print(full_si, &wire_len);
+		if (uncropped) {
+			if (wire_data != NULL) {
+				data = xmalloc(wire_len + 1);
+				memcpy(data, wire_data, wire_len + 1);
+				if (size != NULL)
+					*size = wire_len;
+			} else
+				data = NULL;
+		} else {
+			si = sixel_crop(full_si, x, y, sx, sy, cw, ch);
+			if (si != NULL) {
+				data = sixel_print(si, size);
+				sixel_free(si);
+			} else
+				data = NULL;
+		}
+		if (!sixel_cache_insert(id, cw, ch, full_si, wire_data,
+		    wire_len)) {
+			sixel_free(full_si);
+			free(wire_data);
+		}
+		return (data);
+	}
+
+	/* Full image too large to cache: convert only the requested crop. */
+	si = sixel_make_image(im, x, y, sx, sy, cw, ch);
 	if (si == NULL)
 		return (NULL);
 	data = sixel_print(si, size);

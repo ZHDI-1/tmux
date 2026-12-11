@@ -5099,19 +5099,32 @@ pane_actor_refresh_visibility(void)
 	struct pane_actor	*a;
 	uint64_t		 epoch;
 	u_int			 vis_count = 0;
+#ifdef ENABLE_IMAGES
+	u_int			 sixel_cw = 0, sixel_ch = 0;
+#endif
 
 #ifdef ENABLE_IMAGES
 	if (__atomic_exchange_n(&pool.image_evict_pending, 0, __ATOMIC_ACQ_REL))
 		pane_actor_handle_image_evict();
 #endif
-	if (pool.all_actors == NULL)
+	if (pool.all_actors == NULL) {
+#ifdef ENABLE_IMAGES
+		sixel_set_client_cell(0, 0);
+#endif
 		return;
+	}
 	epoch = ++pool.vis_epoch;
 
 	TAILQ_FOREACH(c, &clients, entry) {
 		if (c->session == NULL || c->session->curw == NULL ||
 		    (c->flags & CLIENT_UNATTACHEDFLAGS))
 			continue;
+#ifdef ENABLE_IMAGES
+		if (sixel_cw == 0 && sixel_select(&c->tty)) {
+			sixel_cw = c->tty.xpixel;
+			sixel_ch = c->tty.ypixel;
+		}
+#endif
 		w = c->session->curw->window;
 		if (w == NULL)
 			continue;
@@ -5129,6 +5142,9 @@ pane_actor_refresh_visibility(void)
 			}
 		}
 	}
+#ifdef ENABLE_IMAGES
+	sixel_set_client_cell(sixel_cw, sixel_ch);
+#endif
 
 	if (vis_count != 0)
 		pane_pool_ensure_vis_workers(vis_count);

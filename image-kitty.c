@@ -1689,6 +1689,8 @@ place:
 		image_set_order_id(im, image_get_order_id(src));
 		kitty_placement_map_set(ctx, map, ks->placement_id, im);
 		image_write(ctx, im, bg, ks->no_cursor);
+		if (pane_worker_thread)
+			sixel_preencode(im);
 	}
 	m = "OK";
 

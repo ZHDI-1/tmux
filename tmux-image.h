@@ -213,6 +213,8 @@ void		 sixel_draw_rect(struct tty *, struct image_rect *);
 void		 sixel_start_draw(struct tty *, u_int, u_int, u_int, u_int);
 void		 sixel_free_pending(struct tty *, int);
 void		 sixel_flush_pending(struct tty *);
+void		 sixel_set_client_cell(u_int, u_int);
+void		 sixel_preencode(struct image *);
 
 /* image-kitty.c */
 int		 kitty_select(struct tty *);
