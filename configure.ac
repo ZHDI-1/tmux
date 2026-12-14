@@ -1,6 +1,6 @@
 # configure.ac
 
-AC_INIT([tmux], [next-3.9-alpha1.v5])
+AC_INIT([tmux], [next-3.9-alpha1.v6])
 AC_PREREQ([2.60])
 
 AC_CONFIG_AUX_DIR(etc)
