@@ -1860,13 +1860,24 @@ input_get(struct input_ctx *ictx, u_int validx, int minval, int defval)
 	return (retval);
 }
 
+/* Get the pane's bufferevent to send replies to. */
+static struct bufferevent *
+input_get_event(struct input_ctx *ictx)
+{
+	if (ictx->wp == NULL)
+		return (NULL);
+	return (ictx->wp->event);
+}
+
 /* Send reply. */
 static void
 input_send_reply(struct input_ctx *ictx, const char *reply)
 {
-	if (ictx->wp != NULL) {
+	struct bufferevent	*bev = input_get_event(ictx);
+
+	if (bev != NULL) {
 		log_debug("%s: %s", __func__, reply);
-		window_pane_write_pty(ictx->wp, reply, strlen(reply));
+		bufferevent_write(bev, reply, strlen(reply));
 	}
 }
 
@@ -1883,15 +1894,8 @@ input_reply(struct input_ctx *ictx, int add, const char *fmt, ...)
 	va_end(ap);
 
 	if (pane_worker_thread && ictx->actor != NULL) {
-		if (add && pane_actor_must_queue_reply(ictx->actor)) {
-			pane_actor_reply_barrier_inc(ictx->actor);
-			input_emit_se(ictx, SE_PTY_REPLY,
-			    1U | SE_FLAG_REPLY_BARRIER, 0,
-			    pane_worker_time, reply, strlen(reply));
-		} else {
-			pane_actor_write_pty_direct(ictx->actor, reply,
-			    strlen(reply));
-		}
+		input_emit_se(ictx, SE_PTY_REPLY, add ? 1U : 0U, 0,
+		    pane_worker_time, reply, strlen(reply));
 		free(reply);
 		return;
 	}
@@ -2405,9 +2409,8 @@ input_csi_dispatch(struct input_ctx *ictx)
 		switch (input_get(ictx, 0, 0, 0)) {
 		case 996:
 			if (ictx->actor != NULL) {
-				pane_actor_reply_barrier_inc(ictx->actor);
-				input_emit_se(ictx, SE_DSR_THEME,
-				    SE_FLAG_REPLY_BARRIER, 0, 0, NULL, 0);
+				input_emit_se(ictx, SE_DSR_THEME, 0, 0, 0,
+				    NULL, 0);
 				break;
 			}
 			input_report_current_theme(ictx);
@@ -3709,17 +3712,10 @@ input_exit_osc(struct input_ctx *ictx)
 		break;
 	case 52:
 		if (ictx->actor != NULL) {
-			if (ictx->actor_cfg.set_clipboard == 2) {
-				uint32_t sflags = (uint32_t)ictx->input_end;
-
-				if (strchr(p, '?') != NULL) {
-					pane_actor_reply_barrier_inc(
-					    ictx->actor);
-					sflags |= SE_FLAG_REPLY_BARRIER;
-				}
+			if (ictx->actor_cfg.set_clipboard == 2)
 				input_emit_se(ictx, SE_OSC52_CLIPBOARD,
-				    sflags, 0, pane_worker_time, p, strlen(p));
-			}
+				    (uint32_t)ictx->input_end, 0,
+				    pane_worker_time, p, strlen(p));
 			break;
 		}
 		input_osc_52(ictx, p);
@@ -3731,16 +3727,9 @@ input_exit_osc(struct input_ctx *ictx)
 	case 110:
 	case 111:
 		if (ictx->actor != NULL) {
-			uint32_t sflags = (uint32_t)ictx->input_end;
-
-			if ((option == 4 || option == 10 || option == 11) &&
-			    strchr(p, '?') != NULL) {
-				pane_actor_reply_barrier_inc(ictx->actor);
-				sflags |= SE_FLAG_REPLY_BARRIER;
-			}
 			input_emit_se(ictx, SE_OSC_PALETTE,
-			    sflags, (int)option, pane_worker_time, p,
-			    strlen(p));
+			    (uint32_t)ictx->input_end, (int)option,
+			    pane_worker_time, p, strlen(p));
 			break;
 		}
 		if (option == 4)
@@ -4760,7 +4749,7 @@ static void
 input_osc_52_reply(struct input_ctx *ictx, char clip,
     enum input_end_type end_type)
 {
-	struct window_pane	*wp = ictx->wp;
+	struct bufferevent	*ev = input_get_event(ictx);
 	struct paste_buffer	*pb;
 	int			 state;
 	const char		*buf;
@@ -4774,9 +4763,9 @@ input_osc_52_reply(struct input_ctx *ictx, char clip,
 			return;
 		buf = paste_buffer_data(pb, &len);
 		if (end_type == INPUT_END_BEL)
-			input_reply_clipboard(wp, buf, len, "\007", clip);
+			input_reply_clipboard(ev, buf, len, "\007", clip);
 		else
-			input_reply_clipboard(wp, buf, len, "\033\\", clip);
+			input_reply_clipboard(ev, buf, len, "\033\\", clip);
 		return;
 	}
 	input_add_request_end(ictx, INPUT_REQUEST_CLIPBOARD, end_type,
@@ -4916,13 +4905,13 @@ input_osc_104(struct input_ctx *ictx, const char *p)
 
 /* Send a clipboard reply. */
 void
-input_reply_clipboard(struct window_pane *wp, const char *buf, size_t len,
+input_reply_clipboard(struct bufferevent *bev, const char *buf, size_t len,
     const char *end, char clip)
 {
 	char	*out = NULL;
 	int	 outlen = 0;
 
-	if (wp == NULL)
+	if (bev == NULL)
 		return;
 
 	if (buf != NULL && len != 0) {
@@ -4936,13 +4925,13 @@ input_reply_clipboard(struct window_pane *wp, const char *buf, size_t len,
 		}
 	}
 
-	window_pane_write_pty(wp, "\033]52;", 5);
+	bufferevent_write(bev, "\033]52;", 5);
 	if (clip != 0)
-		window_pane_write_pty(wp, &clip, 1);
-	window_pane_write_pty(wp, ";", 1);
+		bufferevent_write(bev, &clip, 1);
+	bufferevent_write(bev, ";", 1);
 	if (outlen != 0)
-		window_pane_write_pty(wp, out, outlen);
-	window_pane_write_pty(wp, end, strlen(end));
+		bufferevent_write(bev, out, outlen);
+	bufferevent_write(bev, end, strlen(end));
 	free(out);
 }
 
@@ -5076,28 +5065,32 @@ input_actor_apply_se(struct window_pane *wp, const struct pane_side_effect *se)
 	case SE_DSR_THEME:
 		wp->last_theme = window_pane_get_theme(wp);
 		wp->flags &= ~PANE_THEMECHANGED;
-		if (wp->last_theme == THEME_DARK) {
-			log_debug("%s: %%%u dark theme", __func__, wp->id);
-			window_pane_write_pty(wp, "\033[?997;1n", 9);
-		} else if (wp->last_theme == THEME_LIGHT) {
-			log_debug("%s: %%%u light theme", __func__, wp->id);
-			window_pane_write_pty(wp, "\033[?997;2n", 9);
-		} else {
-			log_debug("%s: %%%u unknown theme", __func__, wp->id);
+		if (wp->event != NULL) {
+			if (wp->last_theme == THEME_DARK) {
+				log_debug("%s: %%%u dark theme", __func__,
+				    wp->id);
+				bufferevent_write(wp->event, "\033[?997;1n", 9);
+			} else if (wp->last_theme == THEME_LIGHT) {
+				log_debug("%s: %%%u light theme", __func__,
+				    wp->id);
+				bufferevent_write(wp->event, "\033[?997;2n", 9);
+			} else {
+				log_debug("%s: %%%u unknown theme", __func__,
+				    wp->id);
+			}
 		}
 		break;
 	case SE_PTY_REPLY:
 		if (ictx != NULL && se->len != 0) {
-			/* Main exclusively owns ictx->requests. */
-			if ((se->flags & ~SE_FLAG_REPLY_BARRIER) != 0 &&
-			    !TAILQ_EMPTY(&ictx->requests)) {
+			/* Main exclusively owns ictx->requests and wp->event. */
+			if (se->flags != 0 && !TAILQ_EMPTY(&ictx->requests)) {
 				struct input_request *ir;
 
 				ir = input_make_request(ictx,
 				    INPUT_REQUEST_QUEUE);
 				ir->data = xstrndup(s, se->len);
-			} else {
-				window_pane_write_pty(wp, s, se->len);
+			} else if (wp->event != NULL) {
+				bufferevent_write(wp->event, s, se->len);
 			}
 		}
 		break;
@@ -5132,12 +5125,10 @@ input_actor_apply_se(struct window_pane *wp, const struct pane_side_effect *se)
 	case SE_OSC52_CLIPBOARD:
 		if (ictx != NULL)
 			input_osc_52_end(ictx, s,
-			    (enum input_end_type)(se->flags &
-			    ~SE_FLAG_REPLY_BARRIER));
+			    (enum input_end_type)se->flags);
 		break;
 	case SE_OSC_PALETTE: {
-		enum input_end_type end_type = (enum input_end_type)(se->flags &
-		    ~SE_FLAG_REPLY_BARRIER);
+		enum input_end_type end_type = (enum input_end_type)se->flags;
 
 		if (ictx == NULL)
 			break;
@@ -5164,8 +5155,7 @@ input_actor_apply_se(struct window_pane *wp, const struct pane_side_effect *se)
 		break;
 	}
 	case SE_ALT_LAYOUT:
-	case SE_PTY_TX_EVENT:
-	case SE_PIPE_TX_EVENT:
+	case SE_PIPE_DATA:
 	case SE_EOF:
 		break;
 	}
@@ -5213,7 +5203,6 @@ input_make_request(struct input_ctx *ictx, enum input_request_type type)
 	if (++ictx->request_count == 1)
 		input_start_request_timer(ictx);
 	TAILQ_INSERT_TAIL(&ictx->requests, ir, entry);
-	pane_actor_set_requests_pending(ictx->wp, ictx->request_count);
 
 	return (ir);
 }
@@ -5229,7 +5218,6 @@ input_free_request(struct input_request *ir)
 
 	ictx->request_count--;
 	TAILQ_REMOVE(&ictx->requests, ir, entry);
-	pane_actor_set_requests_pending(ictx->wp, ictx->request_count);
 
 	free(ir->data);
 	free(ir);
@@ -5300,6 +5288,7 @@ static void
 input_request_clipboard_reply(struct input_request *ir, void *data)
 {
 	struct input_ctx			*ictx = ir->ictx;
+	struct bufferevent			*ev = input_get_event(ictx);
 	struct input_request_clipboard_data	*cd = data;
 	int					 state;
 	char					*copy;
@@ -5314,11 +5303,9 @@ input_request_clipboard_reply(struct input_request *ir, void *data)
 	}
 
 	if (ir->idx == INPUT_END_BEL)
-		input_reply_clipboard(ictx->wp, cd->buf, cd->len, "\007",
-		    cd->clip);
+		input_reply_clipboard(ev, cd->buf, cd->len, "\007", cd->clip);
 	else
-		input_reply_clipboard(ictx->wp, cd->buf, cd->len, "\033\\",
-		    cd->clip);
+		input_reply_clipboard(ev, cd->buf, cd->len, "\033\\", cd->clip);
 }
 
 /* Handle a reply to a request. */

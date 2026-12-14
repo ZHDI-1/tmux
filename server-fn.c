@@ -361,13 +361,20 @@ server_destroy_pane(struct window_pane *wp, int notify)
 	u_int			 sy = screen_size_y(&wp->base);
 
 	pane_actor_destroy(wp);
-	window_pane_pty_tx_close(wp);
 	if (wp->fd != -1) {
 		window_pane_utmp_remove(wp);
+		bufferevent_free(wp->event);
+		wp->event = NULL;
 		close(wp->fd);
 		wp->fd = -1;
 	}
-	window_pane_close_pipe(wp);
+	if (wp->pipe_fd != -1) {
+		wp->pipe_out = 0;
+		bufferevent_free(wp->pipe_event);
+		wp->pipe_event = NULL;
+		close(wp->pipe_fd);
+		wp->pipe_fd = -1;
+	}
 
 	if (~wp->flags & PANE_STATUSREADY)
 		return;

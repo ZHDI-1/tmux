@@ -20,9 +20,11 @@
 #include "pane-runtime.h"
 #include "restart-staging.h"
 #include <event2/buffer.h>
+#include <event2/bufferevent.h>
 
 struct pane_runtime_saved {
 	struct window_pane	*wp;
+	short			 ev_enabled;
 	int			 had_actor;
 };
 
@@ -71,15 +73,20 @@ pane_runtime_v2_quiesce_all(struct pane_runtime_quiesce_ctx **out, char **cause)
 	ctx->count = count;
 
 	/*
-	 * 1. Pause outbound PTY TX channels (so queued outbound bytes cannot
-	 * drain mid-checkpoint) and pull every actor's authoritative screen
-	 * + ictx back to canonical wp->base / wp->ictx.
+	 * 1. Disable outbound pane bufferevents (EV_WRITE so queued outbound
+	 * bytes cannot drain mid-checkpoint) and pull every actor's
+	 * authoritative screen + ictx back to canonical wp->base / wp->ictx.
 	 */
 	RB_FOREACH(w, windows, &windows) {
 		TAILQ_FOREACH(wp, &w->panes, entry) {
 			ctx->panes[idx].wp = wp;
 			ctx->panes[idx].had_actor = (wp->actor != NULL);
-			window_pane_pty_tx_pause(wp);
+			if (wp->event != NULL) {
+				ctx->panes[idx].ev_enabled =
+				    bufferevent_get_enabled(wp->event) &
+				    EV_WRITE;
+				bufferevent_disable(wp->event, EV_WRITE);
+			}
 			pane_actor_quiesce_pane(wp);
 			screen_write_stop_sync(wp);
 			idx++;
@@ -105,6 +112,64 @@ pane_runtime_v2_quiesce_all(struct pane_runtime_quiesce_ctx **out, char **cause)
 	return (0);
 }
 
+/*
+ * Non-destructively copy all bytes from an evbuffer via evbuffer_peek().
+ */
+static int
+evbuffer_copy_all(struct evbuffer *evb, u_char **dst, size_t *dst_len,
+    char **cause)
+{
+	size_t			 total, copied = 0;
+	int			 nvecs, got, i;
+	struct evbuffer_iovec	 stack_vecs[8];
+	struct evbuffer_iovec	*vecs = stack_vecs;
+	u_char			*buf;
+
+	total = EVBUFFER_LENGTH(evb);
+	if (total == 0)
+		return (0);
+
+	nvecs = evbuffer_peek(evb, -1, NULL, NULL, 0);
+	if (nvecs <= 0) {
+		xasprintf(cause, "evbuffer_peek failed on %zu pending bytes",
+		    total);
+		return (-1);
+	}
+	if ((size_t)nvecs > nitems(stack_vecs))
+		vecs = xcalloc((size_t)nvecs, sizeof *vecs);
+
+	got = evbuffer_peek(evb, -1, NULL, vecs, nvecs);
+	if (got <= 0) {
+		if (vecs != stack_vecs)
+			free(vecs);
+		xasprintf(cause, "evbuffer_peek read failed on %zu bytes",
+		    total);
+		return (-1);
+	}
+
+	buf = xrealloc(*dst, *dst_len + total);
+	for (i = 0; i < got && copied < total; i++) {
+		size_t	take = vecs[i].iov_len;
+
+		if (take > total - copied)
+			take = total - copied;
+		if (take != 0) {
+			memcpy(buf + *dst_len + copied, vecs[i].iov_base, take);
+			copied += take;
+		}
+	}
+	if (vecs != stack_vecs)
+		free(vecs);
+	*dst = buf;
+	if (copied != total) {
+		xasprintf(cause, "short evbuffer peek (%zu of %zu bytes)",
+		    copied, total);
+		return (-1);
+	}
+	*dst_len += copied;
+	return (0);
+}
+
 static int
 pane_runtime_v2_export_pending_io(struct window_pane *wp,
     struct pane_pending_io *out, char **cause)
@@ -119,7 +184,8 @@ pane_runtime_v2_export_pending_io(struct window_pane *wp,
 	 * 2. Pending outbound writes queued toward the PTY master, followed by
 	 * any already-generated terminal query replies queued in input_ctx.
 	 */
-	if (window_pane_pty_tx_export(wp, &out->out_data, &out->out_len,
+	if (wp->event != NULL &&
+	    evbuffer_copy_all(wp->event->output, &out->out_data, &out->out_len,
 	    cause) != 0) {
 		pane_pending_io_free(out);
 		return (-1);
@@ -144,7 +210,8 @@ pane_runtime_v2_resume_all(struct pane_runtime_quiesce_ctx *ctx)
 
 	for (i = 0; i < ctx->count; i++) {
 		sp = &ctx->panes[i];
-		window_pane_pty_tx_resume(sp->wp);
+		if (sp->wp->event != NULL && sp->ev_enabled != 0)
+			bufferevent_enable(sp->wp->event, sp->ev_enabled);
 		if (sp->had_actor && sp->wp->actor != NULL)
 			pane_actor_resume_pane(sp->wp);
 	}
@@ -164,8 +231,8 @@ pane_runtime_v2_attach_restored_pane(struct window_pane *wp,
 		return (0);
 
 	/*
-	 * Build paused outbound PTY TX channel while preserving the
-	 * already-restored wp->ictx. Do not start pane_actor yet!
+	 * Build outbound wp->event while preserving the already-restored
+	 * wp->ictx. Do not start pane_actor yet!
 	 */
 	window_pane_attach_restored_io(wp);
 
@@ -174,8 +241,15 @@ pane_runtime_v2_attach_restored_pane(struct window_pane *wp,
 	 * 1. Re-queue older outbound PTY write bytes FIRST so any query reply
 	 *    emitted while replaying pending input queues AFTER prior user I/O.
 	 */
-	if (pending != NULL && pending->out_len != 0)
-		window_pane_write_pty(wp, pending->out_data, pending->out_len);
+	if (pending != NULL && pending->out_len != 0) {
+		if (bufferevent_write(wp->event, pending->out_data,
+		    pending->out_len) != 0) {
+			xasprintf(cause,
+			    "failed to restore %zu outbound bytes for %%%u",
+			    pending->out_len, wp->id);
+			return (-1);
+		}
+	}
 
 	/*
 	 * 2. Replay any bytes already read from the PTY before exec strictly
@@ -204,7 +278,8 @@ pane_runtime_v2_attach_restored_pane(struct window_pane *wp,
 		ioctl(wp->fd, TIOCSWINSZ, &want_ws);
 
 	if (pending != NULL && pending->eof_pending) {
-		window_pane_pty_tx_resume(wp);
+		if (EVBUFFER_LENGTH(wp->event->output) != 0)
+			bufferevent_enable(wp->event, EV_WRITE);
 		wp->flags |= PANE_EXITED;
 		return (0);
 	}
@@ -214,7 +289,7 @@ pane_runtime_v2_attach_restored_pane(struct window_pane *wp,
 		xasprintf(cause, "failed to start pane actor for %%%u", wp->id);
 		return (-1);
 	}
-	window_pane_pty_tx_resume(wp);
+	bufferevent_enable(wp->event, EV_WRITE);
 	return (0);
 }
 

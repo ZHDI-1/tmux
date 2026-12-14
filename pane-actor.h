@@ -129,13 +129,8 @@ enum pane_actor_state {
 };
 
 /* Flags for SE_ALT_LAYOUT. */
-#define SE_ALT_ENTER		(1U << 0)
-#define SE_ALT_WAIT		(1U << 1)
-/* High flag bit on SEs that may emit a Main-side PTY reply/query. */
-#define SE_FLAG_REPLY_BARRIER	(1U << 31)
-/* Flags for SE_PTY_TX_EVENT / SE_PIPE_TX_EVENT. */
-#define SE_TX_ARM		(1U << 0)
-#define SE_TX_ERROR		(1U << 1)
+#define SE_ALT_ENTER	(1U << 0)
+#define SE_ALT_WAIT	(1U << 1)
 
 /* Ordered asynchronous side effects pushed from PaneActor to Main. */
 enum pane_side_effect_type {
@@ -157,9 +152,8 @@ enum pane_side_effect_type {
 	SE_OSC52_CLIPBOARD,  /* OSC 52 set/query clipboard (flags: input_end) */
 	SE_OSC_PALETTE,      /* OSC 4/10/11/104/110/111 (status: opt, flags: end) */
 	SE_ALT_LAYOUT,       /* CSI ?47/1047/1049 h/l Main layout/scrollbar sync */
-	SE_PTY_REPLY,        /* Ordered PTY reply when Main query barrier is active */
-	SE_PTY_TX_EVENT,     /* Worker PTY TX needs EV_WRITE arm or fatal error */
-	SE_PIPE_TX_EVENT,    /* Worker pipe-pane -O TX needs EV_WRITE arm or error */
+	SE_PTY_REPLY,        /* Exact-offset reply (flags: add) */
+	SE_PIPE_DATA,        /* Ordered raw pane output for pipe-pane -O (flags: pipe_gen) */
 	SE_EOF,              /* PTY read returned 0 or fatal errno */
 };
 
@@ -200,8 +194,6 @@ int	 pane_actor_probe_runtime(char **);
 int	 pane_actor_start(struct window_pane *);
 void	 pane_actor_destroy(struct window_pane *);
 void	 pane_actor_set_pipe_out(struct window_pane *, uint32_t);
-void	 pane_actor_pipe_unpark(struct window_pane *);
-void	 pane_actor_set_requests_pending(struct window_pane *, u_int);
 int	 pane_actor_finished(struct window_pane *);
 
 /* Read-only snapshots & in-place actor commands (Main thread only). */
@@ -273,9 +265,6 @@ void	 pane_actor_get_config(struct pane_actor *, struct pane_actor_config *);
 void	 pane_actor_note_sync_mode(struct pane_actor *, int);
 void	 pane_actor_mark_full_redraw(struct pane_actor *);
 void	 pane_actor_note_alt_transition(struct pane_actor *, int, int);
-void	 pane_actor_reply_barrier_inc(struct pane_actor *);
-int	 pane_actor_must_queue_reply(struct pane_actor *);
-void	 pane_actor_write_pty_direct(struct pane_actor *, const void *, size_t);
 #ifdef ENABLE_IMAGES
 void	 pane_actor_notify_image_evict(void);
 void	 pane_actor_poll_image_evict(void);

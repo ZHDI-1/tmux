@@ -24,7 +24,6 @@
 #include <sys/uio.h>
 
 #include <limits.h>
-#include <pthread.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -1482,24 +1481,6 @@ struct visible_ranges {
 	u_int			 size;    /* allocated capacity of ranges */
 };
 
-/* Thread-safe direct non-blocking outbound TX channel (PTY or pipe-pane -O). */
-struct pane_tx_chan {
-	pthread_mutex_t	 mutex;
-	struct evbuffer	*buf;
-	struct event	 ev;
-	struct event	 err_ev;
-	int		 fd;
-	uint32_t	 gen;
-	int		 ev_init;
-	int		 ev_added;
-	int		 arm_pending;
-	int		 err_init;
-	int		 err_added;
-	int		 err_pending;
-	uint32_t	 err_gen;
-	int		 paused;
-};
-
 /* Child window structure. */
 struct window_pane {
 	u_int		 id;
@@ -1580,7 +1561,7 @@ struct window_pane {
 	char		*cmd_line;
 
 	int		 fd;
-	struct pane_tx_chan pty_tx;
+	struct bufferevent *event;
 	struct pane_actor *actor;
 
 	struct window_pane_resizes resize_queue;
@@ -1604,10 +1585,7 @@ struct window_pane {
 
 	int		 pipe_fd;
 	pid_t		 pipe_pid;
-	struct pane_tx_chan pipe_tx;
-	struct event	 pipe_read_ev;
-	int		 pipe_read_init;
-	int		 pipe_read_added;
+	struct bufferevent *pipe_event;
 	int		 pipe_in;
 	int		 pipe_out;
 	uint32_t	 pipe_gen;
@@ -3735,7 +3713,7 @@ void	 input_parse_screen(struct input_ctx *, struct screen *,
 	     screen_write_init_ctx_cb, void *, const u_char *, size_t);
 void	 input_reply(struct input_ctx *, int, const char *,
 	     ...) printflike(3, 4);
-void	 input_reply_clipboard(struct window_pane *, const char *, size_t,
+void	 input_reply_clipboard(struct bufferevent *, const char *, size_t,
 	     const char *, char);
 void	 input_set_buffer_size(size_t);
 void	 input_request_reply(struct client *, enum input_request_type, void *);
@@ -3744,7 +3722,7 @@ void	 input_cancel_requests(struct client *);
 /* input-key.c */
 void	 input_key_build(void);
 int	 input_key_pane(struct window_pane *, key_code, struct mouse_event *);
-int	 input_key(struct screen *, struct window_pane *, key_code);
+int	 input_key(struct screen *, struct bufferevent *, key_code);
 int	 input_key_get_mouse(struct screen *, struct mouse_event *, u_int,
 	     u_int, const char **, size_t *);
 
@@ -4156,30 +4134,7 @@ void		 window_destroy_panes(struct window *);
 struct window_pane *window_pane_find_by_id_str(const char *);
 struct window_pane *window_pane_find_by_id(u_int);
 int		 window_pane_destroy_ready(struct window_pane *);
-void		 window_pane_tx_write(struct pane_tx_chan *, const void *,
-		     size_t, int *, int *, uint32_t *, size_t *);
-size_t		 window_pane_tx_pending(struct pane_tx_chan *);
-void		 window_pane_write_pty(struct window_pane *, const void *,
-		     size_t);
-void		 window_pane_write_pipe(struct window_pane *, const void *,
-		     size_t);
-void		 window_pane_pty_tx_open(struct window_pane *, int);
-void		 window_pane_pty_tx_close(struct window_pane *);
-void		 window_pane_pty_tx_pause(struct window_pane *);
-void		 window_pane_pty_tx_resume(struct window_pane *);
-int		 window_pane_pty_tx_export(struct window_pane *, u_char **,
-		     size_t *, char **);
-void		 window_pane_pty_tx_arm(struct window_pane *);
-void		 window_pane_pty_tx_error(struct window_pane *);
-void		 window_pane_pty_tx_schedule_error(struct window_pane *);
-void		 window_pane_pipe_open(struct window_pane *, int, int, int,
-		     uint32_t);
 void		 window_pane_close_pipe(struct window_pane *);
-void		 window_pane_pipe_tx_arm(struct window_pane *);
-void		 window_pane_pipe_disable_read(struct window_pane *);
-void		 window_pane_pipe_enable_read(struct window_pane *);
-void		 window_pane_pipe_error(struct window_pane *);
-void		 window_pane_pipe_schedule_error(struct window_pane *, uint32_t);
 void		 window_pane_resize(struct window_pane *, u_int, u_int);
 void		 window_pane_clear_resizes(struct window_pane *,
 		     struct window_pane_resize *);
