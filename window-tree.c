@@ -658,8 +658,8 @@ window_tree_draw_session(struct window_tree_modedata *data, struct session *s,
 
 		screen_write_cursormove(ctx, cx + offset, cy, 0);
 		{
-			struct screen *snap = pane_actor_capture_snapshot(
-			    w->active, 0);
+			struct screen *snap = pane_actor_capture_viewport_fast(
+			    w->active);
 
 			screen_write_preview(ctx,
 			    snap != NULL ? snap : &w->active->base, width, sy);
@@ -813,8 +813,8 @@ window_tree_draw_window(struct window_tree_modedata *data, struct session *s,
 			width = each - 1;
 
 		{
-			struct screen *snap = pane_actor_capture_snapshot(wp,
-			    0);
+			struct screen *snap = pane_actor_capture_viewport_fast(
+			    wp);
 
 			screen_write_cursormove(ctx, cx + offset, cy, 0);
 			screen_write_preview(ctx,
@@ -949,8 +949,8 @@ window_tree_draw(void *modedata, void *itemdata, struct screen_write_ctx *ctx,
 		break;
 	case WINDOW_TREE_PANE:
 		if (!data->hide_preview_this_pane || wp != data->wp) {
-			struct screen *snap = pane_actor_capture_snapshot(wp,
-			    0);
+			struct screen *snap = pane_actor_capture_viewport_fast(
+			    wp);
 
 			screen_write_preview(ctx,
 			    snap != NULL ? snap : &wp->base, sx, sy);

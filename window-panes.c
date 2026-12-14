@@ -139,7 +139,7 @@ window_panes_set_preview(struct window_panes_modedata *data)
 	u_int			 sx, sy;
 
 	if (wp->screen == &wp->base)
-		snap = pane_actor_capture_snapshot(wp, 0);
+		snap = pane_actor_capture_viewport_fast(wp);
 	src = snap != NULL ? snap : wp->screen;
 	sx = screen_size_x(src);
 	sy = screen_size_y(src);
@@ -855,7 +855,7 @@ window_panes_draw_pane(struct window_panes_modedata *data,
 		    sy <= screen_size_y(data->preview))
 			s = data->preview;
 		else if (s == &wp->base) {
-			snap = pane_actor_capture_snapshot(wp, 0);
+			snap = pane_actor_capture_viewport_fast(wp);
 			if (snap != NULL)
 				s = snap;
 		}

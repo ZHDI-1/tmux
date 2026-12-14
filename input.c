@@ -2750,16 +2750,34 @@ static void
 input_actor_alternate_off(struct input_ctx *ictx, struct grid_cell *gc,
     int cursor)
 {
-	int		wait_layout;
-	uint32_t	flags;
+	struct screen	*s = ictx->ctx.s;
+	u_int		 target_sx, target_sy;
+	int		 wait_layout, defer_reflow = 0;
+	uint32_t	 flags;
 
 	if (!ictx->actor_cfg.alternate_screen)
 		return;
 	screen_write_collect_end(&ictx->ctx);
-	if (!screen_alternate_off(ictx->ctx.s, gc, cursor))
-		return;
-	grid_dirty_mark_full(ictx->ctx.s->grid);
 	wait_layout = (ictx->actor_cfg.pane_scrollbars_reserve != 0);
+	target_sx = screen_size_x(s);
+	target_sy = screen_size_y(s);
+	if (pane_worker_is_vis && !wait_layout && SCREEN_IS_ALTERNATE(s) &&
+	    s->saved_grid != NULL && s->saved_grid->sx != target_sx &&
+	    s->grid != NULL && s->grid->hsize >= 4096)
+		defer_reflow = 1;
+	if (!screen_alternate_off_ex(s, gc, cursor, !defer_reflow))
+		return;
+	grid_dirty_mark_full(s->grid);
+	if (defer_reflow &&
+	    pane_actor_defer_alt_reflow(ictx->actor, target_sx, target_sy)) {
+		pane_actor_note_alt_transition(ictx->actor, 0, 0);
+		input_emit_se(ictx, SE_ALT_LAYOUT, 0, 0, pane_worker_time,
+		    NULL, 0);
+		ictx->actor_yield = 1;
+		return;
+	}
+	if (defer_reflow)
+		screen_resize(s, target_sx, target_sy, 1);
 	flags = (wait_layout ? SE_ALT_WAIT : 0);
 	pane_actor_note_alt_transition(ictx->actor, 0, wait_layout);
 	input_emit_se(ictx, SE_ALT_LAYOUT, flags, 0, pane_worker_time, NULL, 0);

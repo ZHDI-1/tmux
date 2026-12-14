@@ -34,10 +34,14 @@
 #include "pane-actor.h"
 #include "pane-poller.h"
 #include "pane-runtime.h"
+#ifdef ENABLE_IMAGES
+#include "tmux-image.h"
+#endif
 
 /* Global exported TLS & runtime state (shared with grid/xpool/log/hyperlinks). */
 int			 grid_memory_enabled;
 __thread int		 pane_worker_thread;
+__thread int		 pane_worker_is_vis;
 __thread time_t		 pane_worker_time;
 
 static void
@@ -151,6 +155,13 @@ struct pane_retired_grid {
 	struct grid			*grid;
 	struct pane_retired_grid	*next;
 };
+
+#ifdef ENABLE_IMAGES
+struct pane_sixel_job {
+	struct image			*im;
+	struct pane_sixel_job		*next;
+};
+#endif
 
 struct pane_actor_pub_meta {
 	u_int		hsize;
@@ -355,6 +366,9 @@ struct pane_actor_pool {
 	struct pane_search_job	*search_head, *search_tail;
 	u_int			 search_streak; /* reflow_mutex: search fairness guard */
 	struct pane_capture_job	*capture_head, *capture_tail; /* reflow_mutex */
+#ifdef ENABLE_IMAGES
+	struct pane_sixel_job	*sixel_head, *sixel_tail; /* reflow_mutex */
+#endif
 	struct pane_retired_grid *global_retired_grids;
 	u_int			 reflow_running;
 	u_int			 reflow_pending; /* atomic */
@@ -616,6 +630,66 @@ pane_actor_note_alt_transition(struct pane_actor *actor, int enter,
 		__atomic_store_n(&actor->alt_layout_waiting, 1,
 		    __ATOMIC_RELEASE);
 }
+
+/*
+ * Defer a heavy (>= 4096-row) alt-screen exit width reflow from a Visible-pool
+ * worker to the Background-pool P4 live-reflow path so sibling visible panes
+ * are never stalled behind a multi-ten-millisecond grid_reflow().
+ */
+int
+pane_actor_defer_alt_reflow(struct pane_actor *actor, u_int sx, u_int sy)
+{
+	if (actor == NULL || !pool.started ||
+	    __atomic_load_n(&pool.stopping, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&pool.bg_live, __ATOMIC_ACQUIRE) == 0)
+		return (0);
+
+	pthread_mutex_lock(&actor->ctrl_mutex);
+	if (!__atomic_load_n(&actor->live_resize_pending, __ATOMIC_ACQUIRE)) {
+		actor->resize_target_sx = sx;
+		actor->resize_target_sy = sy;
+		actor->resize_gen++;
+		__atomic_store_n(&actor->cancel_resize, 0, __ATOMIC_RELEASE);
+		__atomic_store_n(&actor->live_resize_pending, 1,
+		    __ATOMIC_RELEASE);
+		__atomic_store_n(&actor->resize_read_held, 1, __ATOMIC_RELEASE);
+	}
+	pthread_mutex_unlock(&actor->ctrl_mutex);
+	return (1);
+}
+
+#ifdef ENABLE_IMAGES
+/*
+ * Offload large Sixel wire pre-encoding from a Visible-pool worker onto the
+ * Background-pool P4 queue (lowest P4 priority) to protect V-pool QoS.
+ */
+int
+pane_actor_submit_sixel_preencode(struct image *im)
+{
+	struct pane_sixel_job	*job;
+
+	if (im == NULL || !pool.started ||
+	    __atomic_load_n(&pool.stopping, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&pool.bg_live, __ATOMIC_ACQUIRE) == 0)
+		return (0);
+
+	image_ref(im);
+	job = xcalloc(1, sizeof *job);
+	job->im = im;
+
+	pthread_mutex_lock(&pool.reflow_mutex);
+	if (pool.sixel_tail != NULL)
+		pool.sixel_tail->next = job;
+	else
+		pool.sixel_head = job;
+	pool.sixel_tail = job;
+	__atomic_add_fetch(&pool.reflow_pending, 1, __ATOMIC_RELEASE);
+	__atomic_add_fetch(&pool.urgent_epoch, 1, __ATOMIC_ACQ_REL);
+	pthread_mutex_unlock(&pool.reflow_mutex);
+	pane_actor_wake_any_bg();
+	return (1);
+}
+#endif
 
 static void
 pane_actor_update_deadline(struct pane_actor *actor)
@@ -1786,11 +1860,12 @@ pane_actor_run_quantum(struct pane_actor *actor, int is_vis_worker)
 		pane_actor_notify_main(actor);
 	}
 
-	if (hit_alt_wait) {
+	if (hit_alt_wait ||
+	    __atomic_load_n(&actor->live_resize_pending, __ATOMIC_ACQUIRE)) {
 		/*
-		 * pane-scrollbars=on alt-screen layout sync pending: wait for
-		 * Main to resize/adjust scrollbar width before publishing the
-		 * post-alt viewport frame.
+		 * pane-scrollbars=on alt-screen layout sync or deferred
+		 * M-pool width reflow pending: wait for resize/reflow before
+		 * publishing the post-alt viewport frame.
 		 */
 		pane_actor_notify_main(actor);
 	} else if (tier <= PANE_QOS_VISIBLE &&
@@ -2404,6 +2479,7 @@ pane_vis_worker_main(void *arg)
 	char			 name[16];
 
 	pane_worker_thread = 1;
+	pane_worker_is_vis = 1;
 	snprintf(name, sizeof name, "tmux-v%u", vw->id);
 	io256_set_thread_name(name);
 
@@ -2637,6 +2713,9 @@ pane_bg_worker_main(void *arg)
 		if (__atomic_load_n(&pool.reflow_pending, __ATOMIC_ACQUIRE) != 0) {
 			struct pane_retired_grid *rg = NULL;
 			struct pane_actor *vp_actor = NULL;
+#ifdef ENABLE_IMAGES
+			struct pane_sixel_job *sxjob = NULL;
+#endif
 			u_int max_reflow = live > 1 ? live - 1 : 1;
 
 			actor = NULL;
@@ -2729,6 +2808,17 @@ pane_bg_worker_main(void *arg)
 					pool.reflow_running++;
 					__atomic_sub_fetch(&pool.reflow_pending,
 					    1, __ATOMIC_ACQ_REL);
+#ifdef ENABLE_IMAGES
+				} else if (pool.sixel_head != NULL) {
+					sxjob = pool.sixel_head;
+					pool.sixel_head = sxjob->next;
+					if (pool.sixel_head == NULL)
+						pool.sixel_tail = NULL;
+					sxjob->next = NULL;
+					pool.reflow_running++;
+					__atomic_sub_fetch(&pool.reflow_pending,
+					    1, __ATOMIC_ACQ_REL);
+#endif
 				}
 			} else if (pool.reflow_head != NULL) {
 				/*
@@ -2903,6 +2993,25 @@ pane_bg_worker_main(void *arg)
 				}
 				continue;
 			}
+#ifdef ENABLE_IMAGES
+			if (sxjob != NULL) {
+				__atomic_store_n(&bw->busy, 1, __ATOMIC_RELAXED);
+				sixel_preencode(sxjob->im);
+				image_free(sxjob->im);
+				free(sxjob);
+				__atomic_store_n(&bw->busy, 0, __ATOMIC_RELAXED);
+				pthread_mutex_lock(&pool.reflow_mutex);
+				pool.reflow_running--;
+				pthread_mutex_unlock(&pool.reflow_mutex);
+				if (__atomic_load_n(&pool.reflow_pending,
+				    __ATOMIC_ACQUIRE) != 0) {
+					__atomic_add_fetch(&pool.urgent_epoch,
+					    1, __ATOMIC_ACQ_REL);
+					pane_actor_wake_any_bg();
+				}
+				continue;
+			}
+#endif
 		}
 
 		/* 5. Drain TLS rows/xpool before sleeping. */
@@ -4688,6 +4797,38 @@ pane_actor_capture_snapshot(struct window_pane *wp, int need_history)
 	return (pane_actor_sync_internal(wp, need_history, 1));
 }
 
+/*
+ * Fast viewport-only snapshot for read-only UI/format callers (format.c,
+ * choose-tree, window-panes, window-client) that only inspect viewport cells,
+ * cursor position, and hyperlinks. When a VISIBLE pane is idle with no pending
+ * frame, resize, park state, or MODE_SYNC update, wp->base already holds the
+ * exact latest viewport mirror, so return NULL to read wp->base directly with
+ * zero cross-thread PAUSE_CMD round-trip or grid allocation.
+ */
+struct screen *
+pane_actor_capture_viewport_fast(struct window_pane *wp)
+{
+	struct pane_actor	*actor = wp != NULL ? wp->actor : NULL;
+
+	if (actor == NULL)
+		return (NULL);
+	if (__atomic_load_n(&actor->qos_tier, __ATOMIC_ACQUIRE) <=
+	    PANE_QOS_VISIBLE &&
+	    __atomic_load_n(&actor->state, __ATOMIC_ACQUIRE) == PA_IDLE &&
+	    __atomic_load_n(&actor->pending_frame, __ATOMIC_ACQUIRE) == NULL &&
+	    !__atomic_load_n(&actor->live_resize_pending, __ATOMIC_ACQUIRE) &&
+	    !__atomic_load_n(&actor->alt_layout_waiting, __ATOMIC_ACQUIRE) &&
+	    !__atomic_load_n(&actor->se_parked, __ATOMIC_ACQUIRE) &&
+	    !__atomic_load_n(&actor->pty_resize_waiting, __ATOMIC_ACQUIRE) &&
+	    !__atomic_load_n(&actor->has_unread, __ATOMIC_ACQUIRE) &&
+	    !(__atomic_load_n(&actor->pub_meta.mode, __ATOMIC_ACQUIRE) &
+	    MODE_SYNC) &&
+	    wp->base.grid != NULL &&
+	    wp->base.grid->sx == wp->sx && wp->base.grid->sy == wp->sy)
+		return (NULL);
+	return (pane_actor_sync_internal(wp, 0, 1));
+}
+
 void
 pane_actor_snapshot_free(struct screen *snap)
 {
@@ -6324,6 +6465,18 @@ pane_actor_quiesce_pool(int for_exit)
 	}
 	pool.capture_complete_tail = NULL;
 	pool.capture_active = 0;
+#ifdef ENABLE_IMAGES
+	{
+		struct pane_sixel_job *sx;
+
+		while ((sx = pool.sixel_head) != NULL) {
+			pool.sixel_head = sx->next;
+			image_free(sx->im);
+			free(sx);
+		}
+		pool.sixel_tail = NULL;
+	}
+#endif
 	while ((rg = pool.global_retired_grids) != NULL) {
 		pool.global_retired_grids = rg->next;
 		grid_destroy(rg->grid);

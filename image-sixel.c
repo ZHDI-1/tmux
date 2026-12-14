@@ -1427,6 +1427,10 @@ sixel_preencode(struct image *im)
 		return;
 
 	ig = image_get_geometry(im);
+	if (pane_worker_is_vis &&
+	    (uint64_t)ig->src_w * ig->src_h >= 65536 &&
+	    pane_actor_submit_sixel_preencode(im))
+		return;
 	si = sixel_make_image(im, 0, 0, ig->sx, ig->sy, cw, ch);
 	if (si == NULL)
 		return;

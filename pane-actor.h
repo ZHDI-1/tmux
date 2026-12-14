@@ -183,6 +183,7 @@ struct pane_actor_config {
 
 /* Thread-local worker identity & cached wall clock (shared with grid/xpool/log). */
 extern __thread int	pane_worker_thread;
+extern __thread int	pane_worker_is_vis;
 extern __thread time_t	pane_worker_time;
 extern int		grid_memory_enabled;
 
@@ -198,6 +199,7 @@ int	 pane_actor_finished(struct window_pane *);
 
 /* Read-only snapshots & in-place actor commands (Main thread only). */
 struct screen *pane_actor_capture_snapshot(struct window_pane *, int);
+struct screen *pane_actor_capture_viewport_fast(struct window_pane *);
 struct screen *pane_actor_capture_alt_snapshot(struct window_pane *, int *);
 void	 pane_actor_snapshot_free(struct screen *);
 void	 pane_actor_retire_grid(struct grid *);
@@ -265,7 +267,10 @@ void	 pane_actor_get_config(struct pane_actor *, struct pane_actor_config *);
 void	 pane_actor_note_sync_mode(struct pane_actor *, int);
 void	 pane_actor_mark_full_redraw(struct pane_actor *);
 void	 pane_actor_note_alt_transition(struct pane_actor *, int, int);
+int	 pane_actor_defer_alt_reflow(struct pane_actor *, u_int, u_int);
 #ifdef ENABLE_IMAGES
+struct image;
+int	 pane_actor_submit_sixel_preencode(struct image *);
 void	 pane_actor_notify_image_evict(void);
 void	 pane_actor_poll_image_evict(void);
 void	 input_prune_evicted_images(struct input_ctx *);

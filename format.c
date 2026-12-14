@@ -1365,7 +1365,7 @@ format_cb_cursor_character(struct format_tree *ft)
 
 	if (wp == NULL)
 		return (NULL);
-	snap = pane_actor_capture_snapshot(wp, 0);
+	snap = pane_actor_capture_viewport_fast(wp);
 	s = snap != NULL ? snap : &wp->base;
 
 	grid_view_get_cell(s->grid, s->cx, s->cy, &gc);
@@ -1414,7 +1414,7 @@ format_cb_mouse_word(struct format_tree *ft)
 		return (NULL);
 	}
 	{
-		struct screen *snap = pane_actor_capture_snapshot(wp, 0);
+		struct screen *snap = pane_actor_capture_viewport_fast(wp);
 		struct screen *s = snap != NULL ? snap : &wp->base;
 		char *value = NULL;
 
@@ -1448,7 +1448,7 @@ format_cb_mouse_hyperlink(struct format_tree *ft)
 		return (NULL);
 	}
 	{
-		struct screen *snap = pane_actor_capture_snapshot(wp, 0);
+		struct screen *snap = pane_actor_capture_viewport_fast(wp);
 		struct screen *s = snap != NULL ? snap : &wp->base;
 		char *value = NULL;
 
@@ -1482,7 +1482,7 @@ format_cb_mouse_line(struct format_tree *ft)
 		return (NULL);
 	}
 	{
-		struct screen *snap = pane_actor_capture_snapshot(wp, 0);
+		struct screen *snap = pane_actor_capture_viewport_fast(wp);
 		struct screen *s = snap != NULL ? snap : &wp->base;
 		char *value = NULL;
 

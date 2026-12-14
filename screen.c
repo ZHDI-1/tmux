@@ -711,7 +711,8 @@ screen_alternate_on(struct screen *s, struct grid_cell *gc, int cursor)
 
 /* Exit alternate screen mode and restore the copied grid. */
 int
-screen_alternate_off(struct screen *s, struct grid_cell *gc, int cursor)
+screen_alternate_off_ex(struct screen *s, struct grid_cell *gc, int cursor,
+    int do_final_resize)
 {
 	u_int		 sx = screen_size_x(s), sy = screen_size_y(s);
 	/*
@@ -756,7 +757,8 @@ screen_alternate_off(struct screen *s, struct grid_cell *gc, int cursor)
 	 */
 	if (s->saved_flags & GRID_HISTORY)
 		s->grid->flags |= GRID_HISTORY;
-	screen_resize(s, sx, sy, 1);
+	if (do_final_resize)
+		screen_resize(s, sx, sy, 1);
 
 	grid_destroy(s->saved_grid);
 	s->saved_grid = NULL;
@@ -767,6 +769,12 @@ screen_alternate_off(struct screen *s, struct grid_cell *gc, int cursor)
 		s->cy = screen_size_y(s) - 1;
 
 	return 1;
+}
+
+int
+screen_alternate_off(struct screen *s, struct grid_cell *gc, int cursor)
+{
+	return (screen_alternate_off_ex(s, gc, cursor, 1));
 }
 
 /* Get mode as a string. */
