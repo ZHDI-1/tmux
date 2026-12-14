@@ -81,7 +81,7 @@ cmd_new_session_exec(struct cmd *self, struct cmdq_item *item)
 	const char		*errstr, *template, *group, *tmp;
 	char			*cause, *cwd = NULL, *cp, *ename;
 	char			*wname = NULL, *sname = NULL, *prefix = NULL;
-	int			 detached, already_attached, is_control = 0;
+	int			 detached, already_attached;
 	u_int			 sx, sy, dsx, dsy, idx;
 	u_int			 count = args_count(args);
 	struct spawn_context	 sc = { 0 };
@@ -170,8 +170,6 @@ cmd_new_session_exec(struct cmd *self, struct cmdq_item *item)
 	detached = args_has(args, 'd');
 	if (c == NULL)
 		detached = 1;
-	else if (c->flags & CLIENT_CONTROL)
-		is_control = 1;
 
 	/* Is this client already attached? */
 	already_attached = 0;
@@ -195,8 +193,7 @@ cmd_new_session_exec(struct cmd *self, struct cmdq_item *item)
 	 */
 	if (!detached &&
 	    !already_attached &&
-	    c->fd != -1 &&
-	    (~c->flags & CLIENT_CONTROL)) {
+	    c->fd != -1) {
 		if (server_client_check_nested(cmdq_get_client(item))) {
 			cmdq_error(item, "sessions should be nested with care, "
 			    "unset $TMUX to force");
@@ -252,7 +249,7 @@ cmd_new_session_exec(struct cmd *self, struct cmdq_item *item)
 		dsy = 24;
 
 	/* Find new session size. */
-	if (!detached && !is_control) {
+	if (!detached) {
 		sx = c->tty.sx;
 		sy = c->tty.sy;
 		if (sy > 0 && options_get_number(global_s_options, "status"))
@@ -344,10 +341,9 @@ cmd_new_session_exec(struct cmd *self, struct cmdq_item *item)
 	if (!detached) {
 		if (args_has(args, 'f'))
 			server_client_set_flags(c, args_get(args, 'f'));
-		if (!already_attached) {
-			if (~c->flags & CLIENT_CONTROL)
-				proc_send(c->peer, MSG_READY, -1, NULL, 0);
-		} else if (c->session != NULL)
+		if (!already_attached)
+			proc_send(c->peer, MSG_READY, -1, NULL, 0);
+		else if (c->session != NULL)
 			c->last_session = c->session;
 		server_client_set_session(c, s);
 		if (~cmdq_get_flags(item) & CMDQ_STATE_REPEAT)

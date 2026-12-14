@@ -50,7 +50,6 @@ struct cmdq_item;
 struct cmdq_list;
 struct cmdq_state;
 struct cmds;
-struct control_state;
 struct environ;
 struct event_payload;
 struct event_payload_item;
@@ -1053,6 +1052,35 @@ struct grid_row_cursor {
 	struct grid_line override;
 };
 
+struct grid_dirty_span {
+	u_int			 x0;
+	u_int			 x1;
+};
+
+#define GRID_DIRTY_MAX_ROWS 64U
+#define GRID_DIRTY_ROW_LIMIT(sy) \
+	((sy) / 2 < 16U ? 16U : \
+	((sy) / 2 > GRID_DIRTY_MAX_ROWS ? GRID_DIRTY_MAX_ROWS : (sy) / 2))
+
+struct grid_dirty {
+	u_int			 sx;
+	u_int			 sy;
+	u_int			 dirty_count;
+	int			 scrolled;
+	u_int			 scroll_rupper;
+	u_int			 scroll_rlower;
+	u_int			 scroll_bg;
+	int			 full;
+	int			 images_dirty;
+	struct grid_dirty_span	*rows;
+};
+
+struct pane_dirty_row {
+	u_int			 y;
+	u_int			 x0;
+	u_int			 x1;
+};
+
 /* Entire grid of cells. */
 struct grid {
 	int			 flags;
@@ -1080,22 +1108,15 @@ struct grid {
 	uint64_t		 row_tail_block;
 	int			 row_clear_wrap;
 	int			 row_private_tree;
+	uint64_t		 hist_cellsize;
+	uint64_t		 hist_extdalloc;
 	struct grid_line	 spare; /* arrays from one discarded line */
 	struct sized_text_store	*sized_text;
 #ifdef ENABLE_IMAGES
 	struct image_store	*images;
 #endif
+	struct grid_dirty	*dirty;
 };
-
-static inline int
-grid_worker_eligible(const struct grid *gd)
-{
-#ifdef ENABLE_IMAGES
-	return (gd->images == NULL);
-#else
-	return (1);
-#endif
-}
 
 /* Opt-in allocator and radix accounting for isolated measurements. */
 extern int grid_memory_enabled;
@@ -1425,11 +1446,6 @@ struct input_request_clipboard_data {
 /* Request sent to client on behalf of pane. */
 TAILQ_HEAD(input_requests, input_request);
 
-/* Offsets into pane buffer. */
-struct window_pane_offset {
-	size_t	used;
-};
-
 /* Queued pane resize. */
 struct window_pane_resize {
 	u_int				sx;
@@ -1486,7 +1502,6 @@ struct window_pane {
 
 	int		 flags;
 #define PANE_REDRAW 0x1
-#define PANE_DROP 0x2
 #define PANE_FOCUSED 0x4
 #define PANE_VISITED 0x8
 #define PANE_ZOOMED 0x10
@@ -1548,10 +1563,6 @@ struct window_pane {
 	int		 fd;
 	struct bufferevent *event;
 	struct pane_actor *actor;
-	struct evbuffer *input; /* Pane output retained for all consumers. */
-
-	struct window_pane_offset offset;
-	size_t		 base_offset;
 
 	struct window_pane_resizes resize_queue;
 	struct event	 resize_timer;
@@ -1575,7 +1586,9 @@ struct window_pane {
 	int		 pipe_fd;
 	pid_t		 pipe_pid;
 	struct bufferevent *pipe_event;
-	struct window_pane_offset pipe_offset;
+	int		 pipe_in;
+	int		 pipe_out;
+	uint32_t	 pipe_gen;
 
 	struct screen	*screen;
 	struct screen	 base;
@@ -1599,9 +1612,6 @@ struct window_pane {
 	int		 active_border_gc_set;
 	struct grid_cell active_border_gc;
 	u_int		 active_border_dim;
-
-	int		 control_bg;
-	int		 control_fg;
 
 	struct style	 scrollbar_style;
 
@@ -1830,6 +1840,7 @@ struct session {
 	struct options	*options;
 
 #define SESSION_ALERTED 0x1
+#define SESSION_DESTROYED 0x2
 	int		 flags;
 
 	u_int		 attached;
@@ -2285,7 +2296,6 @@ struct cmd_parse_input {
 
 /* Command queue state flags. */
 #define CMDQ_STATE_REPEAT 0x1
-#define CMDQ_STATE_CONTROL 0x2
 #define CMDQ_STATE_NOHOOKS 0x4
 
 /* Command queue callback. */
@@ -2465,9 +2475,6 @@ struct client {
 	const char		*user;
 	struct cmdq_list	*queue;
 
-	struct control_state	*control_state;
-	u_int			 pause_age;
-
 	pid_t			 pid;
 	int			 fd;
 	int			 out_fd;
@@ -2533,8 +2540,7 @@ struct client {
 #define CLIENT_REDRAWBORDERS 0x400
 #define CLIENT_READONLY 0x800
 #define CLIENT_NOSTARTSERVER 0x1000
-#define CLIENT_CONTROL 0x2000
-#define CLIENT_CONTROLCONTROL 0x4000
+/* 0x2000, 0x4000 unused (former CLIENT_CONTROL / CLIENT_CONTROLCONTROL) */
 #define CLIENT_FOCUSED 0x8000
 #define CLIENT_UTF8 0x10000
 #define CLIENT_IGNORESIZE 0x20000
@@ -2545,22 +2551,18 @@ struct client {
 #define CLIENT_SIZECHANGED 0x400000
 #define CLIENT_STATUSOFF 0x800000
 #define CLIENT_REDRAWSTATUSALWAYS 0x1000000
-/* 0x2000000 unused */
-#define CLIENT_CONTROL_NOOUTPUT 0x4000000
+/* 0x2000000, 0x4000000 unused */
 #define CLIENT_DEFAULTSOCKET 0x8000000
 #define CLIENT_STARTSERVER 0x10000000
 #define CLIENT_REDRAWMENU 0x20000000
 #define CLIENT_NOFORK 0x40000000
 #define CLIENT_REDRAWSCROLLBARS 0x80000000ULL
-#define CLIENT_CONTROL_PAUSEAFTER 0x100000000ULL
-#define CLIENT_CONTROL_WAITEXIT 0x200000000ULL
-#define CLIENT_WINDOWSIZECHANGED 0x400000000ULL
-#define CLIENT_CONTROL_NEWLAYOUTS 0x800000000ULL
+/* 0x100000000ULL..0x800000000ULL unused (former control-mode client flags) */
 #define CLIENT_BRACKETPASTING 0x1000000000ULL
 #define CLIENT_ASSUMEPASTING 0x2000000000ULL
 #define CLIENT_WRITE_ACK 0x4000000000ULL
 #define CLIENT_NO_DETACH_ON_DESTROY 0x8000000000ULL
-#define CLIENT_CONTROL_DISCARD 0x10000000000ULL
+/* 0x10000000000ULL unused */
 #define CLIENT_SIDESTATUSOFF 0x20000000000ULL
 #define CLIENT_CAP_RESTART_REATTACH 0x1000000000000000ULL
 #define CLIENT_ALLREDRAWFLAGS		\
@@ -3143,17 +3145,11 @@ typedef void (*job_update_cb) (struct job *);
 typedef void (*job_complete_cb) (struct job *);
 typedef void (*job_free_cb) (void *);
 #define JOB_NOWAIT 0x1
-#define JOB_KEEPWRITE 0x2
-#define JOB_PTY 0x4
-#define JOB_DEFAULTSHELL 0x8
 #define JOB_SHOWSTDERR 0x10
 #define JOB_TRANSIENT 0x20
-struct job	*job_run(const char *, int, char **, struct environ *,
-		     struct session *, const char *, job_update_cb,
-		     job_complete_cb, job_free_cb, void *, int, int, int);
+struct job	*job_run(const char *, struct session *, const char *,
+		     job_update_cb, job_complete_cb, job_free_cb, void *, int);
 void		 job_free(struct job *);
-int		 job_transfer(struct job *, pid_t *, char *, size_t);
-void		 job_resize(struct job *, u_int, u_int);
 void		 job_check_died(pid_t, int);
 int		 job_get_status(struct job *);
 void		*job_get_data(struct job *);
@@ -3488,7 +3484,6 @@ int		 cmdq_coalesce_resize_pane(struct cmdq_item *,
 u_int		 cmdq_next(struct client *);
 struct cmdq_item *cmdq_running(struct client *);
 void		 cmdq_add_flags(struct cmdq_item *, int);
-void		 cmdq_guard(struct cmdq_item *, const char *, int);
 void printflike(2, 3) cmdq_print(struct cmdq_item *, const char *, ...);
 void 		 cmdq_print_data(struct cmdq_item *, struct evbuffer *);
 void printflike(2, 3) cmdq_error(struct cmdq_item *, const char *, ...);
@@ -3588,7 +3583,6 @@ int	 server_create_socket(uint64_t, char **);
 extern struct clients dead_clients;
 u_int	 server_client_how_many(void);
 void	 server_client_ensure_ranges(struct visible_ranges *, u_int);
-int	 server_client_ranges_is_empty(struct visible_ranges *);
 void	 server_client_set_key_table(struct client *, const char *);
 const char *server_client_get_key_table(struct client *);
 int	 server_client_check_nested(struct client *);
@@ -3714,10 +3708,7 @@ struct input_ctx *input_init(struct window_pane *, struct colour_palette *);
 void	 input_free(struct input_ctx *);
 void	 input_reset(struct input_ctx *, int);
 struct evbuffer *input_pending(struct input_ctx *);
-void	 input_parse_pane(struct window_pane *);
 void	 input_parse_buffer(struct window_pane *, const u_char *, size_t);
-void	 input_parse_buffers(struct window_pane *, const u_char *, size_t,
-	     const u_char *, size_t);
 void	 input_parse_screen(struct input_ctx *, struct screen *,
 	     screen_write_init_ctx_cb, void *, const u_char *, size_t);
 void	 input_reply(struct input_ctx *, int, const char *,
@@ -3797,8 +3788,10 @@ int	 grid_cells_equal(const struct grid_cell *, const struct grid_cell *);
 int	 grid_cells_look_equal(const struct grid_cell *,
 	     const struct grid_cell *);
 struct grid *grid_create(u_int, u_int, u_int);
+void	 grid_byte_stats(const struct grid *, u_int *, uint64_t *, uint64_t *);
 void	 grid_destroy(struct grid *);
 void	 grid_free_lines(struct grid *, u_int, u_int);
+void	 grid_release_viewport_lines(struct grid *, u_int, u_int);
 int	 grid_compare(struct grid *, struct grid *);
 const char *grid_line_flags_string(int);
 const char *grid_cell_flags_string(int);
@@ -3840,8 +3833,9 @@ void	 grid_rows_pop(struct grid *, u_int);
 void	 grid_rows_share(struct grid *, struct grid *);
 void	 grid_clear_wrapped(struct grid *, u_int);
 void	 grid_rows_release(struct grid *);
+void	 grid_share_line(struct grid_line *, struct grid_line *);
+void	 grid_share_viewport(struct grid_line *, struct grid_line *, u_int);
 int	 grid_rows_reclaim(u_int);
-void	 grid_rows_reclaim_scrolled(u_int);
 void	 grid_scroll_history_resize(struct grid *);
 void	 grid_resize_viewport(struct grid *, u_int, u_int);
 void	 grid_clear(struct grid *, u_int, u_int, u_int, u_int, u_int);
@@ -3862,6 +3856,14 @@ void	 grid_unwrap_position(struct grid *, u_int *, u_int *, u_int, u_int);
 u_int	 grid_line_length(struct grid *, u_int);
 u_int	 grid_line_limit(struct grid *, u_int);
 int	 grid_in_set(struct grid *, u_int, u_int, const char *);
+void	 grid_dirty_enable(struct grid *);
+void	 grid_dirty_free(struct grid *);
+void	 grid_dirty_reset(struct grid *);
+void	 grid_dirty_mark(struct grid *, u_int, u_int, u_int, u_int);
+void	 grid_dirty_mark_vp(struct grid *, u_int, u_int, u_int);
+void	 grid_dirty_mark_full(struct grid *);
+void	 grid_dirty_mark_images(struct grid *);
+void	 grid_dirty_scroll(struct grid *, u_int, u_int, int, u_int);
 
 /* grid-reader.c */
 void	 grid_reader_start(struct grid_reader *, struct grid *, u_int, u_int);
@@ -3910,7 +3912,6 @@ char	*grid_view_string_cells(struct grid *, u_int, u_int, u_int);
 /* screen-write.c */
 void	 screen_write_make_list(struct screen *);
 void	 screen_write_free_list(struct screen *);
-void	 screen_write_worker_cleanup(void);
 void	 screen_write_start_pane(struct screen_write_ctx *,
 	     struct window_pane *, struct screen *);
 void	 screen_write_start(struct screen_write_ctx *, struct screen *);
@@ -3920,6 +3921,7 @@ void	 screen_write_start_callback(struct screen_write_ctx *, struct screen *,
 void	 screen_write_stop(struct screen_write_ctx *);
 void	 screen_write_flush(struct screen_write_ctx *);
 void	 screen_write_reset(struct screen_write_ctx *);
+void	 screen_write_reset_ex(struct screen_write_ctx *, int);
 size_t printflike(1, 2) screen_write_strlen(const char *, ...);
 int printflike(7, 8) screen_write_text(struct screen_write_ctx *, u_int, u_int,
 	     u_int, int, const struct grid_cell *, const char *, ...);
@@ -3953,6 +3955,9 @@ void	 screen_write_stop_sync(struct window_pane *);
 void	 screen_write_end_sync(struct screen_write_ctx *);
 void	 screen_write_sync_clear_dirty(struct window_pane *);
 void	 screen_write_sync_mark_all_dirty(struct window_pane *);
+void	 screen_write_redraw_pane_ranges(struct window_pane *, int, u_int,
+	     u_int, u_int, const struct pane_dirty_row *, u_int, int);
+void	 screen_write_schedule_offset(struct window_pane *);
 void	 screen_write_cursorup(struct screen_write_ctx *, u_int);
 void	 screen_write_cursordown(struct screen_write_ctx *, u_int);
 void	 screen_write_cursorright(struct screen_write_ctx *, u_int);
@@ -4042,6 +4047,7 @@ int	 screen_select_cell(struct screen *, struct grid_cell *,
 	     const struct grid_cell *);
 int	 screen_alternate_on(struct screen *, struct grid_cell *, int);
 int	 screen_alternate_off(struct screen *, struct grid_cell *, int);
+int	 screen_alternate_off_ex(struct screen *, struct grid_cell *, int, int);
 const char *screen_mode_to_string(int);
 const char *screen_print(struct screen *, int);
 
@@ -4073,12 +4079,9 @@ struct window	*window_find_by_id_str(const char *);
 struct window	*window_find_by_id(u_int);
 void		 window_update_activity(struct window *);
 struct window	*window_create(u_int, u_int, u_int, u_int);
-void		 window_pane_set_event(struct window_pane *);
-void		 window_pane_io_data(struct window_pane *, const u_char *, size_t,
-		     const u_char *, size_t);
+int		 window_pane_set_event(struct window_pane *);
+void		 window_pane_io_data(struct window_pane *, const u_char *, size_t);
 void		 window_pane_io_eof(struct window_pane *);
-int		 window_pane_io_direct(struct window_pane *);
-void		 window_pane_io_advance(struct window_pane *, size_t);
 
 void		 xpool_retain(void *);
 void		xpool_free_private(void *);
@@ -4132,6 +4135,7 @@ void		 window_destroy_panes(struct window *);
 struct window_pane *window_pane_find_by_id_str(const char *);
 struct window_pane *window_pane_find_by_id(u_int);
 int		 window_pane_destroy_ready(struct window_pane *);
+void		 window_pane_close_pipe(struct window_pane *);
 void		 window_pane_resize(struct window_pane *, u_int, u_int);
 void		 window_pane_clear_resizes(struct window_pane *,
 		     struct window_pane_resize *);
@@ -4182,10 +4186,6 @@ int		 winlink_shuffle_up(struct session *, struct winlink *, int);
 int		 window_pane_start_input(struct window_pane *,
 		     struct cmdq_item *, char **);
 void		 window_pane_cancel_input(struct window_pane *);
-void		*window_pane_get_new_data(struct window_pane *,
-		     struct window_pane_offset *, size_t *);
-void		 window_pane_update_used_data(struct window_pane *,
-		     struct window_pane_offset *, size_t);
 void		 window_pane_default_cursor(struct window_pane *);
 int		 window_pane_mode(struct window_pane *);
 int		 window_pane_show_scrollbar(struct window_pane *);
@@ -4199,8 +4199,6 @@ void		 window_pane_scrollbar_start_timer(struct window_pane *);
 void		 window_pane_scrollbar_redraw(struct window_pane *);
 int		 window_pane_get_bg(struct window_pane *);
 int		 window_pane_get_fg(struct window_pane *);
-int		 window_pane_get_fg_control_client(struct window_pane *);
-int		 window_pane_get_bg_control_client(struct window_pane *);
 int		 window_get_bg_client(struct window_pane *);
 enum client_theme window_pane_get_theme(struct window_pane *);
 void		 window_pane_send_theme_update(struct window_pane *);
@@ -4397,6 +4395,9 @@ int		 window_copy_get_current_offset(struct window_pane *, u_int *,
 		     u_int *);
 char		*window_copy_get_hyperlink(struct window_pane *, u_int, u_int);
 void		 window_copy_set_line_numbers(struct window_pane *, int);
+#ifdef ENABLE_IMAGES
+void		 window_copy_prune_evicted_images(struct window_mode_entry *);
+#endif
 
 /* window-customize.c */
 extern const struct window_mode window_customize_mode;
@@ -4418,36 +4419,6 @@ void	monitor_add(struct monitor_set *, const char *, enum monitor_type, int,
 void	monitor_remove(struct monitor_set *, const char *);
 u_int	monitor_get_fire_count(struct monitor_set *, const char *);
 time_t	monitor_get_fire_time(struct monitor_set *, const char *);
-
-/* control.c */
-void	control_discard(struct client *);
-void	control_discard_all(struct client *);
-void	control_start(struct client *);
-void	control_ready(struct client *);
-void	control_stop(struct client *);
-void	control_wait_exit(int);
-void	control_set_pane_on(struct client *, struct window_pane *);
-void	control_set_pane_off(struct client *, struct window_pane *);
-void	control_continue_pane(struct client *, struct window_pane *);
-void	control_pause_pane(struct client *, struct window_pane *);
-void	control_reset_pane(struct client *, struct window_pane *);
-void	control_set_window_size(struct client *, u_int, u_int, u_int);
-int	control_get_window_size(struct client *, u_int, u_int *, u_int *);
-void	control_clear_window_size(struct client *, u_int);
-struct window_pane_offset *control_pane_offset(struct client *,
-	   struct window_pane *, int *);
-void	control_reset_offsets(struct client *);
-void printflike(2, 3) control_write(struct client *, const char *, ...);
-void printflike(2, 3) control_notify_write(struct client *, const char *, ...);
-void	control_write_guard(struct client *, const char *, long, u_int, int);
-void	control_write_output(struct client *, struct window_pane *);
-int	control_all_done(struct client *);
-void	control_add_sub(struct client *, const char *, enum monitor_type, int,
-	    const char *);
-void	control_remove_sub(struct client *, const char *);
-
-/* control-notify.c */
-void	control_build_events(void);
 
 /* session.c */
 extern struct sessions sessions;
@@ -4635,6 +4606,8 @@ u_int	 		 hyperlinks_put(struct hyperlinks *, const char *,
 			     const char *);
 int			 hyperlinks_get(struct hyperlinks *, u_int,
 			     const char **, const char **, const char **);
+int			 hyperlinks_copy_str(struct hyperlinks *, u_int,
+			     char **, char **, char **);
 struct hyperlinks	*hyperlinks_init(void);
 struct hyperlinks	*hyperlinks_copy(struct hyperlinks *);
 void			 hyperlinks_reset(struct hyperlinks *);

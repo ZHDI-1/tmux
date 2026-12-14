@@ -1384,14 +1384,31 @@ options_push_changes(struct options *oo, const char *name)
 		}
 	}
 	if (strcmp(name, "cursor-colour") == 0 ||
-	    strcmp(name, "copy-mode-cursor-colour") == 0) {
-		RB_FOREACH(wp, window_pane_tree, &all_window_panes)
-			window_pane_default_cursor(wp);
+	    strcmp(name, "cursor-style") == 0) {
+		RB_FOREACH(wp, window_pane_tree, &all_window_panes) {
+			int in_copy = (window_pane_mode(wp) ==
+			    WINDOW_PANE_COPY_MODE ||
+			    window_pane_mode(wp) == WINDOW_PANE_VIEW_MODE);
+
+			if (in_copy) {
+				if (oo == global_w_options)
+					window_pane_default_cursor(wp);
+			} else if (oo == global_w_options ||
+			    oo == wp->window->options || oo == wp->options) {
+				window_pane_default_cursor(wp);
+			}
+		}
 	}
-	if (strcmp(name, "cursor-style") == 0 ||
+	if (strcmp(name, "copy-mode-cursor-colour") == 0 ||
 	    strcmp(name, "copy-mode-cursor-style") == 0) {
-		RB_FOREACH(wp, window_pane_tree, &all_window_panes)
-			window_pane_default_cursor(wp);
+		RB_FOREACH(wp, window_pane_tree, &all_window_panes) {
+			if (window_pane_mode(wp) != WINDOW_PANE_COPY_MODE &&
+			    window_pane_mode(wp) != WINDOW_PANE_VIEW_MODE)
+				continue;
+			if (oo == global_w_options ||
+			    oo == wp->window->options)
+				window_pane_default_cursor(wp);
+		}
 	}
 	if (strcmp(name, "fill-character") == 0) {
 		RB_FOREACH(w, windows, &windows)
@@ -1492,13 +1509,21 @@ options_push_changes(struct options *oo, const char *name)
 		    options_get_number(global_options, name) != 0);
 	if (strcmp(name, "input-buffer-size") == 0)
 		input_set_buffer_size(options_get_number(global_options, name));
+#ifdef ENABLE_IMAGES
+	if (strcmp(name, "image-size-limit") == 0 ||
+	    strcmp(name, "image-total-size-limit") == 0 ||
+	    strcmp(name, "image-total-count-limit") == 0)
+		image_refresh_limits();
+#endif
 	if (strcmp(name, "scroll-on-clear") == 0 ||
 	    strcmp(name, "extended-keys") == 0 ||
 	    strcmp(name, "set-clipboard") == 0 ||
 	    strcmp(name, "cursor-style") == 0 ||
 	    strcmp(name, "allow-set-title") == 0 ||
 	    strcmp(name, "allow-rename") == 0 ||
-	    strcmp(name, "allow-passthrough") == 0)
+	    strcmp(name, "allow-passthrough") == 0 ||
+	    strcmp(name, "alternate-screen") == 0 ||
+	    strcmp(name, "pane-scrollbars") == 0)
 		pane_actor_refresh_all_configs();
 	if (strcmp(name, "history-limit") == 0) {
 		RB_FOREACH(s, sessions, &sessions)

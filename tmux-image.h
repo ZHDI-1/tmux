@@ -104,10 +104,17 @@ struct image_rect {
 };
 
 /* image.c */
+void		 image_refresh_limits(void);
+size_t		 image_get_size_limit(void);
+size_t		 image_get_total_size_limit(void);
+u_int		 image_get_total_count_limit(void);
+uint64_t	 image_get_evict_epoch(void);
+int		 image_is_evicted(const struct image *);
+int		 image_exists(u_int);
+struct image	*image_find_ref(u_int);
 struct image	*image_create(enum image_type, struct image_geom *, u_char *);
 struct image	*image_create_with_parent(enum image_type, struct image *,
 		     struct image_geom *, size_t, u_char *);
-struct image	*image_find(u_int);
 u_int		 image_get_id(struct image *);
 u_int		 image_get_order_id(struct image *);
 void		 image_set_order_id(struct image *, u_int);
@@ -134,8 +141,6 @@ u_char		*image_raw_decode(const u_char *, size_t, size_t, u_int, u_int,
 		     u_int, int);
 
 /* image-grid.c */
-void		 image_grid_add(struct grid *, struct image *, u_int, u_int,
-		     u_int, u_int, u_int, u_int);
 void		 image_grid_overwrite(struct grid *, u_int, u_int, u_int,
 		     u_int);
 void		 image_grid_drop_lines(struct grid *, u_int, u_int);
@@ -145,7 +150,8 @@ void		 image_grid_reflow_line(struct grid *, u_int, u_int);
 void		 image_grid_reflow_finish(struct grid *);
 void		 image_grid_free_line(struct grid *, u_int);
 void		 image_grid_free(struct grid *);
-void		 image_grid_remove_all(struct image *);
+int		 image_grid_visible(struct grid *);
+int		 image_grid_prune_evicted(struct grid *);
 void		 image_grid_move_cells(struct grid *, u_int, u_int, u_int,
 		     u_int);
 struct image_saved *image_grid_save_lines(struct grid *, u_int, u_int, u_int,
@@ -166,6 +172,9 @@ void		 image_redraw_area(struct screen_write_ctx *, u_int, u_int,
 		     u_int, u_int);
 void		 image_redraw_all(struct screen_write_ctx *);
 void		 image_redraw_scroll(struct screen_write_ctx *);
+int		 image_grid_mark_scroll_check(struct grid *, u_int, u_int);
+void		 image_redraw_scroll_region(struct window_pane *, u_int, u_int);
+void		 image_grid_apply_scroll(struct grid *, u_int, u_int, int);
 void		 image_damage_screen(struct screen_write_ctx *, u_int, u_int,
 		     u_int, u_int);
 void		 image_write(struct screen_write_ctx *, struct image *, u_int,
@@ -176,8 +185,6 @@ int		 image_grid_get_at(struct grid *, u_int, u_int, struct image **,
 typedef const struct grid_cell *(*image_map_cb)(struct tty *, struct grid *,
 		     u_int, u_int, const struct grid_cell *, struct grid_cell *, int *);
 image_map_cb	 image_prepare_map(struct tty *, struct grid *, u_int);
-const struct grid_cell *image_map_cell(struct tty *, struct grid *, u_int,
-		     u_int, const struct grid_cell *, struct grid_cell *, int *);
 void		 image_draw_line(struct tty *, struct screen *, u_int, u_int,
 		     u_int, u_int, u_int);
 void		 image_redraw_start(struct tty *, u_int, u_int, u_int, u_int);
@@ -206,6 +213,8 @@ void		 sixel_draw_rect(struct tty *, struct image_rect *);
 void		 sixel_start_draw(struct tty *, u_int, u_int, u_int, u_int);
 void		 sixel_free_pending(struct tty *, int);
 void		 sixel_flush_pending(struct tty *);
+void		 sixel_set_client_cell(u_int, u_int);
+void		 sixel_preencode(struct image *);
 
 /* image-kitty.c */
 int		 kitty_select(struct tty *);
@@ -215,11 +224,12 @@ void		 kitty_redraw_start(struct tty *, u_int, u_int, u_int, u_int);
 void		 kitty_redraw_finish(struct tty *);
 void		 kitty_scroll(struct tty *, u_int, u_int, u_int, u_int, int);
 void		 kitty_free_output_state(struct tty *, int);
-void		 kitty_parse_input(struct input_ctx *, struct window_pane *,
-		     struct screen_write_ctx *, u_int, void **, const u_char *,
-		     size_t);
+void		 kitty_parse_input(struct input_ctx *,
+		     struct screen_write_ctx *, u_int, void **, u_int, u_int,
+		     const u_char *, size_t);
 void		 kitty_free_state(void *);
-void		 kitty_remove_image(struct image *);
+void		 kitty_prune_evicted(void *);
+int		 kitty_has_images(void *);
 
 #endif /* ENABLE_IMAGES */
 

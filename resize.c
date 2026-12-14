@@ -106,10 +106,6 @@ ignore_client_size(struct client *c)
 				return (1);
 		}
 	}
-	if ((c->flags & CLIENT_CONTROL) &&
-	    (~c->flags & CLIENT_SIZECHANGED) &&
-	    (~c->flags & CLIENT_WINDOWSIZECHANGED))
-		return (1);
 	return (0);
 }
 
@@ -193,12 +189,8 @@ clients_calculate_size(int type, int current, struct client *c,
 		}
 
 		/* Work out this client's size. */
-		if (w == NULL ||
-		    !control_get_window_size(loop, w->id, &cx, &cy) ||
-		    cx == 0 || cy == 0) {
-			cx = loop->tty.sx - status_side_size(loop);
-			cy = loop->tty.sy - status_line_size(loop);
-		}
+		cx = loop->tty.sx - status_side_size(loop);
+		cy = loop->tty.sy - status_line_size(loop);
 
 		/*
 		 * If it is larger or smaller than the best so far, update the
@@ -228,32 +220,6 @@ clients_calculate_size(int type, int current, struct client *c,
 		log_debug("%s: no calculated size", __func__);
 
 skip:
-	/*
-	 * Do not allow any size to be larger than the per-client window size
-	 * if one exists.
-	 */
-	if (w != NULL) {
-		TAILQ_FOREACH(loop, &clients, entry) {
-			if (loop != c && ignore_client_size(loop))
-				continue;
-			if (loop != c && skip_client(loop, type, current, s, w))
-				continue;
-
-			/* Look up per-window size if any. */
-			if (~loop->flags & CLIENT_WINDOWSIZECHANGED)
-				continue;
-			if (!control_get_window_size(loop, w->id, &cx, &cy))
-				continue;
-
-			/* Clamp the size. */
-			log_debug("%s: %s size for @%u is %ux%u", __func__,
-			    loop->name, w->id, cx, cy);
-			if (cx != 0 && *sx > cx)
-				*sx = cx;
-			if (cy != 0 && *sy > cy)
-				*sy = cy;
-		}
-	}
 	if (*sx != UINT_MAX && *sy != UINT_MAX)
 		log_debug("%s: calculated size %ux%u", __func__, *sx, *sy);
 	else
@@ -309,13 +275,6 @@ default_window_size(struct client *c, struct session *s, struct window *w,
 		    c->name);
 		goto done;
 	}
-
-	/*
-	 * Ignore the given client if it is a control client - the creating
-	 * client should only affect the size if it is not a control client.
-	 */
-	if (c != NULL && (c->flags & CLIENT_CONTROL))
-		c = NULL;
 
 	/*
 	 * Look for a client to base the size on. If none exists (or the type
@@ -474,7 +433,7 @@ recalculate_sizes_now(int now)
 			s->attached++;
 		if (s == NULL)
 			continue;
-		if (c->tty.sy <= s->statuslines || (c->flags & CLIENT_CONTROL))
+		if (c->tty.sy <= s->statuslines)
 			c->flags |= CLIENT_STATUSOFF;
 		else
 			c->flags &= ~CLIENT_STATUSOFF;

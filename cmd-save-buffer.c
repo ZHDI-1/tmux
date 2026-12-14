@@ -100,7 +100,7 @@ cmd_save_buffer_exec(struct cmd *self, struct cmdq_item *item)
 	if (cmd_get_entry(self) == &cmd_show_buffer_entry) {
 		if (c == NULL)
 			return (CMD_RETURN_NORMAL);
-		if (c->session != NULL || (c->flags & CLIENT_CONTROL)) {
+		if (c->session != NULL) {
 			evb = evbuffer_new();
 			if (evb == NULL)
 				fatalx("out of memory");

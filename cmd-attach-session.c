@@ -177,8 +177,7 @@ cmd_attach_session(struct cmdq_item *item, const char *tflag, int dflag,
 		server_client_set_session(c, s);
 		server_client_set_key_table(c, NULL);
 
-		if (~c->flags & CLIENT_CONTROL)
-			proc_send(c->peer, MSG_READY, -1, NULL, 0);
+		proc_send(c->peer, MSG_READY, -1, NULL, 0);
 		events_fire_client("client-attached", c);
 		c->flags |= CLIENT_ATTACHED;
 	}

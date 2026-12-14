@@ -758,13 +758,15 @@ window_pane_update_focus(struct window_pane *wp)
 		}
 		if (!focused && (wp->flags & PANE_FOCUSED)) {
 			log_debug("%s: %%%u focus out", __func__, wp->id);
-			if (pane_actor_base_mode(wp) & MODE_FOCUSON)
+			if (wp->event != NULL &&
+			    (pane_actor_base_mode(wp) & MODE_FOCUSON))
 				bufferevent_write(wp->event, "\033[O", 3);
 			events_fire_pane("pane-focus-out", wp);
 			wp->flags &= ~PANE_FOCUSED;
 		} else if (focused && (~wp->flags & PANE_FOCUSED)) {
 			log_debug("%s: %%%u focus in", __func__, wp->id);
-			if (pane_actor_base_mode(wp) & MODE_FOCUSON)
+			if (wp->event != NULL &&
+			    (pane_actor_base_mode(wp) & MODE_FOCUSON))
 				bufferevent_write(wp->event, "\033[I", 3);
 			events_fire_pane("pane-focus-in", wp);
 			wp->flags |= PANE_FOCUSED;
@@ -1485,9 +1487,6 @@ window_pane_create(struct window *w, u_int sx, u_int sy, u_int hlimit)
 	char			 host[HOST_NAME_MAX + 1];
 
 	wp = xcalloc(1, sizeof *wp);
-	wp->input = evbuffer_new();
-	if (wp->input == NULL)
-		fatalx("out of memory");
 	wp->references = 1;
 	wp->window = w;
 	wp->options = options_create(w->options);
@@ -1507,9 +1506,6 @@ window_pane_create(struct window *w, u_int sx, u_int sy, u_int hlimit)
 	wp->sy = sy;
 
 	wp->pipe_fd = -1;
-
-	wp->control_bg = -1;
-	wp->control_fg = -1;
 
 	style_set_scrollbar_style_from_option(&wp->scrollbar_style,
 	    wp->options);
@@ -1673,10 +1669,6 @@ window_pane_destroy(struct window_pane *wp)
 		bufferevent_free(wp->event);
 		wp->event = NULL;
 	}
-	if (wp->input != NULL) {
-		evbuffer_free(wp->input);
-		wp->input = NULL;
-	}
 	if (wp->fd != -1) {
 		window_pane_utmp_remove(wp);
 		close(wp->fd);
@@ -1688,6 +1680,8 @@ window_pane_destroy(struct window_pane *wp)
 	}
 
 	if (wp->pipe_fd != -1) {
+		wp->pipe_in = 0;
+		wp->pipe_out = 0;
 		bufferevent_free(wp->pipe_event);
 		wp->pipe_event = NULL;
 		close(wp->pipe_fd);
@@ -1725,124 +1719,16 @@ window_pane_free(struct window_pane *wp)
 	free(wp);
 }
 
-static void
-window_pane_read_callback(struct bufferevent *bufev, void *data)
-{
-	struct window_pane		*wp = data;
-	struct evbuffer			*evb = wp->input;
-	struct window_pane_offset	*wpo = &wp->pipe_offset;
-	size_t				 size;
-	char				*new_data;
-	size_t				 new_size;
-	struct client			*c;
-	struct client			*loop;
-	int				 nread, controls = 0;
-	u_int				 reads;
-	size_t				 budget = 64 * 1024;
-
-	/* Do not read ahead while control clients can retain output. */
-	TAILQ_FOREACH(loop, &clients, entry) {
-		if (loop->session != NULL && (loop->flags & CLIENT_CONTROL)) {
-			controls = 1;
-			break;
-		}
-	}
-
-	/* Drain the libevent-owned input; append only to our own buffer. */
-	if (evbuffer_add_buffer(evb, bufev->input) != 0)
-		fatalx("cannot move pane input");
-	if (!controls && wp->fd != -1 && budget != 0) {
-		for (reads = 0; reads < 16 && budget != 0; reads++) {
-			nread = evbuffer_read(evb, wp->fd, budget);
-			if (nread <= 0)
-				break; /* Leave EOF/error for the next bufferevent read. */
-			budget -= nread;
-		}
-	}
-	size = EVBUFFER_LENGTH(evb);
-
-	/*
-	 * Adaptive Visible Fast-Lane: promote bulk visible bursts (>= 4 KiB)
-	 * straight to the dedicated V pool before parsing on Main.
-	 */
-	if (!controls && wp->pipe_fd == -1 && size >= 4096 &&
-	    pane_actor_maybe_promote_visible(wp, evb))
-		return;
-
-	if (wp->pipe_fd != -1) {
-		new_data = window_pane_get_new_data(wp, wpo, &new_size);
-		if (new_size > 0) {
-			bufferevent_write(wp->pipe_event, new_data, new_size);
-			window_pane_update_used_data(wp, wpo, new_size);
-		}
-	}
-
-	log_debug("%%%u has %zu bytes", wp->id, size);
-	TAILQ_FOREACH(c, &clients, entry) {
-		if (c->session != NULL && (c->flags & CLIENT_CONTROL))
-			control_write_output(c, wp);
-	}
-	input_parse_pane(wp);
-	bufferevent_disable(wp->event, EV_READ);
-}
-
-int
-window_pane_io_direct(struct window_pane *wp)
-{
-	struct client *c;
-
-	if (wp->pipe_fd != -1 || EVBUFFER_LENGTH(wp->input) != 0 ||
-	    wp->offset.used != wp->base_offset)
-		return (0);
-	TAILQ_FOREACH(c, &clients, entry) {
-		if (c->session != NULL && (c->flags & CLIENT_CONTROL))
-			return (0);
-	}
-	return (1);
-}
-
-void
-window_pane_io_advance(struct window_pane *wp, size_t size)
-{
-	wp->last_output_time = time(NULL);
-	/* No retained consumers: advance the empty-buffer coordinate together. */
-	if (wp->base_offset > SIZE_MAX - size)
-		wp->base_offset = 0;
-	wp->base_offset += size;
-	wp->offset.used = wp->base_offset;
-}
-
 /* Called only on the main event loop; borrowed bytes survive until return. */
 void
-window_pane_io_data(struct window_pane *wp, const u_char *a, size_t na,
-    const u_char *b, size_t nb)
+window_pane_io_data(struct window_pane *wp, const u_char *buf, size_t len)
 {
-	struct client *c;
-	void *data;
-	size_t size;
-
-	if (window_pane_io_direct(wp)) {
-		input_parse_buffers(wp, a, na, b, nb);
-		window_pane_io_advance(wp, na + nb);
+	if (len == 0)
 		return;
-	}
 	wp->last_output_time = time(NULL);
-	/* Preserve existing independent offsets for pipe/control consumers. */
-	if (evbuffer_add(wp->input, a, na) != 0 ||
-	    (nb != 0 && evbuffer_add(wp->input, b, nb) != 0))
-		fatalx("cannot retain pane io input");
-	if (wp->pipe_fd != -1) {
-		data = window_pane_get_new_data(wp, &wp->pipe_offset, &size);
-		if (size != 0) {
-			bufferevent_write(wp->pipe_event, data, size);
-			window_pane_update_used_data(wp, &wp->pipe_offset, size);
-		}
-	}
-	TAILQ_FOREACH(c, &clients, entry) {
-		if (c->session != NULL && (c->flags & CLIENT_CONTROL))
-			control_write_output(c, wp);
-	}
-	input_parse_pane(wp);
+	if (wp->pipe_fd != -1 && wp->pipe_out && wp->pipe_event != NULL)
+		bufferevent_write(wp->pipe_event, buf, len);
+	input_parse_buffer(wp, buf, len);
 }
 
 void
@@ -1870,39 +1756,51 @@ void
 window_pane_attach_restored_io(struct window_pane *wp)
 {
 	setblocking(wp->fd, 0);
-	if (wp->input == NULL) {
-		wp->input = evbuffer_new();
-		if (wp->input == NULL)
-			fatalx("out of memory");
-	}
-	wp->event = bufferevent_new(wp->fd, window_pane_read_callback,
-	    NULL, window_pane_error_callback, wp);
+	wp->event = bufferevent_new(wp->fd, NULL, NULL,
+	    window_pane_error_callback, wp);
 	if (wp->event == NULL)
 		fatalx("out of memory");
 	if (wp->ictx == NULL)
 		wp->ictx = input_init(wp, &wp->palette);
 }
 
-void
+int
 window_pane_set_event(struct window_pane *wp)
 {
-	setblocking(wp->fd, 0);
-	if (wp->input == NULL) {
-		wp->input = evbuffer_new();
-		if (wp->input == NULL)
-			fatalx("out of memory");
+	if (wp->fd == -1) {
+		/* Empty panes have no PTY: stop any surviving pipe-pane -I reader. */
+		if (wp->pipe_event != NULL) {
+			bufferevent_disable(wp->pipe_event, EV_READ);
+			if (!wp->pipe_out)
+				window_pane_close_pipe(wp);
+		}
+		wp->ictx = input_init(wp, &wp->palette);
+		return (0);
 	}
-
-	wp->event = bufferevent_new(wp->fd, window_pane_read_callback,
-	    NULL, window_pane_error_callback, wp);
+	setblocking(wp->fd, 0);
+	wp->event = bufferevent_new(wp->fd, NULL, NULL,
+	    window_pane_error_callback, wp);
 	if (wp->event == NULL)
 		fatalx("out of memory");
 	wp->ictx = input_init(wp, &wp->palette);
 
-	if (pane_actor_start(wp))
-		bufferevent_enable(wp->event, EV_WRITE);
-	else
-		bufferevent_enable(wp->event, EV_READ|EV_WRITE);
+	if (!pane_actor_start(wp)) {
+		int saved = errno != 0 ? errno : EIO;
+
+		/*
+		 * Keep wp->ictx alive so a retained pane on respawn rollback
+		 * still has a valid Main-owned parser; newly created panes
+		 * free wp->ictx during window_pane_destroy().
+		 */
+		bufferevent_free(wp->event);
+		wp->event = NULL;
+		errno = saved;
+		return (-1);
+	}
+	bufferevent_enable(wp->event, EV_WRITE);
+	if (wp->pipe_event != NULL && wp->pipe_in)
+		bufferevent_enable(wp->pipe_event, EV_READ);
+	return (0);
 }
 
 void
@@ -1950,28 +1848,28 @@ window_pane_resize(struct window_pane *wp, u_int sx, u_int sy)
 		TAILQ_INSERT_TAIL(&wp->resize_queue, r, entry);
 	} else {
 		/*
-		 * Invalidate before queuing r so any deferred barrier (e.g.
-		 * CSI ?1049h calling window_pane_clear_resizes) cannot free r.
+		 * Drain pending side effects (such as SE_ALT_LAYOUT) before
+		 * queuing r; if a nested layout resize superseded (sx, sy),
+		 * bail out cleanly.
 		 */
-		pane_actor_invalidate_for_resize(wp);
-		screen_write_stop_sync(wp);
-		if (wp->sx != sx || wp->sy != sy) {
-			/* Superseded by a nested layout resize during barrier replay. */
-			pane_actor_release_main(wp);
+		pane_actor_drain_pending_se(wp);
+		if (wp->sx != sx || wp->sy != sy)
 			return;
-		}
 		r = xmalloc(sizeof *r);
 		r->sx = sx;
 		r->sy = sy;
 		r->osx = osx;
 		r->osy = osy;
 		TAILQ_INSERT_TAIL(&wp->resize_queue, r, entry);
-		screen_resize(&wp->base, sx, sy, wp->base.saved_grid == NULL);
+		if (!pane_actor_resize_sync(wp, sx, sy, osx)) {
+			screen_write_stop_sync(wp);
+			screen_resize(&wp->base, sx, sy,
+			    wp->base.saved_grid == NULL);
 #ifdef ENABLE_IMAGES
-		if (sx > osx)
-			image_grid_resize_width(wp->base.grid, sx);
+			if (sx > osx)
+				image_grid_resize_width(wp->base.grid, sx);
 #endif
-		pane_actor_release_main(wp);
+		}
 	}
 
 	wme = TAILQ_FIRST(&wp->modes);
@@ -2017,12 +1915,12 @@ window_pane_set_mode(struct window_pane *wp, struct window_pane *swp,
 		TAILQ_INSERT_HEAD(&wp->modes, wme, entry);
 	} else {
 		/*
-		 * Synchronize the source pane BEFORE inserting an uninitialized
-		 * copy-mode entry into wp->modes so any replayed colour query
-		 * that evaluates pane formats never observes a NULL backing.
+		 * Drain pending side effects (such as OSC 10 palette updates)
+		 * BEFORE inserting an uninitialized copy-mode entry into
+		 * wp->modes so format evaluation never sees a NULL backing.
 		 */
 		if (mode == &window_copy_mode && swp != NULL)
-			pane_actor_sync_screen(swp, 1);
+			pane_actor_drain_pending_se(swp);
 		wme = xcalloc(1, sizeof *wme);
 		wme->wp = wp;
 		wme->swp = swp;
@@ -2413,14 +2311,12 @@ u_int
 window_pane_search(struct window_pane *wp, const char *term, int regex,
     int ignore)
 {
-	struct screen	*s = &wp->base;
+	struct screen	*snap, *s;
 	regex_t		 r;
 	char		*new = NULL, *line;
-	u_int		 i;
+	u_int		 i, sy;
 	int		 flags = 0, found;
 	size_t		 n;
-
-	pane_actor_sync_screen(wp, 0);
 
 	if (!regex) {
 		if (ignore)
@@ -2433,7 +2329,11 @@ window_pane_search(struct window_pane *wp, const char *term, int regex,
 			return (0);
 	}
 
-	for (i = 0; i < screen_size_y(s); i++) {
+	snap = pane_actor_capture_snapshot(wp, 0);
+	s = snap != NULL ? snap : &wp->base;
+	sy = screen_size_y(s);
+
+	for (i = 0; i < sy; i++) {
 		line = grid_view_string_cells(s->grid, 0, i, screen_size_x(s));
 		for (n = strlen(line); n > 0; n--) {
 			if (!isspace((u_char)line[n - 1]))
@@ -2453,8 +2353,9 @@ window_pane_search(struct window_pane *wp, const char *term, int regex,
 		free(new);
 	else
 		regfree(&r);
+	pane_actor_snapshot_free(snap);
 
-	if (i == screen_size_y(s))
+	if (i == sy)
 		return (0);
 	return (i + 1);
 }
@@ -2879,27 +2780,6 @@ window_pane_start_input(struct window_pane *wp, struct cmdq_item *item,
 	return (0);
 }
 
-void *
-window_pane_get_new_data(struct window_pane *wp,
-    struct window_pane_offset *wpo, size_t *size)
-{
-	size_t	used = wpo->used - wp->base_offset;
-
-	*size = EVBUFFER_LENGTH(wp->input) - used;
-	return (EVBUFFER_DATA(wp->input) + used);
-}
-
-void
-window_pane_update_used_data(struct window_pane *wp,
-    struct window_pane_offset *wpo, size_t size)
-{
-	size_t	used = wpo->used - wp->base_offset;
-
-	if (size > EVBUFFER_LENGTH(wp->input) - used)
-		size = EVBUFFER_LENGTH(wp->input) - used;
-	wpo->used += size;
-}
-
 void
 window_pane_default_cursor(struct window_pane *wp)
 {
@@ -2909,9 +2789,21 @@ window_pane_default_cursor(struct window_pane *wp)
 	if (window_pane_mode(wp) != WINDOW_PANE_COPY_MODE &&
 	    window_pane_mode(wp) != WINDOW_PANE_VIEW_MODE) {
 		if (s == &wp->base) {
-			pane_actor_acquire_main(wp);
-			screen_set_default_cursor(&wp->base, wp->options);
-			pane_actor_release_main(wp);
+			struct screen	tmp;
+
+			memset(&tmp, 0, sizeof tmp);
+			screen_set_default_cursor(&tmp, wp->options);
+			if (wp->actor != NULL &&
+			    wp->base.default_ccolour == tmp.default_ccolour &&
+			    wp->base.default_cstyle == tmp.default_cstyle &&
+			    wp->base.default_mode == tmp.default_mode)
+				return;
+			wp->base.default_ccolour = tmp.default_ccolour;
+			wp->base.default_cstyle = tmp.default_cstyle;
+			wp->base.default_mode = tmp.default_mode;
+			(void)pane_actor_set_default_cursor(wp,
+			    tmp.default_ccolour, (int)tmp.default_cstyle,
+			    tmp.default_mode);
 		} else {
 			screen_set_default_cursor(s, wp->options);
 		}
@@ -3030,18 +2922,12 @@ window_pane_scrollbar_hide(struct window_pane *wp)
 int
 window_pane_get_bg(struct window_pane *wp)
 {
-	int			c;
 	struct grid_cell	defaults;
 
-	c = window_pane_get_bg_control_client(wp);
-	if (c == -1) {
-		tty_default_colours(&defaults, wp, NULL);
-		if (COLOUR_DEFAULT(defaults.bg))
-			c = window_get_bg_client(wp);
-		else
-			c = defaults.bg;
-	}
-	return (c);
+	tty_default_colours(&defaults, wp, NULL);
+	if (COLOUR_DEFAULT(defaults.bg))
+		return (window_get_bg_client(wp));
+	return (defaults.bg);
 }
 
 /* Get a client with a background for the pane. */
@@ -3064,25 +2950,6 @@ window_get_bg_client(struct window_pane *wp)
 }
 
 /*
- * If any control mode client exists that has provided a bg color, return it.
- * Otherwise, return -1.
- */
-int
-window_pane_get_bg_control_client(struct window_pane *wp)
-{
-	struct client	*c;
-
-	if (wp->control_bg == -1)
-		return (-1);
-
-	TAILQ_FOREACH(c, &clients, entry) {
-		if (c->flags & CLIENT_CONTROL)
-			return (wp->control_bg);
-	}
-	return (-1);
-}
-
-/*
  * Get a client with a foreground for the pane. There isn't much to choose
  * between them so just use the first.
  */
@@ -3100,25 +2967,6 @@ window_pane_get_fg(struct window_pane *wp)
 		if (loop->tty.fg == -1)
 			continue;
 		return (loop->tty.fg);
-	}
-	return (-1);
-}
-
-/*
- * If any control mode client exists that has provided a fg color, return it.
- * Otherwise, return -1.
- */
-int
-window_pane_get_fg_control_client(struct window_pane *wp)
-{
-	struct client	*c;
-
-	if (wp->control_fg == -1)
-		return (-1);
-
-	TAILQ_FOREACH(c, &clients, entry) {
-		if (c->flags & CLIENT_CONTROL)
-			return (wp->control_fg);
 	}
 	return (-1);
 }
@@ -3407,9 +3255,6 @@ window_pane_create_restored(struct window *w, u_int id, u_int sx, u_int sy,
 	struct window_pane	*wp;
 
 	wp = xcalloc(1, sizeof *wp);
-	wp->input = evbuffer_new();
-	if (wp->input == NULL)
-		fatalx("out of memory");
 	wp->references = 1;
 	wp->window = w;
 	wp->options = options_create(w->options);
@@ -3423,8 +3268,6 @@ window_pane_create_restored(struct window *w, u_int id, u_int sx, u_int sy,
 	wp->sx = sx;
 	wp->sy = sy;
 	wp->pipe_fd = -1;
-	wp->control_bg = -1;
-	wp->control_fg = -1;
 	style_set(&wp->scrollbar_style, &grid_default_cell);
 	colour_palette_init(&wp->palette);
 	colour_palette_from_option(&wp->palette, wp->options);
@@ -3441,6 +3284,11 @@ void
 window_pane_close_pipe(struct window_pane *wp)
 {
 	if (wp->pipe_fd != -1) {
+		wp->pipe_in = 0;
+		wp->pipe_out = 0;
+		if (++wp->pipe_gen == 0)
+			wp->pipe_gen = 1;
+		pane_actor_set_pipe_out(wp, 0);
 		bufferevent_free(wp->pipe_event);
 		wp->pipe_event = NULL;
 		close(wp->pipe_fd);

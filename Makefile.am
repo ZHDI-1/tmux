@@ -95,8 +95,10 @@ endif
 
 # List of sources.
 dist_tmux_SOURCES = \
+	io256-platform.h \
 	pane-actor.c \
 	pane-actor.h \
+	pane-poller.h \
 	pane-runtime.c \
 	pane-runtime.h \
 	alerts.c \
@@ -172,8 +174,6 @@ dist_tmux_SOURCES = \
 	cmd.c \
 	colour.c \
 	compat.h \
-	control-notify.c \
-	control.c \
 	environ.c \
 	events-payload.c \
 	events.c \
@@ -258,6 +258,18 @@ dist_tmux_SOURCES = \
 	xmalloc.c \
 	xmalloc.h
 nodist_tmux_SOURCES = osdep-@PLATFORM@.c
+
+# Compile-time selected pane poller backend.
+if PANE_POLLER_EPOLL
+nodist_tmux_SOURCES += pane-poller-epoll.c
+endif
+if PANE_POLLER_KQUEUE
+nodist_tmux_SOURCES += pane-poller-kqueue.c
+endif
+if PANE_POLLER_POLL
+nodist_tmux_SOURCES += pane-poller-poll.c
+endif
+EXTRA_DIST += pane-poller-epoll.c pane-poller-kqueue.c pane-poller-poll.c
 
 # Add compat file for forkpty.
 if NEED_FORKPTY

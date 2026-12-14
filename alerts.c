@@ -297,7 +297,7 @@ alerts_set_message(struct winlink *wl, const char *type, const char *option)
 
 	visual = options_get_number(wl->session->options, option);
 	TAILQ_FOREACH(c, &clients, entry) {
-		if (c->session != wl->session || c->flags & CLIENT_CONTROL)
+		if (c->session != wl->session)
 			continue;
 
 		if (visual == VISUAL_OFF || visual == VISUAL_BOTH)

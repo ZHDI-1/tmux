@@ -292,6 +292,36 @@ grid_retain_line(struct grid_line *dst, const struct grid_line *src)
 	}
 }
 
+/*
+ * Share one viewport line between src and dst, retaining any live cell/extd
+ * buffers and marking BOTH headers shared so future mutations copy-on-write.
+ */
+void
+grid_share_line(struct grid_line *dst, struct grid_line *src)
+{
+	*dst = *src;
+	if (src->celldata != NULL) {
+		xpool_retain(src->celldata);
+		src->shared |= GRID_SHARE_CELLS;
+		dst->shared |= GRID_SHARE_CELLS;
+	}
+	if (src->extddata != NULL) {
+		xpool_retain(src->extddata);
+		src->shared |= GRID_SHARE_EXTD;
+		dst->shared |= GRID_SHARE_EXTD;
+	}
+}
+
+/* Share sy contiguous viewport rows between src and dst. */
+void
+grid_share_viewport(struct grid_line *dst, struct grid_line *src, u_int sy)
+{
+	u_int	y;
+
+	for (y = 0; y < sy; y++)
+		grid_share_line(&dst[y], &src[y]);
+}
+
 static void *
 grid_acquire_payload(void *buffer, size_t used, size_t capacity)
 {
@@ -337,6 +367,249 @@ grid_viewport_allocate(struct grid *gd, u_int sy)
 	gd->viewport = gd->viewport_base;
 }
 
+/*
+ * Viewport dirty-span tracking for incremental PaneActor rendering.
+ * Only allocated on visible actor-owned grids; hidden grids keep gd->dirty
+ * NULL so background throughput pays a single predicted-not-taken branch.
+ */
+void
+grid_dirty_enable(struct grid *gd)
+{
+	struct grid_dirty	*d;
+	u_int			 y;
+
+	if (gd == NULL)
+		return;
+	if (gd->dirty != NULL) {
+		if (gd->dirty->sy != gd->sy || gd->dirty->sx != gd->sx) {
+			free(gd->dirty->rows);
+			gd->dirty->rows = gd->sy != 0 ?
+			    xcalloc(gd->sy, sizeof *gd->dirty->rows) : NULL;
+			gd->dirty->sx = gd->sx;
+			gd->dirty->sy = gd->sy;
+			gd->dirty->full = 1;
+			gd->dirty->images_dirty = 0;
+			gd->dirty->dirty_count = 0;
+			gd->dirty->scrolled = 0;
+			gd->dirty->scroll_rupper = 0;
+			gd->dirty->scroll_rlower = 0;
+			for (y = 0; y < gd->sy; y++) {
+				gd->dirty->rows[y].x0 = 1;
+				gd->dirty->rows[y].x1 = 0;
+			}
+		}
+		return;
+	}
+	d = xcalloc(1, sizeof *d);
+	d->sx = gd->sx;
+	d->sy = gd->sy;
+	d->full = 1;
+	d->scroll_bg = 8;
+	if (gd->sy != 0) {
+		d->rows = xcalloc(gd->sy, sizeof *d->rows);
+		for (y = 0; y < gd->sy; y++) {
+			d->rows[y].x0 = 1;
+			d->rows[y].x1 = 0;
+		}
+	}
+	gd->dirty = d;
+}
+
+void
+grid_dirty_free(struct grid *gd)
+{
+	if (gd == NULL || gd->dirty == NULL)
+		return;
+	free(gd->dirty->rows);
+	free(gd->dirty);
+	gd->dirty = NULL;
+}
+
+void
+grid_dirty_mark_full(struct grid *gd)
+{
+	if (gd != NULL && gd->dirty != NULL)
+		gd->dirty->full = 1;
+}
+
+void
+grid_dirty_mark_images(struct grid *gd)
+{
+	if (gd != NULL && gd->dirty != NULL) {
+		gd->dirty->images_dirty = 1;
+		gd->dirty->full = 1;
+	}
+}
+
+void
+grid_dirty_reset(struct grid *gd)
+{
+	struct grid_dirty	*d;
+	u_int			 y;
+
+	if (gd == NULL || gd->dirty == NULL)
+		return;
+	d = gd->dirty;
+	if (d->sy != gd->sy) {
+		free(d->rows);
+		d->rows = gd->sy != 0 ? xcalloc(gd->sy, sizeof *d->rows) : NULL;
+		d->sy = gd->sy;
+	}
+	d->sx = gd->sx;
+	d->dirty_count = 0;
+	d->scrolled = 0;
+	d->scroll_rupper = 0;
+	d->scroll_rlower = 0;
+	d->scroll_bg = 8;
+	d->full = 0;
+	d->images_dirty = 0;
+	for (y = 0; y < d->sy; y++) {
+		d->rows[y].x0 = 1;
+		d->rows[y].x1 = 0;
+	}
+}
+
+void
+grid_dirty_mark_vp(struct grid *gd, u_int vp_y, u_int x0, u_int x1)
+{
+	struct grid_dirty	*d;
+	struct grid_dirty_span	*sp;
+
+	if (gd == NULL || gd->dirty == NULL || gd->dirty->full)
+		return;
+	d = gd->dirty;
+	if (d->sy != gd->sy || d->sx != gd->sx) {
+		d->full = 1;
+		return;
+	}
+	if (vp_y >= d->sy || x0 >= d->sx || x0 >= x1)
+		return;
+	if (x1 > d->sx)
+		x1 = d->sx;
+	sp = &d->rows[vp_y];
+	if (sp->x0 >= sp->x1) {
+		sp->x0 = x0;
+		sp->x1 = x1;
+		if (++d->dirty_count > GRID_DIRTY_ROW_LIMIT(d->sy))
+			d->full = 1;
+	} else {
+		if (x0 < sp->x0)
+			sp->x0 = x0;
+		if (x1 > sp->x1)
+			sp->x1 = x1;
+	}
+}
+
+void
+grid_dirty_mark(struct grid *gd, u_int px, u_int py, u_int nx, u_int ny)
+{
+	struct grid_dirty	*d;
+	u_int			 y, y0, y1, x0, x1;
+
+	if (gd == NULL || gd->dirty == NULL || gd->dirty->full ||
+	    nx == 0 || ny == 0)
+		return;
+	d = gd->dirty;
+	if (d->sy != gd->sy || d->sx != gd->sx) {
+		d->full = 1;
+		return;
+	}
+	if (py + ny <= gd->hsize || py >= gd->hsize + gd->sy || px >= gd->sx)
+		return;
+	y0 = py < gd->hsize ? 0 : py - gd->hsize;
+	y1 = (py + ny > gd->hsize + gd->sy) ? gd->sy : (py + ny - gd->hsize);
+	x0 = px;
+	x1 = (nx > gd->sx - px) ? gd->sx : (px + nx);
+	if (x0 >= x1)
+		return;
+	for (y = y0; y < y1; y++) {
+		struct grid_dirty_span *sp = &d->rows[y];
+
+		if (sp->x0 >= sp->x1) {
+			sp->x0 = x0;
+			sp->x1 = x1;
+			if (++d->dirty_count > GRID_DIRTY_ROW_LIMIT(d->sy)) {
+				d->full = 1;
+				return;
+			}
+		} else {
+			if (x0 < sp->x0)
+				sp->x0 = x0;
+			if (x1 > sp->x1)
+				sp->x1 = x1;
+		}
+	}
+}
+
+void
+grid_dirty_scroll(struct grid *gd, u_int rupper, u_int rlower, int delta,
+    u_int bg)
+{
+	struct grid_dirty	*d;
+	u_int			 y, n, ry, abs_new;
+
+	if (gd == NULL || gd->dirty == NULL || gd->dirty->full || delta == 0)
+		return;
+	d = gd->dirty;
+	if (d->sy != gd->sy || d->sx != gd->sx ||
+	    rlower >= d->sy || rupper > rlower) {
+		d->full = 1;
+		return;
+	}
+	ry = rlower - rupper + 1;
+	n = (u_int)(delta > 0 ? delta : -delta);
+	if (n >= ry) {
+		d->full = 1;
+		return;
+	}
+	if (d->scrolled != 0) {
+		if (d->scroll_rupper != rupper || d->scroll_rlower != rlower ||
+		    d->scroll_bg != bg || (d->scrolled > 0) != (delta > 0)) {
+			d->full = 1;
+			return;
+		}
+		abs_new = (u_int)((d->scrolled > 0 ? d->scrolled : -d->scrolled) +
+		    (int)n);
+		if (abs_new >= ry) {
+			d->full = 1;
+			return;
+		}
+	}
+
+	if (delta > 0) {
+		for (y = rupper; y < rupper + n; y++) {
+			if (d->rows[y].x0 < d->rows[y].x1 && d->dirty_count > 0)
+				d->dirty_count--;
+		}
+		memmove(&d->rows[rupper], &d->rows[rupper + n],
+		    (ry - n) * sizeof *d->rows);
+		for (y = rlower + 1 - n; y <= rlower; y++) {
+			d->rows[y].x0 = 1;
+			d->rows[y].x1 = 0;
+			if (!COLOUR_DEFAULT(bg))
+				grid_dirty_mark_vp(gd, y, 0, gd->sx);
+		}
+	} else {
+		for (y = rlower + 1 - n; y <= rlower; y++) {
+			if (d->rows[y].x0 < d->rows[y].x1 && d->dirty_count > 0)
+				d->dirty_count--;
+		}
+		memmove(&d->rows[rupper + n], &d->rows[rupper],
+		    (ry - n) * sizeof *d->rows);
+		for (y = rupper; y < rupper + n; y++) {
+			d->rows[y].x0 = 1;
+			d->rows[y].x1 = 0;
+			if (!COLOUR_DEFAULT(bg))
+				grid_dirty_mark_vp(gd, y, 0, gd->sx);
+		}
+	}
+
+	d->scroll_rupper = rupper;
+	d->scroll_rlower = rlower;
+	d->scroll_bg = bg;
+	d->scrolled += delta;
+}
+
 /* Share scrollback by root and give each grid independent live headers. */
 void
 grid_share_lines(struct grid *dst, struct grid *src)
@@ -366,6 +639,7 @@ grid_share_lines(struct grid *dst, struct grid *src)
 #endif
 	if (src->sized_text != NULL)
 		text_sizing_copy(dst, 0, src, 0, src->hsize + src->sy);
+	grid_dirty_mark_full(dst);
 }
 
 /* Get line time. */
@@ -485,6 +759,20 @@ grid_free_line(struct grid *gd, u_int py)
 	grid_release_line(gl);
 }
 
+/* Release cell/extd payloads on viewport rows without altering images/sized_text. */
+void
+grid_release_viewport_lines(struct grid *gd, u_int vp_y, u_int ny)
+{
+	u_int	y;
+
+	if (gd == NULL || vp_y >= gd->sy)
+		return;
+	if (ny > gd->sy - vp_y)
+		ny = gd->sy - vp_y;
+	for (y = vp_y; y < vp_y + ny; y++)
+		grid_release_line(&gd->viewport[y]);
+}
+
 /* Free several lines. */
 void
 grid_free_lines(struct grid *gd, u_int py, u_int ny)
@@ -495,6 +783,8 @@ grid_free_lines(struct grid *gd, u_int py, u_int ny)
 		text_sizing_clear(gd, 0, py, UINT_MAX, ny, 8);
 	for (yy = py; yy < py + ny; yy++)
 		grid_free_line(gd, yy);
+	if (gd->dirty != NULL && ny != 0)
+		grid_dirty_mark(gd, 0, py, gd->sx, ny);
 }
 
 /* Create a new grid. */
@@ -515,6 +805,37 @@ grid_create(u_int sx, u_int sy, u_int hlimit)
 	return (gd);
 }
 
+/* Compute exact line, cell, and extended-cell counts in O(viewport). */
+void
+grid_byte_stats(const struct grid *gd, u_int *lines_out, uint64_t *cells_out,
+    uint64_t *extd_out)
+{
+	uint64_t	cells, extd;
+	u_int		y;
+
+	if (gd == NULL) {
+		if (lines_out != NULL)
+			*lines_out = 0;
+		if (cells_out != NULL)
+			*cells_out = 0;
+		if (extd_out != NULL)
+			*extd_out = 0;
+		return;
+	}
+	cells = gd->hist_cellsize + gd->spare.cellsize;
+	extd = gd->hist_extdalloc + gd->spare.extdallocated;
+	for (y = 0; y < gd->sy; y++) {
+		cells += gd->viewport[y].cellsize;
+		extd += gd->viewport[y].extdallocated;
+	}
+	if (lines_out != NULL)
+		*lines_out = gd->hsize + gd->sy;
+	if (cells_out != NULL)
+		*cells_out = cells;
+	if (extd_out != NULL)
+		*extd_out = extd;
+}
+
 /* Destroy grid. */
 void
 grid_destroy(struct grid *gd)
@@ -533,6 +854,7 @@ grid_destroy(struct grid *gd)
 #endif
 	if (gd->sized_text != NULL)
 		text_sizing_free(gd);
+	grid_dirty_free(gd);
 	free(gd->viewport_base);
 	free(gd);
 }
@@ -622,6 +944,7 @@ grid_resize_viewport(struct grid *gd, u_int sy, u_int promote)
 		    grid_rows_get(gd, gd->hsize - promote + y));
 	grid_rows_pop(gd, promote);
 	gd->sy = sy;
+	grid_dirty_mark_full(gd);
 }
 
 void
@@ -670,6 +993,7 @@ grid_scroll_history_resize(struct grid *gd)
 
 	grid_rows_append(gd, &row);
 	gd->hscrolled++;
+	grid_dirty_mark_full(gd);
 }
 
 void
@@ -682,6 +1006,7 @@ grid_scroll_history(struct grid *gd, u_int bg)
 	line = grid_take_top(gd);
 	grid_append_scrolled(gd, &line, 1);
 	grid_empty_line(gd, gd->hsize + gd->sy - 1, bg);
+	grid_dirty_mark_full(gd);
 }
 
 /*
@@ -759,6 +1084,7 @@ grid_scroll_history_lines(struct grid *gd, const struct grid_cell *gc,
 	gd->hscrolled = hscrolled;
 	gd->scroll_added += lines;
 	gd->scroll_collected += collected;
+	grid_dirty_mark_full(gd);
 }
 
 void
@@ -788,6 +1114,7 @@ grid_scroll_history_region(struct grid *gd, u_int upper, u_int lower, u_int bg)
 	memset(start + n, 0, sizeof *start);
 	grid_append_scrolled(gd, &line, 0);
 	grid_empty_line(gd, lower + 1, bg);
+	grid_dirty_mark_full(gd);
 }
 
 /* Initialize newly allocated columns with an extended background colour. */
@@ -908,6 +1235,8 @@ grid_empty_line(struct grid *gd, u_int py, u_int bg)
 	memset(gl, 0, sizeof *gl);
 	if (!COLOUR_DEFAULT(bg))
 		grid_expand_line(gd, gl, gd->sx, bg);
+	if (gd->dirty != NULL)
+		grid_dirty_mark(gd, 0, py, gd->sx, 1);
 }
 
 /* Peek at grid line. */
@@ -1036,6 +1365,9 @@ grid_set_cell(struct grid *gd, u_int px, u_int py, const struct grid_cell *gc)
 		if (gc->flags & GRID_FLAG_PADDING)
 			gl->flags |= GRID_LINE_NON_UNIT_WIDTH;
 	}
+	if (gd->dirty != NULL)
+		grid_dirty_mark(gd, px, py,
+		    gc->data.width > 1 ? gc->data.width : 1, 1);
 }
 
 /* Set padding at position. */
@@ -1065,6 +1397,8 @@ grid_set_cells(struct grid *gd, u_int px, u_int py, const struct grid_cell *gc,
 
 	if (grid_check_y(gd, __func__, py) != 0)
 		return;
+	if (gd->dirty != NULL && slen != 0)
+		grid_dirty_mark(gd, px, py, (u_int)slen, 1);
 
 	if (gd->sized_text != NULL)
 		text_sizing_clear(gd, px, py, slen, 1, gc->bg);
@@ -1177,6 +1511,8 @@ grid_set_utf8_cells(struct grid *gd, u_int px, u_int py,
 
 	if (n == 0 || grid_check_y(gd, __func__, py) != 0)
 		return;
+	if (gd->dirty != NULL && width != 0)
+		grid_dirty_mark(gd, px, py, width, 1);
 	if (gd->sized_text != NULL)
 		text_sizing_clear(gd, px, py, width, 1, gc->bg);
 	gl = grid_edit_line_record(gd, py);
@@ -1298,9 +1634,14 @@ grid_clear_cells(struct grid *gd, u_int px, u_int py, u_int nx, u_int ny,
 	u_int			 xx, yy, ox;
 
 	for (yy = py; yy < py + ny; yy++) {
-		if (yy < gd->hsize)
+		u_int	old_cs = 0, old_ea = 0;
+		int	in_hist = (yy < gd->hsize);
+
+		if (in_hist) {
 			gl = grid_rows_edit(gd, yy);
-		else
+			old_cs = gl->cellsize;
+			old_ea = gl->extdallocated;
+		} else
 			gl = grid_edit_line_record(gd, yy);
 		if (px + nx >= gd->sx)
 			gl->flags &= ~GRID_LINE_WRAPPED;
@@ -1320,7 +1661,14 @@ grid_clear_cells(struct grid *gd, u_int px, u_int py, u_int nx, u_int ny,
 		grid_expand_line(gd, gl, px + ox, 8); /* default bg first */
 		for (xx = px; xx < px + ox; xx++)
 			grid_clear_cell(gl, xx, bg, 0);
+		if (in_hist) {
+			gd->hist_cellsize += (uint64_t)gl->cellsize - old_cs;
+			gd->hist_extdalloc += (uint64_t)gl->extdallocated -
+			    old_ea;
+		}
 	}
+	if (gd->dirty != NULL)
+		grid_dirty_mark(gd, px, py, nx, ny);
 }
 
 /* Clear lines. This just frees and truncates the lines. */
@@ -1399,6 +1747,11 @@ grid_move_lines(struct grid *gd, u_int dy, u_int py, u_int ny, u_int bg)
 	}
 	if (py != 0 && (py < dy || py >= dy + ny))
 		grid_clear_wrapped(gd, py - 1);
+	if (gd->dirty != NULL) {
+		u_int lo = dy < py ? dy : py;
+		u_int hi = (dy > py ? dy : py) + ny;
+		grid_dirty_mark(gd, 0, lo, gd->sx, hi - lo);
+	}
 }
 
 /* Move a group of cells. */
@@ -1436,6 +1789,11 @@ grid_move_cells(struct grid *gd, u_int dx, u_int px, u_int py, u_int nx,
 		if (xx >= dx && xx < dx + nx)
 			continue;
 		grid_clear_cell(gl, xx, bg, 1);
+	}
+	if (gd->dirty != NULL) {
+		u_int lo = dx < px ? dx : px;
+		u_int hi = (dx > px ? dx : px) + nx;
+		grid_dirty_mark(gd, lo, py, hi - lo, 1);
 	}
 }
 
@@ -1749,7 +2107,23 @@ grid_string_cells_code(const struct grid_cell *lastgc,
 
 	/* Add hyperlink if changed. */
 	if (sc != NULL && sc->hyperlinks != NULL && lastgc->link != gc->link) {
-		if (hyperlinks_get(sc->hyperlinks, gc->link, &uri, &id, NULL)) {
+		if (pane_worker_thread) {
+			char	*uri_copy = NULL, *id_copy = NULL;
+
+			if (hyperlinks_copy_str(sc->hyperlinks, gc->link,
+			    &uri_copy, &id_copy, NULL)) {
+				*has_link = grid_string_cells_add_hyperlink(buf,
+				    len, id_copy != NULL ? id_copy : "",
+				    uri_copy != NULL ? uri_copy : "", flags);
+				free(uri_copy);
+				free(id_copy);
+			} else if (*has_link) {
+				grid_string_cells_add_hyperlink(buf, len, "",
+				    "", flags);
+				*has_link = 0;
+			}
+		} else if (hyperlinks_get(sc->hyperlinks, gc->link, &uri, &id,
+		    NULL)) {
 			*has_link = grid_string_cells_add_hyperlink(buf, len,
 			    id, uri, flags);
 		} else if (*has_link) {
@@ -1766,8 +2140,8 @@ grid_string_line_with_sized_text(const struct grid_line *gl,
     const struct sized_text_line *line, u_int px, u_int nx,
     struct grid_cell **lastgc, int flags, struct screen *s)
 {
-	struct grid_cell	 gc;
-	static struct grid_cell	 lastgc1;
+	struct grid_cell		 gc;
+	static __thread struct grid_cell lastgc1;
 	const char		*data;
 	char			*buf, code[8192];
 	size_t			 len, off, size, codelen;
@@ -1941,6 +2315,7 @@ grid_duplicate_lines(struct grid *dst, u_int dy, struct grid *src, u_int sy,
 #endif
 	if (src->sized_text != NULL)
 		text_sizing_copy(dst, ody, src, osy, ny);
+	grid_dirty_mark_full(dst);
 }
 
 /* Copy a row and its text arrays into a distinct owner. */
@@ -2528,11 +2903,14 @@ grid_reflow(struct grid *gd, u_int sx)
 	gd->row_tail_block = target->row_tail_block;
 	gd->row_first = target->row_first;
 	gd->hsize = target->hsize;
+	gd->hist_cellsize = target->hist_cellsize;
+	gd->hist_extdalloc = target->hist_extdalloc;
 	gd->hscrolled = rf.hscrolled < gd->hsize ? rf.hscrolled : gd->hsize;
 	gd->viewport = target->viewport;
 	gd->viewport_base = target->viewport_base;
 	gd->viewport_space = target->viewport_space;
 	gd->scroll_generation++;
+	grid_dirty_mark_full(gd);
 	free(target);
 }
 
@@ -2682,7 +3060,7 @@ grid_in_set(struct grid *gd, u_int px, u_int py, const char *set)
 const char *
 grid_line_flags_string(int flags)
 {
-	static char	s[128];
+	static __thread char	s[128];
 
 	*s = '\0';
 	if (flags & GRID_LINE_WRAPPED)
@@ -2715,7 +3093,7 @@ grid_line_flags_string(int flags)
 const char *
 grid_cell_flags_string(int flags)
 {
-	static char	s[128];
+	static __thread char	s[128];
 
 	*s = '\0';
 	if (flags & GRID_FLAG_FG256)
@@ -2746,7 +3124,7 @@ grid_cell_flags_string(int flags)
 const char *
 grid_cell_attr_string(int attr)
 {
-	static char	s[256];
+	static __thread char	s[256];
 
 	*s = '\0';
 	if (attr & GRID_ATTR_CHARSET)
@@ -3228,6 +3606,7 @@ grid_builder_commit(struct grid_line_builder *b, struct grid *gd,
 		dst = &gd->viewport[vp_y];
 		grid_release_line(dst);
 		*dst = b->gl;
+		grid_dirty_mark_full(gd);
 	}
 	memset(&b->gl, 0, sizeof b->gl);
 }

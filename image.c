@@ -21,6 +21,7 @@
 
 #include <limits.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -52,6 +53,8 @@ struct image {
 	struct image		*parent;
 	struct image_list	 children;
 	u_int			 order_id;
+	int			 in_pool;
+	int			 evicted; /* atomic */
 
 	/*
 	 * RGBA pixels use four bytes each. Stride is the number of bytes
@@ -70,6 +73,9 @@ struct image {
 RB_HEAD(images, image);
 static struct images images = RB_INITIALIZER(&images);
 
+/* Leaf mutex protecting images, all_images, refcounts, and pool counters. */
+static pthread_mutex_t image_mutex = PTHREAD_MUTEX_INITIALIZER;
+
 /* All images, most recently used first. */
 static struct image_list all_images = TAILQ_HEAD_INITIALIZER(all_images);
 
@@ -79,6 +85,14 @@ static size_t image_size;
 
 /* Next image ID. */
 static u_int image_next_id;
+
+/* Cached global option limits (refreshed on Main, read atomically anywhere). */
+static size_t image_opt_size_limit = 64 * 1024 * 1024;
+static size_t image_opt_total_size_limit = 1024 * 1024 * 1024;
+static u_int image_opt_total_count_limit = 1000;
+
+/* Monotonic eviction epoch for lazy cross-pane tombstone pruning. */
+static uint64_t image_evict_epoch;
 
 /* Compare images by IDs. */
 static int
@@ -92,26 +106,112 @@ image_cmp(struct image *a, struct image *b)
 }
 RB_GENERATE_STATIC(images, image, entry, image_cmp);
 
-/* Record use of an image and its parents. */
+/* Refresh cached image limits from global_options (Main thread only). */
 void
-image_touch(struct image *im)
+image_refresh_limits(void)
+{
+	if (global_options == NULL)
+		return;
+	__atomic_store_n(&image_opt_size_limit,
+	    (size_t)options_get_number(global_options, "image-size-limit"),
+	    __ATOMIC_RELEASE);
+	__atomic_store_n(&image_opt_total_size_limit,
+	    (size_t)options_get_number(global_options,
+	    "image-total-size-limit"), __ATOMIC_RELEASE);
+	__atomic_store_n(&image_opt_total_count_limit,
+	    (u_int)options_get_number(global_options,
+	    "image-total-count-limit"), __ATOMIC_RELEASE);
+}
+
+size_t
+image_get_size_limit(void)
+{
+	return (__atomic_load_n(&image_opt_size_limit, __ATOMIC_ACQUIRE));
+}
+
+size_t
+image_get_total_size_limit(void)
+{
+	return (__atomic_load_n(&image_opt_total_size_limit, __ATOMIC_ACQUIRE));
+}
+
+u_int
+image_get_total_count_limit(void)
+{
+	return (__atomic_load_n(&image_opt_total_count_limit,
+	    __ATOMIC_ACQUIRE));
+}
+
+uint64_t
+image_get_evict_epoch(void)
+{
+	return (__atomic_load_n(&image_evict_epoch, __ATOMIC_SEQ_CST));
+}
+
+int
+image_is_evicted(const struct image *im)
+{
+	if (im == NULL)
+		return (1);
+	return (__atomic_load_n(&im->evicted, __ATOMIC_ACQUIRE) != 0);
+}
+
+static struct image *
+image_find_locked(u_int id)
+{
+	struct image	find;
+
+	find.id = id;
+	return (RB_FIND(images, &images, &find));
+}
+
+static void
+image_touch_locked(struct image *im)
 {
 	for (; im != NULL; im = im->parent) {
-		if (TAILQ_FIRST(&all_images) != im) {
+		if (im->in_pool && TAILQ_FIRST(&all_images) != im) {
 			TAILQ_REMOVE(&all_images, im, all_entry);
 			TAILQ_INSERT_HEAD(&all_images, im, all_entry);
 		}
 	}
 }
 
-/* Find an image by its ID. */
-struct image *
-image_find(u_int id)
+/* Record use of an image and its parents. */
+void
+image_touch(struct image *im)
 {
-	struct image	find;
+	pthread_mutex_lock(&image_mutex);
+	image_touch_locked(im);
+	pthread_mutex_unlock(&image_mutex);
+}
 
-	find.id = id;
-	return (RB_FIND(images, &images, &find));
+/* Check whether an image ID currently exists in the live pool. */
+int
+image_exists(u_int id)
+{
+	int	found;
+
+	pthread_mutex_lock(&image_mutex);
+	found = (image_find_locked(id) != NULL);
+	pthread_mutex_unlock(&image_mutex);
+	return (found);
+}
+
+/* Find a live image by ID and acquire a reference to it. */
+struct image *
+image_find_ref(u_int id)
+{
+	struct image	*im;
+
+	pthread_mutex_lock(&image_mutex);
+	im = image_find_locked(id);
+	if (im != NULL) {
+		if (im->references == UINT_MAX)
+			fatalx("invalid image reference %u", im->id);
+		im->references++;
+	}
+	pthread_mutex_unlock(&image_mutex);
+	return (im);
 }
 
 /* Get the ID of an image. */
@@ -125,14 +225,14 @@ image_get_id(struct image *im)
 u_int
 image_get_order_id(struct image *im)
 {
-	return (im->order_id);
+	return (__atomic_load_n(&im->order_id, __ATOMIC_ACQUIRE));
 }
 
 /* Set the order ID on an image. */
 void
 image_set_order_id(struct image *im, u_int id)
 {
-	im->order_id = id;
+	__atomic_store_n(&im->order_id, id, __ATOMIC_RELEASE);
 }
 
 /* Get the type of an image. */
@@ -151,27 +251,31 @@ image_get_source(struct image *im)
 	return (im);
 }
 
-/* Remove an image and children. */
+/* Evict an image and its children from the live pool (tombstone until refs hit 0). */
 static void
-image_remove_all(struct image *im)
+image_evict_locked(struct image *im)
 {
-	struct image *child;
+	struct image	*child;
 
-	image_ref(im);
-	while ((child = TAILQ_FIRST(&im->children)) != NULL)
-		image_remove_all(child);
-	image_grid_remove_all(im);
-	image_free(im);
+	TAILQ_FOREACH(child, &im->children, child_entry)
+		image_evict_locked(child);
+	if (!im->in_pool)
+		return;
+	im->in_pool = 0;
+	__atomic_store_n(&im->evicted, 1, __ATOMIC_RELEASE);
+	RB_REMOVE(images, &images, im);
+	TAILQ_REMOVE(&all_images, im, all_entry);
+	image_count--;
+	if (im->parent == NULL)
+		image_size -= im->size;
 }
 
 /* Find the oldest image. */
 static struct image *
-image_find_oldest(struct image *keep, size_t size)
+image_find_oldest_locked(struct image *keep, size_t size, size_t limit)
 {
 	struct image	*im, *parent;
-	size_t		 limit;
 
-	limit = options_get_number(global_options, "image-total-size-limit");
 	TAILQ_FOREACH_REVERSE(im, &all_images, image_list, all_entry) {
 		if (im->parent != NULL &&
 		    (image_size > limit || size > limit - image_size))
@@ -188,57 +292,47 @@ image_find_oldest(struct image *keep, size_t size)
 
 /* Is there enough space for this image? */
 static int
-image_can_add(size_t size)
+image_can_add_locked(size_t size, u_int count_limit, size_t size_limit)
 {
-	u_int	count;
-	size_t	limit;
-
-	count = options_get_number(global_options, "image-total-count-limit");
-	if (image_count >= count)
+	if (image_count >= count_limit)
 		return (0);
-	limit = options_get_number(global_options, "image-total-size-limit");
-	if (image_size > limit || size > limit - image_size)
+	if (image_size > size_limit || size > size_limit - image_size)
 		return (0);
 	return (1);
 }
 
-/* Check limits and remove images if needed. */
+/* Check limits and evict oldest images if needed (caller holds image_mutex). */
 static int
-image_check_limits(struct image *keep, size_t size)
+image_check_limits_locked(struct image *keep, size_t size, u_int count_limit,
+    size_t size_limit, int *evicted_out)
 {
 	struct image	*oldest;
-	struct client	*c;
-	size_t		 limit;
 
-	limit = options_get_number(global_options, "image-total-size-limit");
-	if (size > limit)
+	if (size > size_limit)
 		return (-1);
-	if (image_can_add(size))
+	if (image_can_add_locked(size, count_limit, size_limit))
 		return (0);
 
-	TAILQ_FOREACH(c, &clients, entry)
-		image_tty_free(&c->tty, 1);
-	while (!image_can_add(size)) {
+	while (!image_can_add_locked(size, count_limit, size_limit)) {
 		u_int	prev_count = image_count;
 		size_t	prev_size = image_size;
 
-		oldest = image_find_oldest(keep, size);
+		oldest = image_find_oldest_locked(keep, size, size_limit);
 		if (oldest == NULL)
 			break;
-		image_remove_all(oldest);
+		image_evict_locked(oldest);
+		*evicted_out = 1;
 		if (image_count == prev_count && image_size == prev_size)
 			break;
 	}
-	TAILQ_FOREACH(c, &clients, entry)
-		server_redraw_client(c);
-	if (!image_can_add(size))
+	if (!image_can_add_locked(size, count_limit, size_limit))
 		return (-1);
 	return (0);
 }
 
-/* Allocate an image and assign a unique ID. */
+/* Allocate an image and assign a unique ID (caller holds image_mutex). */
 static struct image *
-image_alloc(enum image_type type, struct image_geom *ig, size_t stride,
+image_alloc_locked(enum image_type type, struct image_geom *ig, size_t stride,
     u_char *pixels)
 {
 	struct image	*im;
@@ -248,13 +342,14 @@ image_alloc(enum image_type type, struct image_geom *ig, size_t stride,
 		if (++image_next_id == 0)
 			image_next_id++;
 		id = image_next_id;
-	} while (image_find(id) != NULL);
+	} while (image_find_locked(id) != NULL);
 
 	im = xcalloc(1, sizeof *im);
 	im->id = id;
 	im->type = type;
 	im->references = 1;
 	im->order_id = id;
+	im->in_pool = 1;
 	im->geom = *ig;
 	im->stride = stride;
 	im->size = (ig->src_h - 1) * stride + ig->src_w * 4;
@@ -280,9 +375,11 @@ image_create_with_parent(enum image_type type, struct image *parent,
     struct image_geom *ig, size_t stride, u_char *pixels)
 {
 	struct image	*im;
-	size_t		 size = 0, limit;
+	size_t		 size = 0, limit, total_size_limit;
+	u_int		 total_count_limit;
+	int		 evicted = 0;
 
-	limit = options_get_number(global_options, "image-size-limit");
+	limit = image_get_size_limit();
 	if (ig->src_w == 0 || ig->src_h == 0)
 		return (NULL);
 	if (ig->canvas_width == 0 || ig->canvas_height == 0)
@@ -298,23 +395,47 @@ image_create_with_parent(enum image_type type, struct image *parent,
 	if (ig->scaled_width <= 0 || ig->scaled_height <= 0)
 		return (NULL);
 
-	/* Check limits before allocating the image. */
 	if (parent == NULL)
 		size = (ig->src_h - 1) * stride + ig->src_w * 4;
-	if (image_check_limits(parent, size) != 0)
-		return (NULL);
+	total_count_limit = image_get_total_count_limit();
+	total_size_limit = image_get_total_size_limit();
 
-	im = image_alloc(type, ig, stride, pixels);
+	pthread_mutex_lock(&image_mutex);
+	if (parent != NULL && !parent->in_pool) {
+		pthread_mutex_unlock(&image_mutex);
+		return (NULL);
+	}
+	if (image_check_limits_locked(parent, size, total_count_limit,
+	    total_size_limit, &evicted) != 0) {
+		pthread_mutex_unlock(&image_mutex);
+		if (evicted) {
+			__atomic_add_fetch(&image_evict_epoch, 1,
+			    __ATOMIC_SEQ_CST);
+			pane_actor_notify_image_evict();
+		}
+		return (NULL);
+	}
+
+	im = image_alloc_locked(type, ig, stride, pixels);
 	im->parent = parent;
 	if (parent == NULL)
 		image_size += im->size;
 	else {
-		im->order_id = parent->order_id;
+		im->order_id = __atomic_load_n(&parent->order_id,
+		    __ATOMIC_ACQUIRE);
 		TAILQ_INSERT_TAIL(&parent->children, im, child_entry);
-		image_ref(parent);
+		if (parent->references == UINT_MAX)
+			fatalx("invalid image reference %u", parent->id);
+		parent->references++;
 	}
 	TAILQ_INSERT_HEAD(&all_images, im, all_entry);
-	image_touch(im);
+	image_touch_locked(im);
+	pthread_mutex_unlock(&image_mutex);
+
+	if (evicted) {
+		__atomic_add_fetch(&image_evict_epoch, 1, __ATOMIC_SEQ_CST);
+		pane_actor_notify_image_evict();
+	}
 	return (im);
 }
 
@@ -322,30 +443,46 @@ image_create_with_parent(enum image_type type, struct image *parent,
 void
 image_ref(struct image *im)
 {
+	pthread_mutex_lock(&image_mutex);
 	if (im->references == UINT_MAX)
 		fatalx("invalid image reference %u", im->id);
 	im->references++;
+	pthread_mutex_unlock(&image_mutex);
+}
+
+static void
+image_free_locked(struct image *im)
+{
+	if (im->references == 0)
+		fatalx("invalid image reference %u", im->id);
+	if (--im->references == 0) {
+		if (im->in_pool) {
+			im->in_pool = 0;
+			RB_REMOVE(images, &images, im);
+			TAILQ_REMOVE(&all_images, im, all_entry);
+			image_count--;
+			if (im->parent == NULL)
+				image_size -= im->size;
+		}
+		if (im->parent == NULL) {
+			free(im->pixels);
+		} else {
+			TAILQ_REMOVE(&im->parent->children, im, child_entry);
+			image_free_locked(im->parent);
+		}
+		free(im);
+	}
 }
 
 /* Free an image. */
 void
 image_free(struct image *im)
 {
-	if (im->references == 0)
-		fatalx("invalid image reference %u", im->id);
-	if (--im->references == 0) {
-		RB_REMOVE(images, &images, im);
-		TAILQ_REMOVE(&all_images, im, all_entry);
-		image_count--;
-		if (im->parent == NULL) {
-			image_size -= im->size;
-			free(im->pixels);
-		} else {
-			TAILQ_REMOVE(&im->parent->children, im, child_entry);
-			image_free(im->parent);
-		}
-		free(im);
-	}
+	if (im == NULL)
+		return;
+	pthread_mutex_lock(&image_mutex);
+	image_free_locked(im);
+	pthread_mutex_unlock(&image_mutex);
 }
 
 /* Get the image geometry. */
@@ -633,24 +770,31 @@ image_checkpoint_restore_one(const struct stg_image_data *d,
 	 * eviction, so images that legitimately pre-dated a lowered limit
 	 * survive live upgrade cleanly and never stall the eviction loop.
 	 */
+	pthread_mutex_lock(&image_mutex);
 	if (parent == NULL) {
-		if (d->pixels == NULL || d->size == 0)
+		if (d->pixels == NULL || d->size == 0) {
+			pthread_mutex_unlock(&image_mutex);
 			return (NULL);
+		}
 		pix = xmalloc(d->size);
 		memcpy(pix, d->pixels, d->size);
-		im = image_alloc((enum image_type)d->type, &ig, d->stride, pix);
+		im = image_alloc_locked((enum image_type)d->type, &ig,
+		    d->stride, pix);
 		im->size = d->size;
 		im->parent = NULL;
 		image_size += im->size;
 	} else {
-		im = image_alloc((enum image_type)d->type, &ig, d->stride,
-		    parent->pixels + d->pixel_offset);
+		im = image_alloc_locked((enum image_type)d->type, &ig,
+		    d->stride, parent->pixels + d->pixel_offset);
 		im->parent = parent;
 		TAILQ_INSERT_TAIL(&parent->children, im, child_entry);
-		image_ref(parent);
+		if (parent->references == UINT_MAX)
+			fatalx("invalid image reference %u", parent->id);
+		parent->references++;
 	}
 	TAILQ_INSERT_HEAD(&all_images, im, all_entry);
-	image_touch(im);
-	image_set_order_id(im, d->order_id);
+	image_touch_locked(im);
+	im->order_id = d->order_id;
+	pthread_mutex_unlock(&image_mutex);
 	return (im);
 }

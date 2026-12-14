@@ -484,11 +484,9 @@ main(int argc, char **argv)
 			flags |= CLIENT_NOFORK;
 			break;
 		case 'C':
-			if (flags & CLIENT_CONTROL)
-				flags |= CLIENT_CONTROLCONTROL;
-			else
-				flags |= CLIENT_CONTROL;
-			break;
+			fprintf(stderr,
+			    "control mode (-C/-CC) has been removed in tmux io256\n");
+			exit(1);
 		case 'f':
 			if (!fflag) {
 				fflag = 1;

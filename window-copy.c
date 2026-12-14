@@ -102,6 +102,8 @@ static void	window_copy_cstrtocellpos(struct grid *, u_int, u_int *,
 		    u_int *, const char *);
 static int	window_copy_search_marks(struct window_mode_entry *,
 		    struct screen *, int, int);
+static void	window_copy_move_after_search_mark(
+		    struct window_copy_mode_data *, u_int *, u_int *, int);
 static void	window_copy_clear_marks(struct window_mode_entry *);
 static int	window_copy_is_lowercase(const char *);
 static void	window_copy_search_back_overlap(struct grid *, regex_t *,
@@ -109,9 +111,10 @@ static void	window_copy_search_back_overlap(struct grid *, regex_t *,
 static int	window_copy_search_jump(struct window_mode_entry *,
 		    struct grid *, struct grid *, u_int, u_int, u_int, int, int,
 		    int, int);
-static int	window_copy_search(struct window_mode_entry *, int, int);
-static int	window_copy_search_up(struct window_mode_entry *, int);
-static int	window_copy_search_down(struct window_mode_entry *, int);
+static int	window_copy_search_ex(struct window_mode_entry *, int, int,
+		    u_int, int, u_int, u_int, u_int);
+static int	window_copy_search_submit_marks(struct window_mode_entry *,
+		    struct screen *, int, int);
 static void	window_copy_goto_line(struct window_mode_entry *, const char *);
 static void	window_copy_update_cursor(struct window_mode_entry *, u_int,
 		    u_int, int);
@@ -149,7 +152,7 @@ static void	window_copy_clear_selection(struct window_mode_entry *);
 static u_int	window_copy_copy_line_length(struct window_mode_entry *,
 		    u_int, int *);
 static void	window_copy_copy_line(struct window_mode_entry *, char **,
-		    size_t *, u_int, u_int, u_int);
+		    size_t *, size_t *, u_int, u_int, u_int);
 static int	window_copy_in_set(struct window_mode_entry *, u_int, u_int,
 		    const char *);
 static u_int	window_copy_find_length(struct window_mode_entry *, u_int);
@@ -377,6 +380,11 @@ struct window_copy_mode_data {
 	int		 searchy;
 	int		 searcho;
 	u_char		 searchgen;
+	uint64_t	 search_jump_token;
+	uint64_t	 search_marks_token;
+	u_int		 search_anchor_x;
+	u_int		 search_anchor_y;
+	int		 search_has_anchor;
 
 	int		 timeout;	/* search has timed out */
 #define WINDOW_COPY_SEARCH_TIMEOUT 10000
@@ -477,10 +485,10 @@ window_copy_clone_screen(struct screen *src, struct screen *hint, u_int *cx,
 
 /* The retained history root and small new viewport replace the backing. */
 static int
-window_copy_sync_backing(struct window_mode_entry *wme)
+window_copy_sync_backing(struct window_mode_entry *wme, struct screen *src)
 {
 	struct window_copy_mode_data *data = wme->data;
-	struct screen *src = &wme->swp->base, *dst = data->backing;
+	struct screen *dst = data->backing;
 	struct grid *sg = src->grid, *dg = dst->grid;
 
 	if (data->viewmode || wme->swp != wme->wp ||
@@ -503,7 +511,6 @@ window_copy_common_init(struct window_mode_entry *wme)
 	struct window_pane		*wp = wme->wp;
 	struct window_copy_mode_data	*data;
 	struct options			*oo = wp->window->options;
-	struct screen			*base = &wp->base;
 	struct screen			*s;
 
 	wme->data = data = xcalloc(1, sizeof *data);
@@ -534,7 +541,7 @@ window_copy_common_init(struct window_mode_entry *wme)
 	data->jumpchar = NULL;
 	data->line_numbers = 1;
 
-	screen_init(s, screen_size_x(base), screen_size_y(base), 0);
+	screen_init(s, wp->sx, wp->sy, 0);
 	screen_set_copy_cursor(s, oo);
 	data->modekeys = options_get_number(oo, "mode-keys");
 
@@ -551,11 +558,13 @@ window_copy_init(struct window_mode_entry *wme,
 {
 	struct window_pane		*wp = wme->swp;
 	struct window_copy_mode_data	*data;
-	struct screen			*base = &wp->base;
+	struct screen			*snap, *base;
 	struct screen_write_ctx		 ctx;
 	u_int				 i, cx, cy;
 
 	data = window_copy_common_init(wme);
+	snap = pane_actor_capture_snapshot(wp, 1);
+	base = snap != NULL ? snap : &wp->base;
 	data->backing = window_copy_clone_screen(base, &data->screen, &cx, &cy,
 	    wme->swp != wme->wp);
 
@@ -576,6 +585,7 @@ window_copy_init(struct window_mode_entry *wme,
 		hyperlinks_free(data->screen.hyperlinks);
 		data->screen.hyperlinks = hyperlinks_copy(base->hyperlinks);
 	}
+	pane_actor_snapshot_free(snap);
 	window_copy_update_view(wme);
 	data->screen.cx = window_copy_cursor_offset(wme, data->cx);
 	data->screen.cy = data->cy;
@@ -606,15 +616,14 @@ window_copy_view_init(struct window_mode_entry *wme,
 {
 	struct window_pane		*wp = wme->wp;
 	struct window_copy_mode_data	*data;
-	struct screen			*base = &wp->base;
-	u_int				 sx = screen_size_x(base);
+	u_int				 sx = wp->sx;
 
 	data = window_copy_common_init(wme);
 	data->viewmode = 1;
 	data->line_numbers = 0;
 
 	data->backing = xmalloc(sizeof *data->backing);
-	screen_init(data->backing, sx, screen_size_y(base), UINT_MAX);
+	screen_init(data->backing, sx, wp->sy, UINT_MAX);
 	data->ictx = input_init(NULL, NULL);
 	data->mx = data->cx;
 	data->my = screen_hsize(data->backing) + data->cy - data->oy;
@@ -628,6 +637,7 @@ window_copy_free(struct window_mode_entry *wme)
 {
 	struct window_copy_mode_data	*data = wme->data;
 
+	pane_actor_cancel_search_jobs(wme->wp, PANE_SEARCH_CANCEL_ALL);
 	evtimer_del(&data->dragtimer);
 	evtimer_del(&data->refresh_timer);
 
@@ -638,6 +648,10 @@ window_copy_free(struct window_mode_entry *wme)
 
 	if (data->ictx != NULL)
 		input_free(data->ictx);
+	if (data->backing->write_list != NULL)
+		screen_write_free_list(data->backing);
+	pane_actor_retire_grid(data->backing->grid);
+	data->backing->grid = NULL;
 	screen_free(data->backing);
 	free(data->backing);
 
@@ -1182,8 +1196,16 @@ window_copy_size_changed(struct window_mode_entry *wme)
 	window_copy_write_lines(wme, &ctx, 0, screen_size_y(s));
 	screen_write_stop(&ctx);
 
-	if (search && !data->timeout)
-		window_copy_search_marks(wme, NULL, data->searchregex, 0);
+	if (search && !data->timeout) {
+		if (data->backing->grid->hsize >= 4096 &&
+		    window_copy_search_submit_marks(wme, NULL,
+		    data->searchregex, data->searchindex))
+			window_copy_search_marks(wme, NULL,
+			    data->searchregex, 1);
+		else
+			window_copy_search_marks(wme, NULL,
+			    data->searchregex, 0);
+	}
 	data->searchx = data->cx;
 	data->searchy = data->cy;
 	data->searcho = data->oy;
@@ -1260,51 +1282,43 @@ window_copy_resize(struct window_mode_entry *wme, u_int sx, u_int sy)
 		data->resize_token = 0;
 		return;
 	}
-	if (!data->viewmode && grid_worker_eligible(gd) && gd->hsize >= 4096 &&
-	    gd->sx != sx && pane_actor_resize_copy(wme->wp))
-		return;
+	if (!data->viewmode && gd->hsize >= 4096 && gd->sx != sx) {
+		u_int cx, cy;
+
+		window_copy_resize_position(data, &cx, &cy);
+		if (++window_copy_resize_token == 0)
+			window_copy_resize_token++;
+		data->resize_token = window_copy_resize_token;
+		if (pane_actor_submit_copy_job(wme->wp, data->backing, sx, sy,
+		    cx, cy, data->mx, data->my, data->resize_token)) {
+			data->search_jump_token = 0;
+			data->search_marks_token = 0;
+			pane_actor_cancel_search_jobs(wme->wp,
+			    PANE_SEARCH_CANCEL_ALL);
+			return;
+		}
+		data->resize_token = 0;
+	}
 	window_copy_resize_now(wme, sx, sy);
-}
-
-int
-window_copy_actor_submit(struct window_pane *wp, struct pane_actor *actor)
-{
-	struct window_mode_entry *wme = TAILQ_FIRST(&wp->modes);
-	struct window_copy_mode_data *data;
-	u_int cx, cy;
-
-	if (wme == NULL || wme->mode->resize != window_copy_resize)
-		return (0);
-	data = wme->data;
-	if (data->viewmode)
-		return (0);
-	if (screen_size_x(&data->screen) == wp->sx &&
-	    screen_size_y(&data->screen) == wp->sy)
-		return (0);
-	window_copy_resize_position(data, &cx, &cy);
-	if (++window_copy_resize_token == 0)
-		window_copy_resize_token++;
-	data->resize_token = window_copy_resize_token;
-	if (pane_actor_submit_copy_job(actor, data->backing, wp->sx, wp->sy,
-	    cx, cy, data->resize_token))
-		return (1);
-	window_copy_resize_now(wme, wp->sx, wp->sy);
-	return (0);
 }
 
 void
 window_copy_actor_rollback(struct window_pane *wp)
 {
-	struct window_mode_entry *wme = TAILQ_FIRST(&wp->modes);
+	struct window_mode_entry *wme;
 	struct window_copy_mode_data *data;
 
-	if (wme == NULL || wme->mode->resize != window_copy_resize)
-		return;
-	data = wme->data;
-	if (data->resize_token == 0)
-		return;
-	data->resize_token = 0;
-	window_copy_resize(wme, wp->sx, wp->sy);
+	TAILQ_FOREACH(wme, &wp->modes, entry) {
+		if (wme->mode->resize != window_copy_resize)
+			continue;
+		data = wme->data;
+		data->search_jump_token = 0;
+		data->search_marks_token = 0;
+		if (wme == TAILQ_FIRST(&wp->modes) && data->resize_token != 0) {
+			data->resize_token = 0;
+			window_copy_resize(wme, wp->sx, wp->sy);
+		}
+	}
 }
 
 int
@@ -2709,13 +2723,12 @@ window_copy_cmd_search_again(struct window_copy_cmd_state *cs)
 	struct window_copy_mode_data	*data = wme->data;
 	u_int				 np = wme->prefix;
 
-	if (data->searchtype == WINDOW_COPY_SEARCHUP) {
-		for (; np != 0; np--)
-			window_copy_search_up(wme, data->searchregex);
-	} else if (data->searchtype == WINDOW_COPY_SEARCHDOWN) {
-		for (; np != 0; np--)
-			window_copy_search_down(wme, data->searchregex);
-	}
+	if (data->searchtype == WINDOW_COPY_SEARCHUP)
+		window_copy_search_ex(wme, 0, data->searchregex, np, 0,
+		    0, 0, 0);
+	else if (data->searchtype == WINDOW_COPY_SEARCHDOWN)
+		window_copy_search_ex(wme, 1, data->searchregex, np, 0,
+		    0, 0, 0);
 	return (WINDOW_COPY_CMD_MOVE);
 }
 
@@ -2726,13 +2739,12 @@ window_copy_cmd_search_reverse(struct window_copy_cmd_state *cs)
 	struct window_copy_mode_data	*data = wme->data;
 	u_int				 np = wme->prefix;
 
-	if (data->searchtype == WINDOW_COPY_SEARCHUP) {
-		for (; np != 0; np--)
-			window_copy_search_down(wme, data->searchregex);
-	} else if (data->searchtype == WINDOW_COPY_SEARCHDOWN) {
-		for (; np != 0; np--)
-			window_copy_search_up(wme, data->searchregex);
-	}
+	if (data->searchtype == WINDOW_COPY_SEARCHUP)
+		window_copy_search_ex(wme, 1, data->searchregex, np, 0,
+		    0, 0, 0);
+	else if (data->searchtype == WINDOW_COPY_SEARCHDOWN)
+		window_copy_search_ex(wme, 0, data->searchregex, np, 0,
+		    0, 0, 0);
 	return (WINDOW_COPY_CMD_MOVE);
 }
 
@@ -3182,8 +3194,7 @@ window_copy_cmd_search_backward(struct window_copy_cmd_state *cs)
 		data->searchtype = WINDOW_COPY_SEARCHUP;
 		data->searchregex = 1;
 		data->timeout = 0;
-		for (; np != 0; np--)
-			window_copy_search_up(wme, 1);
+		window_copy_search_ex(wme, 0, 1, np, 0, 0, 0, 0);
 	}
 	return (WINDOW_COPY_CMD_MOVE);
 }
@@ -3202,8 +3213,7 @@ window_copy_cmd_search_backward_text(struct window_copy_cmd_state *cs)
 		data->searchtype = WINDOW_COPY_SEARCHUP;
 		data->searchregex = 0;
 		data->timeout = 0;
-		for (; np != 0; np--)
-			window_copy_search_up(wme, 0);
+		window_copy_search_ex(wme, 0, 0, np, 0, 0, 0, 0);
 	}
 	return (WINDOW_COPY_CMD_MOVE);
 }
@@ -3222,8 +3232,7 @@ window_copy_cmd_search_forward(struct window_copy_cmd_state *cs)
 		data->searchtype = WINDOW_COPY_SEARCHDOWN;
 		data->searchregex = 1;
 		data->timeout = 0;
-		for (; np != 0; np--)
-			window_copy_search_down(wme, 1);
+		window_copy_search_ex(wme, 1, 1, np, 0, 0, 0, 0);
 	}
 	return (WINDOW_COPY_CMD_MOVE);
 }
@@ -3242,8 +3251,7 @@ window_copy_cmd_search_forward_text(struct window_copy_cmd_state *cs)
 		data->searchtype = WINDOW_COPY_SEARCHDOWN;
 		data->searchregex = 0;
 		data->timeout = 0;
-		for (; np != 0; np--)
-			window_copy_search_down(wme, 0);
+		window_copy_search_ex(wme, 1, 0, np, 0, 0, 0, 0);
 	}
 	return (WINDOW_COPY_CMD_MOVE);
 }
@@ -3266,7 +3274,7 @@ window_copy_cmd_search_incremental(struct window_copy_cmd_state *cs,
 	struct window_copy_mode_data	*data = wme->data;
 	const char			*arg0 = args_string(cs->wargs, 0);
 	const char			*ss = data->searchstr;
-	u_int				 saved_cx, saved_cy, saved_oy, limit;
+	u_int				 saved_cx = 0, saved_cy = 0, saved_oy = 0, limit;
 	int				 found, keys;
 	char				 prefix;
 	enum window_copy_cmd_action	 action = WINDOW_COPY_CMD_MOVE;
@@ -3318,9 +3326,13 @@ window_copy_cmd_search_incremental(struct window_copy_cmd_state *cs,
 	free(data->searchstr);
 	data->searchstr = xstrdup(arg0);
 	if (data->searchtype == WINDOW_COPY_SEARCHUP)
-		found = window_copy_search_up(wme, regex);
+		found = window_copy_search_ex(wme, 0, regex, 1, 1,
+		    saved_cx, saved_cy, saved_oy);
 	else
-		found = window_copy_search_down(wme, regex);
+		found = window_copy_search_ex(wme, 1, regex, 1, 1,
+		    saved_cx, saved_cy, saved_oy);
+	if (found == 2)
+		return (action);
 	if (!found) {
 		if (keys == MODEKEY_EMACS) {
 			data->cx = saved_cx;
@@ -3376,24 +3388,31 @@ window_copy_do_refresh(struct window_mode_entry *wme, int follow)
 {
 	struct window_pane		*wp = wme->swp;
 	struct window_copy_mode_data	*data = wme->data;
+	struct screen			*snap, *src;
 	u_int				 oy_from_top;
 
 	if (data->resize_token != 0)
 		return (0); /* Retry on the next refresh tick after publication. */
 
-	/* Ensure wp->base has a fresh full-history snapshot (not a viewport shell). */
-	pane_actor_sync_screen(wp, 1);
+	/* Capture isolated full-history COW snapshot without touching wp->base. */
+	snap = pane_actor_capture_snapshot(wp, 1);
+	src = snap != NULL ? snap : &wp->base;
 
 	if (data->oy > screen_hsize(data->backing))
 		data->oy = screen_hsize(data->backing);
 	oy_from_top = screen_hsize(data->backing) - data->oy;
 
-	if (!window_copy_sync_backing(wme)) {
+	if (!window_copy_sync_backing(wme, src)) {
+		if (data->backing->write_list != NULL)
+			screen_write_free_list(data->backing);
+		pane_actor_retire_grid(data->backing->grid);
+		data->backing->grid = NULL;
 		screen_free(data->backing);
 		free(data->backing);
-		data->backing = window_copy_clone_screen(&wp->base,
+		data->backing = window_copy_clone_screen(src,
 		    &data->screen, NULL, NULL, wme->swp != wme->wp);
 	}
+	pane_actor_snapshot_free(snap);
 
 	if (follow) {
 		data->cy = screen_size_y(&data->screen) - 1;
@@ -3504,6 +3523,11 @@ window_copy_cmd_refresh_now(struct window_copy_cmd_state *cs)
 	if (!window_copy_do_refresh(wme, follow))
 		return (WINDOW_COPY_CMD_NOTHING);
 	wp->flags &= ~PANE_UNSEENCHANGES;
+#ifdef ENABLE_IMAGES
+	if (data->backing->grid->images != NULL ||
+	    data->screen.grid->images != NULL)
+		data->image_base_set = 0;
+#endif
 
 	return (WINDOW_COPY_CMD_REDRAW);
 }
@@ -4382,18 +4406,27 @@ window_copy_command(struct window_mode_entry *wme, struct client *c,
 		}
 	}
 
-	if (strncmp(command, "search-", 7) != 0 && data->searchmark != NULL) {
-		keys = options_get_number(wp->window->options, "mode-keys");
-		if (clear == WINDOW_COPY_CMD_CLEAR_EMACS_ONLY &&
-		    keys == MODEKEY_VI)
-			clear = WINDOW_COPY_CMD_CLEAR_NEVER;
-		if (clear != WINDOW_COPY_CMD_CLEAR_NEVER) {
-			window_copy_clear_marks(wme);
-			data->searchx = -1;
-			data->searchy = -1;
+	if (strncmp(command, "search-", 7) != 0) {
+		data->search_has_anchor = 0;
+		if (data->search_jump_token != 0) {
+			data->search_jump_token = 0;
+			pane_actor_cancel_search_jobs(wp,
+			    PANE_SEARCH_CANCEL_JUMP);
 		}
-		if (action == WINDOW_COPY_CMD_MOVE)
-			action = WINDOW_COPY_CMD_REDRAW;
+		if (data->searchmark != NULL || data->search_marks_token != 0) {
+			keys = options_get_number(wp->window->options,
+			    "mode-keys");
+			if (clear == WINDOW_COPY_CMD_CLEAR_EMACS_ONLY &&
+			    keys == MODEKEY_VI)
+				clear = WINDOW_COPY_CMD_CLEAR_NEVER;
+			if (clear != WINDOW_COPY_CMD_CLEAR_NEVER) {
+				window_copy_clear_marks(wme);
+				data->searchx = -1;
+				data->searchy = -1;
+			}
+			if (action == WINDOW_COPY_CMD_MOVE)
+				action = WINDOW_COPY_CMD_REDRAW;
+		}
 	}
 	wme->prefix = 1;
 
@@ -4767,48 +4800,56 @@ window_copy_search_rl_regex(struct grid *gd, u_int *ppx, u_int *psx, u_int py,
 }
 
 static const char *
-window_copy_cellstring(const struct grid_line *gl, u_int px, size_t *size,
-    int *allocated)
+window_copy_cellstring_buf(const struct grid_line *gl, u_int px,
+    struct utf8_data *ud, size_t *size)
 {
-	static struct utf8_data	 ud;
-	struct grid_cell_entry	*gce;
-	char			*copy;
+	const struct grid_cell_entry	*gce;
 
 	if (px >= gl->cellsize) {
 		*size = 1;
-		*allocated = 0;
 		return (" ");
 	}
 
 	gce = &gl->celldata[px];
 	if (gce->flags & GRID_FLAG_PADDING) {
 		*size = 0;
-		*allocated = 0;
 		return (NULL);
 	}
 	if (~gce->flags & GRID_FLAG_EXTENDED) {
 		*size = 1;
-		*allocated = 0;
-		return (&gce->data.data);
+		return ((const char *)&gce->data.data);
 	}
 	if (gce->flags & GRID_FLAG_TAB) {
 		*size = 1;
-		*allocated = 0;
 		return ("\t");
 	}
 
-	utf8_to_data(gl->extddata[gce->offset].data, &ud);
-	if (ud.size == 0) {
+	utf8_to_data(gl->extddata[gce->offset].data, ud);
+	if (ud->size == 0) {
 		*size = 0;
-		*allocated = 0;
 		return (NULL);
 	}
-	*size = ud.size;
-	*allocated = 1;
+	*size = ud->size;
+	return ((const char *)ud->data);
+}
 
-	copy = xmalloc(ud.size);
-	memcpy(copy, ud.data, ud.size);
-	return (copy);
+static const char *
+window_copy_cellstring(const struct grid_line *gl, u_int px, size_t *size,
+    int *allocated)
+{
+	struct utf8_data	 ud;
+	const char		*s;
+	char			*copy;
+
+	s = window_copy_cellstring_buf(gl, px, &ud, size);
+	if (s == (const char *)ud.data) {
+		*allocated = 1;
+		copy = xmalloc(ud.size);
+		memcpy(copy, ud.data, ud.size);
+		return (copy);
+	}
+	*allocated = 0;
+	return (s);
 }
 
 /* Find last match in given range. */
@@ -4870,8 +4911,8 @@ window_copy_stringify(struct grid *gd, u_int py, u_int first, u_int last,
 	u_int			 ax, bx, newsize = *size;
 	const struct grid_line	*gl;
 	const char		*d;
+	struct utf8_data	 ud;
 	size_t			 bufsize = 1024, dlen;
-	int			 allocated;
 
 	while (bufsize < newsize)
 		bufsize *= 2;
@@ -4884,7 +4925,7 @@ window_copy_stringify(struct grid *gd, u_int py, u_int first, u_int last,
 	}
 	bx = *size - 1;
 	for (ax = first; ax < last; ax++) {
-		d = window_copy_cellstring(gl, ax, &dlen, &allocated);
+		d = window_copy_cellstring_buf(gl, ax, &ud, &dlen);
 		newsize += dlen;
 		while (bufsize < newsize) {
 			bufsize *= 2;
@@ -4896,8 +4937,6 @@ window_copy_stringify(struct grid *gd, u_int py, u_int first, u_int last,
 			memcpy(buf + bx, d, dlen);
 			bx += dlen;
 		}
-		if (allocated)
-			free((void *)d);
 	}
 	buf[newsize - 1] = '\0';
 
@@ -4966,7 +5005,7 @@ window_copy_cstrtocellpos(struct grid *gd, u_int ncells, u_int *ppx, u_int *ppy,
 					break;
 				}
 				pos++;
-			} else {
+			} else if (dlen != 0) {
 				if (dlen > len - pos)
 					dlen = len - pos;
 				if (memcmp(str + pos, d, dlen) != 0) {
@@ -5088,40 +5127,52 @@ window_copy_search_back_overlap(struct grid *gd, regex_t *preg, u_int *ppx,
 	}
 }
 
+static uint64_t window_copy_search_token;
+
+static int
+window_copy_search_compile_regex(struct grid *sgd, int cis, regex_t *reg)
+{
+	char	*sbuf;
+	u_int	 ssize = 1;
+	int	 cflags = REG_EXTENDED;
+
+	sbuf = xmalloc(ssize);
+	sbuf[0] = '\0';
+	sbuf = window_copy_stringify(sgd, 0, 0, sgd->sx, sbuf, &ssize);
+	if (cis)
+		cflags |= REG_ICASE;
+	if (regcomp(reg, sbuf, cflags) != 0) {
+		free(sbuf);
+		return (-1);
+	}
+	free(sbuf);
+	return (0);
+}
+
 /*
- * Search for text stored in sgd starting from position fx,fy up to endline. If
- * found, jump to it. If cis then ignore case. The direction is 0 for searching
- * up, down otherwise. If wrap then go to begin/end of grid and try again if
- * not found.
+ * Pure, read-only search routine safe to run on P4 background workers.
+ * Checks cancel_ptr every 256 rows for sub-millisecond cooperative cancellation.
  */
 static int
-window_copy_search_jump(struct window_mode_entry *wme, struct grid *gd,
-    struct grid *sgd, u_int fx, u_int fy, u_int endline, int cis, int wrap,
-    int direction, int regex)
+window_copy_search_find_jump(struct grid *gd, struct grid *sgd, regex_t *reg,
+    u_int fx, u_int fy, u_int endline, int cis, int wrap, int direction,
+    int regex, u_int *out_px, u_int *out_py, const int *cancel_ptr,
+    int *cancelled_out)
 {
-	u_int	 i, px, sx, ssize = 1;
-	int	 found = 0, cflags = REG_EXTENDED;
-	char	*sbuf;
-	regex_t	 reg;
-
-	if (regex) {
-		sbuf = xmalloc(ssize);
-		sbuf[0] = '\0';
-		sbuf = window_copy_stringify(sgd, 0, 0, sgd->sx, sbuf, &ssize);
-		if (cis)
-			cflags |= REG_ICASE;
-		if (regcomp(&reg, sbuf, cflags) != 0) {
-			free(sbuf);
-			return (0);
-		}
-		free(sbuf);
-	}
+	u_int	 i, px = 0, sx = 0, scanned = 0;
+	int	 found = 0;
 
 	if (direction) {
 		for (i = fy; i <= endline; i++) {
+			if (cancel_ptr != NULL && ((scanned++ & 255) == 0) &&
+			    __atomic_load_n(cancel_ptr, __ATOMIC_ACQUIRE)) {
+				if (cancelled_out != NULL)
+					*cancelled_out = 1;
+				return (0);
+			}
 			if (regex) {
 				found = window_copy_search_lr_regex(gd,
-				    &px, &sx, i, fx, gd->sx, &reg);
+				    &px, &sx, i, fx, gd->sx, reg);
 			} else {
 				found = window_copy_search_lr(gd, sgd,
 				    &px, i, fx, gd->sx, cis);
@@ -5132,12 +5183,18 @@ window_copy_search_jump(struct window_mode_entry *wme, struct grid *gd,
 		}
 	} else {
 		for (i = fy + 1; endline < i; i--) {
+			if (cancel_ptr != NULL && ((scanned++ & 255) == 0) &&
+			    __atomic_load_n(cancel_ptr, __ATOMIC_ACQUIRE)) {
+				if (cancelled_out != NULL)
+					*cancelled_out = 1;
+				return (0);
+			}
 			if (regex) {
 				found = window_copy_search_rl_regex(gd,
-				    &px, &sx, i - 1, 0, fx + 1, &reg);
+				    &px, &sx, i - 1, 0, fx + 1, reg);
 				if (found) {
 					window_copy_search_back_overlap(gd,
-					    &reg, &px, &sx, &i, endline);
+					    reg, &px, &sx, &i, endline);
 				}
 			} else {
 				found = window_copy_search_rl(gd, sgd,
@@ -5150,20 +5207,514 @@ window_copy_search_jump(struct window_mode_entry *wme, struct grid *gd,
 			fx = gd->sx - 1;
 		}
 	}
+
+	if (found) {
+		*out_px = px;
+		*out_py = i;
+		return (1);
+	}
+	if (wrap) {
+		return (window_copy_search_find_jump(gd, sgd, reg,
+		    direction ? 0 : gd->sx - 1,
+		    direction ? 0 : gd->hsize + gd->sy - 1, fy, cis, 0,
+		    direction, regex, out_px, out_py, cancel_ptr,
+		    cancelled_out));
+	}
+	return (0);
+}
+
+/*
+ * Search for text stored in sgd starting from position fx,fy up to endline. If
+ * found, jump to it. If cis then ignore case. The direction is 0 for searching
+ * up, down otherwise. If wrap then go to begin/end of grid and try again if
+ * not found.
+ */
+static int
+window_copy_search_jump(struct window_mode_entry *wme, struct grid *gd,
+    struct grid *sgd, u_int fx, u_int fy, u_int endline, int cis, int wrap,
+    int direction, int regex)
+{
+	u_int	 px = 0, py = 0;
+	int	 found;
+	regex_t	 reg;
+
+	if (regex && window_copy_search_compile_regex(sgd, cis, &reg) != 0)
+		return (0);
+	found = window_copy_search_find_jump(gd, sgd, regex ? &reg : NULL,
+	    fx, fy, endline, cis, wrap, direction, regex, &px, &py, NULL, NULL);
 	if (regex)
 		regfree(&reg);
 
 	if (found) {
-		window_copy_scroll_to(wme, px, i, 1);
+		window_copy_scroll_to(wme, px, py, 1);
 		return (1);
 	}
-	if (wrap) {
-		return (window_copy_search_jump(wme, gd, sgd,
-		    direction ? 0 : gd->sx - 1,
-		    direction ? 0 : gd->hsize + gd->sy - 1, fy, cis, 0,
-		    direction, regex));
-	}
 	return (0);
+}
+
+static struct grid *
+window_copy_search_clone_needle(struct screen *ssp, const char *str)
+{
+	struct screen		 ss;
+	struct screen_write_ctx	 ctx;
+	struct grid		*sgrid;
+	u_int			 ssx;
+
+	if (ssp == NULL) {
+		ssx = screen_write_strlen("%s", str);
+		if (ssx == 0)
+			return (NULL);
+		screen_init(&ss, ssx, 1, 0);
+		screen_write_start(&ctx, &ss);
+		screen_write_nputs(&ctx, -1, &grid_default_cell, "%s", str);
+		screen_write_stop(&ctx);
+		ssp = &ss;
+	}
+	sgrid = grid_create(ssp->grid->sx, 1, 0);
+	grid_share_lines(sgrid, ssp->grid);
+	if (ssp == &ss)
+		screen_free(&ss);
+	return (sgrid);
+}
+
+static int
+window_copy_search_submit_jump(struct window_mode_entry *wme, struct screen *ssp,
+    int direction, int regex, u_int fx, u_int fy, u_int endline, int cis,
+    int wrapflag, int keys, int visible_only, u_int repeat, int is_incremental,
+    int skip_midmark, u_int saved_cx, u_int saved_cy, u_int saved_oy)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	struct pane_search_job		*job;
+	struct grid			*sgrid;
+
+	if (data->searchstr == NULL)
+		return (0);
+	sgrid = window_copy_search_clone_needle(ssp, data->searchstr);
+	if (sgrid == NULL)
+		return (0);
+
+	job = xcalloc(1, sizeof *job);
+	job->kind = PANE_SEARCH_KIND_JUMP;
+	if (++window_copy_search_token == 0)
+		window_copy_search_token++;
+	job->token = window_copy_search_token;
+	job->grid = grid_create(0, 0, gd->hlimit);
+	grid_share_lines(job->grid, gd);
+	job->sgrid = sgrid;
+	job->searchstr = xstrdup(data->searchstr);
+	job->fx = fx;
+	job->fy = fy;
+	job->endline = endline;
+	job->repeat = repeat;
+	job->direction = direction;
+	job->regex = regex;
+	job->cis = cis;
+	job->wrapflag = wrapflag;
+	job->keys = keys;
+	job->visible_only = visible_only;
+	job->is_incremental = is_incremental;
+	job->skip_midmark = skip_midmark;
+	job->saved_cx = saved_cx;
+	job->saved_cy = saved_cy;
+	job->saved_oy = saved_oy;
+
+	if (!pane_actor_submit_search_job(wme->wp, job)) {
+		pane_actor_search_job_free(job);
+		return (0);
+	}
+	data->search_jump_token = job->token;
+	return (1);
+}
+
+static int
+window_copy_search_submit_marks(struct window_mode_entry *wme,
+    struct screen *ssp, int regex, int oldindex)
+{
+	struct window_copy_mode_data	*data = wme->data;
+	struct grid			*gd = data->backing->grid;
+	struct pane_search_job		*job;
+	struct grid			*sgrid;
+
+	if (data->searchstr == NULL)
+		return (0);
+	sgrid = window_copy_search_clone_needle(ssp, data->searchstr);
+	if (sgrid == NULL)
+		return (0);
+
+	job = xcalloc(1, sizeof *job);
+	job->kind = PANE_SEARCH_KIND_MARKS;
+	if (++window_copy_search_token == 0)
+		window_copy_search_token++;
+	job->token = window_copy_search_token;
+	job->grid = grid_create(0, 0, gd->hlimit);
+	grid_share_lines(job->grid, gd);
+	job->sgrid = sgrid;
+	job->searchstr = xstrdup(data->searchstr);
+	job->regex = regex;
+	job->cis = window_copy_is_lowercase(data->searchstr);
+	job->oldindex = oldindex;
+
+	if (!pane_actor_submit_search_job(wme->wp, job)) {
+		pane_actor_search_job_free(job);
+		return (0);
+	}
+	data->search_marks_token = job->token;
+	return (1);
+}
+
+/* Execute a copy-mode async search job on a P4 background worker thread. */
+void
+window_copy_search_actor_run(struct pane_search_job *job, const int *cancel_ptr)
+{
+	struct grid		*gd = job->grid;
+	struct grid		*sgd = job->sgrid;
+	struct grid_cell	 gc;
+	regex_t			 reg;
+	u_int			 px, py, sx = gd->sx, end = gd->hsize + gd->sy;
+	u_int			 width, nfound = 0, k, step;
+	int			 found, trackpos = 1;
+	uint64_t		 tstart, stop, t;
+
+	if (job->regex) {
+		if (window_copy_search_compile_regex(sgd, job->cis, &reg) != 0) {
+			job->bad_regex = 1;
+			return;
+		}
+	}
+
+	if (job->kind == PANE_SEARCH_KIND_JUMP) {
+		job->found = window_copy_search_find_jump(gd, sgd,
+		    job->regex ? &reg : NULL, job->fx, job->fy, job->endline,
+		    job->cis, job->wrapflag, job->direction, job->regex,
+		    &job->found_px, &job->found_py, cancel_ptr,
+		    &job->cancelled);
+		if (job->regex)
+			regfree(&reg);
+		return;
+	}
+
+	/* PANE_SEARCH_KIND_MARKS: full-history count + searchpos[] array. */
+	tstart = get_timer();
+	stop = tstart + WINDOW_COPY_SEARCH_ALL_TIMEOUT;
+	job->searchpossize = 64;
+	job->searchpos = xreallocarray(NULL, job->searchpossize,
+	    sizeof *job->searchpos);
+	job->searchposcount = 0;
+
+	for (py = 0; py < end; py++) {
+		if ((py & 255) == 0 &&
+		    __atomic_load_n(cancel_ptr, __ATOMIC_ACQUIRE)) {
+			job->cancelled = 1;
+			break;
+		}
+		px = 0;
+		for (;;) {
+			if (job->regex) {
+				found = window_copy_search_lr_regex(gd, &px,
+				    &width, py, px, sx, &reg);
+				if (!found)
+					break;
+				if (width > 0 && px + width - 1 < sx) {
+					grid_get_cell(gd, px + width - 1, py,
+					    &gc);
+					if (gc.data.width > 2)
+						width += gc.data.width - 1;
+				}
+				step = width;
+			} else {
+				found = window_copy_search_lr(gd, sgd, &px, py,
+				    px, sx, job->cis);
+				if (!found)
+					break;
+				step = sgd->sx;
+				for (k = 0; k < step && px + k < sx; k++) {
+					grid_get_cell(gd, px + k, py, &gc);
+					if (gc.flags & GRID_FLAG_TAB)
+						step += gc.data.width - 1;
+				}
+			}
+			nfound++;
+			if (trackpos) {
+				if (py > (UINT_MAX - px) / sx) {
+					free(job->searchpos);
+					job->searchpos = NULL;
+					job->searchposcount = 0;
+					job->searchpossize = 0;
+					trackpos = 0;
+				} else {
+					if (job->searchposcount ==
+					    job->searchpossize) {
+						job->searchpossize *= 2;
+						job->searchpos = xreallocarray(
+						    job->searchpos,
+						    job->searchpossize,
+						    sizeof *job->searchpos);
+					}
+					job->searchpos[job->searchposcount++] =
+					    py * sx + px;
+				}
+			}
+			if (step == 0)
+				step = 1;
+			px += step;
+			if (px >= sx)
+				break;
+		}
+		if ((py & 63) == 63) {
+			t = get_timer();
+			if (t - tstart > WINDOW_COPY_SEARCH_TIMEOUT) {
+				job->timeout = 1;
+				break;
+			}
+			if (t > stop) {
+				job->stopped = 1;
+				break;
+			}
+		}
+	}
+
+	if (job->regex)
+		regfree(&reg);
+
+	if (job->cancelled || job->timeout)
+		return;
+
+	if (job->stopped) {
+		free(job->searchpos);
+		job->searchpos = NULL;
+		job->searchposcount = 0;
+		job->searchpossize = 0;
+		if (nfound > 1000)
+			job->searchcount = 1000;
+		else if (nfound > 100)
+			job->searchcount = 100;
+		else if (nfound > 10)
+			job->searchcount = 10;
+		else
+			job->searchcount = -1;
+		job->searchmore = 1;
+	} else {
+		job->searchcount = nfound;
+		job->searchmore = 0;
+	}
+}
+
+/* Complete an async copy-mode search job on Main. */
+void
+window_copy_search_actor_finish(struct window_pane *wp,
+    struct pane_search_job *job)
+{
+	struct window_mode_entry	*wme;
+	struct window_copy_mode_data	*data;
+	struct screen			*s;
+	struct grid			*gd;
+	u_int				 fx, fy, at, start, old_oy;
+
+	TAILQ_FOREACH(wme, &wp->modes, entry) {
+		if (wme->mode->resize != window_copy_resize)
+			continue;
+		data = wme->data;
+		if ((job->kind == PANE_SEARCH_KIND_JUMP &&
+		    data->search_jump_token == job->token) ||
+		    (job->kind == PANE_SEARCH_KIND_MARKS &&
+		    data->search_marks_token == job->token))
+			break;
+	}
+	if (wme == NULL)
+		goto discard;
+	data = wme->data;
+	if (wme != TAILQ_FIRST(&wp->modes)) {
+		if (job->kind == PANE_SEARCH_KIND_JUMP)
+			data->search_jump_token = 0;
+		else
+			data->search_marks_token = 0;
+		goto discard;
+	}
+	s = data->backing;
+	gd = s->grid;
+
+	if (job->kind == PANE_SEARCH_KIND_JUMP) {
+		if (data->search_jump_token != job->token)
+			goto discard;
+		data->search_jump_token = 0;
+		if (data->searchstr == NULL ||
+		    strcmp(data->searchstr, job->searchstr) != 0)
+			goto discard;
+
+		if (job->bad_regex) {
+			window_copy_clear_marks(wme);
+			window_copy_redraw_screen(wme);
+			wp->flags |= PANE_REDRAW;
+			goto discard;
+		}
+		if (job->found || job->skip_midmark) {
+			if (job->found) {
+				if (job->found_py >= gd->hsize + gd->sy ||
+				    job->found_px >= gd->sx)
+					goto discard;
+				window_copy_scroll_to(wme, job->found_px,
+				    job->found_py, 1);
+				window_copy_search_marks(wme, NULL, job->regex,
+				    1);
+			}
+			fx = data->cx;
+			fy = screen_hsize(s) - data->oy + data->cy;
+
+			if (job->found && job->direction && !job->skip_midmark &&
+			    window_copy_search_mark_at(data, fx, fy, &at) == 0 &&
+			    at > 0 && data->searchmark != NULL &&
+			    data->searchmark[at] == data->searchmark[at - 1]) {
+				window_copy_move_after_search_mark(data, &fx,
+				    &fy, job->wrapflag);
+				if (window_copy_search_submit_jump(wme, NULL,
+				    job->direction, job->regex, fx, fy,
+				    job->endline, job->cis, job->wrapflag,
+				    job->keys, job->visible_only, job->repeat,
+				    job->is_incremental, 1, job->saved_cx,
+				    job->saved_cy, job->saved_oy) != 0)
+					goto discard;
+				fx = data->cx;
+				fy = screen_hsize(s) - data->oy + data->cy;
+			}
+
+			if (job->direction) {
+				data->search_anchor_x = fx;
+				data->search_anchor_y = fy;
+				data->search_has_anchor = 1;
+				window_copy_search_set_index(data, fx, fy);
+				if (job->keys == MODEKEY_EMACS) {
+					window_copy_move_after_search_mark(data,
+					    &fx, &fy, job->wrapflag);
+					data->cx = fx;
+					data->cy = fy - screen_hsize(s) +
+					    data->oy;
+				}
+			} else {
+				if (window_copy_search_mark_at(data, fx, fy,
+				    &start) == 0) {
+					while (window_copy_search_mark_at(data,
+					    fx, fy, &at) == 0 &&
+					    data->searchmark != NULL &&
+					    data->searchmark[at] ==
+					    data->searchmark[start]) {
+						data->cx = fx;
+						data->cy = fy -
+						    screen_hsize(s) + data->oy;
+						if (at == 0)
+							break;
+						window_copy_move_left(s, &fx,
+						    &fy, 0);
+					}
+				}
+				fx = data->cx;
+				fy = screen_hsize(s) - data->oy + data->cy;
+				data->search_anchor_x = fx;
+				data->search_anchor_y = fy;
+				data->search_has_anchor = 1;
+				window_copy_search_set_index(data, fx, fy);
+			}
+
+			if (!job->visible_only)
+				window_copy_search_submit_marks(wme, NULL,
+				    job->regex, data->searchindex);
+			if (job->found && job->repeat > 1)
+				window_copy_search_ex(wme, job->direction,
+				    job->regex, job->repeat - 1, 0, 0, 0, 0);
+		} else {
+			if (job->is_incremental && job->keys == MODEKEY_EMACS) {
+				old_oy = data->oy;
+				data->cx = job->saved_cx < gd->sx ?
+				    job->saved_cx : gd->sx - 1;
+				data->cy = job->saved_cy < gd->sy ?
+				    job->saved_cy : gd->sy - 1;
+				data->oy = job->saved_oy <= gd->hsize ?
+				    job->saved_oy : gd->hsize;
+				if (data->oy != old_oy)
+					window_copy_search_marks(wme, NULL,
+					    job->regex, 1);
+			}
+			if (!job->visible_only) {
+				if (job->wrapflag) {
+					/* Full grid scanned with 0 matches. */
+					data->searchcount = 0;
+					data->searchindex = -1;
+					data->searchmore = 0;
+					free(data->searchpos);
+					data->searchpos = xcalloc(1,
+					    sizeof *data->searchpos);
+					data->searchpossize = 1;
+					data->searchposcount = 0;
+					free(data->searchmark);
+					data->searchmark = xcalloc(gd->sx,
+					    gd->sy);
+				} else {
+					window_copy_search_marks(wme, NULL,
+					    job->regex, 1);
+					window_copy_search_submit_marks(wme,
+					    NULL, job->regex,
+					    data->searchindex);
+				}
+			}
+		}
+		window_copy_redraw_screen(wme);
+		wp->flags |= PANE_REDRAW;
+		goto discard;
+	}
+
+	/* PANE_SEARCH_KIND_MARKS */
+	if (data->search_marks_token != job->token)
+		goto discard;
+	data->search_marks_token = 0;
+	if (data->searchstr == NULL ||
+	    strcmp(data->searchstr, job->searchstr) != 0)
+		goto discard;
+
+	if (job->bad_regex) {
+		window_copy_clear_marks(wme);
+		window_copy_redraw_screen(wme);
+		wp->flags |= PANE_REDRAW;
+		goto discard;
+	}
+	if (job->timeout) {
+		data->timeout = 1;
+		window_copy_clear_marks(wme);
+		window_copy_redraw_screen(wme);
+		wp->flags |= PANE_REDRAW;
+		goto discard;
+	}
+
+	if (job->stopped) {
+		data->searchindex = -1;
+		free(data->searchpos);
+		data->searchpos = xcalloc(1, sizeof *data->searchpos);
+		data->searchpossize = 1;
+		data->searchposcount = 0;
+		data->searchcount = job->searchcount;
+		data->searchmore = 1;
+	} else {
+		free(data->searchpos);
+		data->searchpos = job->searchpos;
+		job->searchpos = NULL;
+		data->searchposcount = job->searchposcount;
+		data->searchpossize = job->searchpossize;
+		data->searchcount = job->searchcount;
+		data->searchmore = 0;
+		if (data->search_has_anchor)
+			window_copy_search_set_index(data,
+			    data->search_anchor_x, data->search_anchor_y);
+		else
+			window_copy_search_set_index(data, data->cx,
+			    screen_hsize(s) - data->oy + data->cy);
+		if (data->searchindex == -1 && job->oldindex > 0 &&
+		    job->oldindex <= data->searchcount)
+			data->searchindex = job->oldindex;
+	}
+	window_copy_redraw_lines(wme, 0, 1);
+	wp->flags |= PANE_REDRAW;
+
+discard:
+	pane_actor_search_job_free(job);
 }
 
 static void
@@ -5195,10 +5746,12 @@ window_copy_move_after_search_mark(struct window_copy_mode_data *data,
 
 /*
  * Search in for text searchstr. If direction is 0 then search up, otherwise
- * down.
+ * down. Returns 0 (not found), 1 (found sync), or 2 (dispatched async to P4).
  */
 static int
-window_copy_search(struct window_mode_entry *wme, int direction, int regex)
+window_copy_search_ex(struct window_mode_entry *wme, int direction, int regex,
+    u_int repeat, int is_incremental, u_int saved_cx, u_int saved_cy,
+    u_int saved_oy)
 {
 	struct window_pane		*wp = wme->wp;
 	struct window_copy_mode_data	*data = wme->data;
@@ -5207,9 +5760,11 @@ window_copy_search(struct window_mode_entry *wme, int direction, int regex)
 	struct grid			*gd = s->grid;
 	const char			*str = data->searchstr;
 	u_int				 at, endline, fx, fy, start, ssx;
-	int				 cis, found, keys, visible_only;
+	int				 cis, found = 0, keys, visible_only;
 	int				 wrapflag;
 
+	if (repeat == 0 || str == NULL)
+		return (0);
 	if (regex && str[strcspn(str, "^$*+()?[].\\")] == '\0')
 		regex = 0;
 
@@ -5219,20 +5774,18 @@ window_copy_search(struct window_mode_entry *wme, int direction, int regex)
 		return (0);
 
 	if (data->searchall || wp->searchstr == NULL ||
-	    data->searchpos == NULL ||
+	    (data->searchpos == NULL && data->search_marks_token == 0) ||
 	    wp->searchregex != regex) {
 		visible_only = 0;
 		data->searchall = 0;
 	} else
 		visible_only = (strcmp(wp->searchstr, str) == 0);
-	if (visible_only == 0 && data->searchmark != NULL)
+	if (visible_only == 0 && (data->searchmark != NULL ||
+	    data->search_marks_token != 0 || data->searchcount != -1))
 		window_copy_clear_marks(wme);
 	free(wp->searchstr);
 	wp->searchstr = xstrdup(str);
 	wp->searchregex = regex;
-
-	fx = data->cx;
-	fy = screen_hsize(data->backing) - data->oy + data->cy;
 
 	if ((ssx = screen_write_strlen("%s", str)) == 0)
 		return (0);
@@ -5243,102 +5796,141 @@ window_copy_search(struct window_mode_entry *wme, int direction, int regex)
 
 	wrapflag = options_get_number(wp->window->options, "wrap-search");
 	cis = window_copy_is_lowercase(str);
-
 	keys = options_get_number(wp->window->options, "mode-keys");
 
-	if (direction) {
-		/*
-		 * Behave according to mode-keys. If it is emacs, search forward
-		 * leaves the cursor after the match. If it is vi, the cursor
-		 * remains at the beginning of the match, regardless of
-		 * direction, which means that we need to start the next search
-		 * after the term the cursor is currently on when searching
-		 * forward.
-		 */
-		if (keys == MODEKEY_VI) {
-			if (data->searchmark != NULL)
-				window_copy_move_after_search_mark(data, &fx,
-				    &fy, wrapflag);
-			else {
-				/*
-				 * When there are no search marks, start the
-				 * search after the current cursor position.
-				 */
-				window_copy_move_right(s, &fx, &fy, wrapflag);
+	/* Offload large-history search (>= 4096 rows) to M-pool P4 worker. */
+	if (gd->hsize >= 4096) {
+		fx = data->cx;
+		fy = screen_hsize(data->backing) - data->oy + data->cy;
+		if (direction) {
+			if (keys == MODEKEY_VI) {
+				if (data->searchmark != NULL)
+					window_copy_move_after_search_mark(data,
+					    &fx, &fy, wrapflag);
+				else
+					window_copy_move_right(s, &fx, &fy,
+					    wrapflag);
 			}
+			endline = gd->hsize + gd->sy - 1;
+		} else {
+			window_copy_move_left(s, &fx, &fy, wrapflag);
+			endline = 0;
 		}
-		endline = gd->hsize + gd->sy - 1;
-	} else {
-		window_copy_move_left(s, &fx, &fy, wrapflag);
-		endline = 0;
+		if (window_copy_search_submit_jump(wme, &ss, direction, regex,
+		    fx, fy, endline, cis, wrapflag, keys, visible_only, repeat,
+		    is_incremental, 0, saved_cx, saved_cy, saved_oy)) {
+			screen_free(&ss);
+			return (2);
+		}
 	}
 
-	found = window_copy_search_jump(wme, gd, ss.grid, fx, fy, endline, cis,
-	    wrapflag, direction, regex);
-	if (found) {
-		window_copy_search_marks(wme, &ss, regex, visible_only);
+	for (; repeat != 0; repeat--) {
 		fx = data->cx;
 		fy = screen_hsize(data->backing) - data->oy + data->cy;
 
-		/*
-		 * When searching forward, if the cursor is not at the beginning
-		 * of the mark, search again.
-		 */
-		if (direction &&
-		    window_copy_search_mark_at(data, fx, fy, &at) == 0 &&
-		    at > 0 &&
-		    data->searchmark != NULL &&
-		    data->searchmark[at] == data->searchmark[at - 1]) {
-			window_copy_move_after_search_mark(data, &fx, &fy,
-			    wrapflag);
-			window_copy_search_jump(wme, gd, ss.grid, fx,
-			    fy, endline, cis, wrapflag, direction,
-			    regex);
+		if (direction) {
+			/*
+			 * Behave according to mode-keys. If it is emacs, search
+			 * forward leaves the cursor after the match. If it is
+			 * vi, the cursor remains at the beginning of the match,
+			 * regardless of direction, which means that we need to
+			 * start the next search after the term the cursor is
+			 * currently on when searching forward.
+			 */
+			if (keys == MODEKEY_VI) {
+				if (data->searchmark != NULL)
+					window_copy_move_after_search_mark(data,
+					    &fx, &fy, wrapflag);
+				else {
+					/*
+					 * When there are no search marks, start
+					 * the search after the current cursor
+					 * position.
+					 */
+					window_copy_move_right(s, &fx, &fy,
+					    wrapflag);
+				}
+			}
+			endline = gd->hsize + gd->sy - 1;
+		} else {
+			window_copy_move_left(s, &fx, &fy, wrapflag);
+			endline = 0;
+		}
+
+		found = window_copy_search_jump(wme, gd, ss.grid, fx, fy,
+		    endline, cis, wrapflag, direction, regex);
+		if (found) {
+			window_copy_search_marks(wme, &ss, regex, visible_only);
+			visible_only = 1;
 			fx = data->cx;
 			fy = screen_hsize(data->backing) - data->oy + data->cy;
-		}
-		if (direction) {
-			window_copy_search_set_index(data, fx, fy);
+
 			/*
-			 * When in Emacs mode, position the cursor just after
-			 * the mark.
+			 * When searching forward, if the cursor is not at the
+			 * beginning of the mark, search again.
 			 */
-			if (keys == MODEKEY_EMACS) {
+			if (direction &&
+			    window_copy_search_mark_at(data, fx, fy, &at) == 0 &&
+			    at > 0 &&
+			    data->searchmark != NULL &&
+			    data->searchmark[at] == data->searchmark[at - 1]) {
 				window_copy_move_after_search_mark(data, &fx,
 				    &fy, wrapflag);
-				data->cx = fx;
-				data->cy = fy - screen_hsize(data->backing) +
-				    data-> oy;
+				window_copy_search_jump(wme, gd, ss.grid, fx,
+				    fy, endline, cis, wrapflag, direction,
+				    regex);
+				fx = data->cx;
+				fy = screen_hsize(data->backing) - data->oy +
+				    data->cy;
 			}
-		} else {
-			/*
-			 * When searching backward, position the cursor at the
-			 * beginning of the mark.
-			 */
-			if (window_copy_search_mark_at(data, fx, fy,
-			        &start) == 0) {
-				while (window_copy_search_mark_at(data, fx, fy,
-				           &at) == 0 &&
-				       data->searchmark != NULL &&
-				       data->searchmark[at] ==
-				           data->searchmark[start]) {
+			if (direction) {
+				window_copy_search_set_index(data, fx, fy);
+				/*
+				 * When in Emacs mode, position the cursor just
+				 * after the mark.
+				 */
+				if (keys == MODEKEY_EMACS) {
+					window_copy_move_after_search_mark(data,
+					    &fx, &fy, wrapflag);
 					data->cx = fx;
 					data->cy = fy -
 					    screen_hsize(data->backing) +
-					    data-> oy;
-					if (at == 0)
-						break;
-
-					window_copy_move_left(s, &fx, &fy, 0);
+					    data->oy;
 				}
+			} else {
+				/*
+				 * When searching backward, position the cursor
+				 * at the beginning of the mark.
+				 */
+				if (window_copy_search_mark_at(data, fx, fy,
+				    &start) == 0) {
+					while (window_copy_search_mark_at(data,
+					    fx, fy, &at) == 0 &&
+					    data->searchmark != NULL &&
+					    data->searchmark[at] ==
+					    data->searchmark[start]) {
+						data->cx = fx;
+						data->cy = fy -
+						    screen_hsize(data->backing) +
+						    data->oy;
+						if (at == 0)
+							break;
+
+						window_copy_move_left(s, &fx,
+						    &fy, 0);
+					}
+				}
+				fx = data->cx;
+				fy = screen_hsize(data->backing) - data->oy +
+				    data->cy;
+				window_copy_search_set_index(data, fx, fy);
 			}
-			fx = data->cx;
-			fy = screen_hsize(data->backing) - data->oy + data->cy;
-			window_copy_search_set_index(data, fx, fy);
+		} else if (!visible_only) {
+			window_copy_search_marks(wme, &ss, regex, 0);
+			visible_only = 1;
 		}
-	} else if (!visible_only)
-		window_copy_search_marks(wme, &ss, regex, 0);
-	window_copy_redraw_screen(wme);
+		window_copy_redraw_screen(wme);
+	}
 
 	screen_free(&ss);
 	return (found);
@@ -5633,6 +6225,11 @@ window_copy_clear_marks(struct window_mode_entry *wme)
 {
 	struct window_copy_mode_data	*data = wme->data;
 
+	data->search_jump_token = 0;
+	data->search_marks_token = 0;
+	data->search_has_anchor = 0;
+	pane_actor_cancel_search_jobs(wme->wp, PANE_SEARCH_CANCEL_ALL);
+
 	data->searchcount = -1;
 	data->searchindex = -1;
 	data->searchmore = 0;
@@ -5643,18 +6240,6 @@ window_copy_clear_marks(struct window_mode_entry *wme)
 
 	free(data->searchmark);
 	data->searchmark = NULL;
-}
-
-static int
-window_copy_search_up(struct window_mode_entry *wme, int regex)
-{
-	return (window_copy_search(wme, 0, regex));
-}
-
-static int
-window_copy_search_down(struct window_mode_entry *wme, int regex)
-{
-	return (window_copy_search(wme, 1, regex));
 }
 
 static void
@@ -6382,6 +6967,28 @@ window_copy_visible_has_images(struct window_copy_mode_data *data)
 
 	return (image_grid_area_has_images(gd, 0, hsize - data->oy, sx, sy));
 }
+
+void
+window_copy_prune_evicted_images(struct window_mode_entry *wme)
+{
+	struct window_copy_mode_data	*data;
+	int				 pruned = 0;
+
+	if (wme == NULL || (wme->mode != &window_copy_mode &&
+	    wme->mode != &window_view_mode))
+		return;
+	data = wme->data;
+	if (data == NULL)
+		return;
+	if (data->backing != NULL && data->backing->grid != NULL &&
+	    image_grid_prune_evicted(data->backing->grid))
+		pruned = 1;
+	if (data->screen.grid != NULL &&
+	    image_grid_prune_evicted(data->screen.grid))
+		pruned = 1;
+	if (pruned && wme->wp != NULL)
+		wme->wp->flags |= PANE_REDRAW;
+}
 #endif
 
 static void
@@ -6398,6 +7005,15 @@ window_copy_redraw_lines(struct window_mode_entry *wme, u_int py, u_int ny)
 
 #ifdef ENABLE_IMAGES
 	window_copy_update_image_refresh(data);
+	if (!data->image_refresh && window_copy_visible_has_images(data)) {
+		screen_write_start_pane(&ctx, wp, s);
+		window_copy_write_lines(wme, &ctx, py, ny);
+		screen_write_cursormove(&ctx,
+		    window_copy_cursor_offset(wme, data->cx), data->cy, 0);
+		screen_write_stop(&ctx);
+		wp->flags |= PANE_REDRAWSCROLLBAR;
+		return;
+	}
 #endif
 
 	/*
@@ -6857,10 +7473,11 @@ window_copy_get_grid_range(struct window_mode_entry *wme, u_int sx, u_int sy,
 	struct window_copy_mode_data	*data = wme->data;
 	struct grid			*gd = data->backing->grid;
 	char				*buf;
-	size_t				 off;
+	size_t				 off, cap;
 	u_int				 i, first, last;
 
-	buf = xmalloc(1);
+	cap = 256;
+	buf = xmalloc(cap);
 	off = 0;
 	for (i = sy; i <= ey; i++) {
 		first = 0;
@@ -6869,7 +7486,7 @@ window_copy_get_grid_range(struct window_mode_entry *wme, u_int sx, u_int sy,
 			first = sx;
 		if (i == ey)
 			last = ex;
-		window_copy_copy_line(wme, &buf, &off, i, first, last);
+		window_copy_copy_line(wme, &buf, &off, &cap, i, first, last);
 	}
 	if (off != 0 && buf[off - 1] == '\n')
 		off--;
@@ -6878,6 +7495,8 @@ window_copy_get_grid_range(struct window_mode_entry *wme, u_int sx, u_int sy,
 		*len = 0;
 		return (NULL);
 	}
+	if (cap > off)
+		buf = xrealloc(buf, off);
 	*len = off;
 	return (buf);
 }
@@ -6889,7 +7508,7 @@ window_copy_get_selection(struct window_mode_entry *wme, size_t *len)
 	struct window_copy_mode_data	*data = wme->data;
 	struct screen			*s = &data->screen;
 	char				*buf;
-	size_t				 off;
+	size_t				 off, cap;
 	u_int				 i, xx, yy, sx, sy, ex, ey, ey_last;
 	u_int				 firstsx, lastex, restex, restsx, selx;
 	int				 keys, wrapped;
@@ -6903,7 +7522,8 @@ window_copy_get_selection(struct window_mode_entry *wme, size_t *len)
 		return (buf);
 	}
 
-	buf = xmalloc(1);
+	cap = 256;
+	buf = xmalloc(cap);
 	off = 0;
 
 	*buf = '\0';
@@ -6983,7 +7603,7 @@ window_copy_get_selection(struct window_mode_entry *wme, size_t *len)
 
 	/* Copy the lines. */
 	for (i = sy; i <= ey; i++) {
-		window_copy_copy_line(wme, &buf, &off, i,
+		window_copy_copy_line(wme, &buf, &off, &cap, i,
 		    (i == sy ? firstsx : restsx),
 		    (i == ey ? lastex : restex));
 	}
@@ -6999,6 +7619,8 @@ window_copy_get_selection(struct window_mode_entry *wme, size_t *len)
 		if (!wrapped || lastex != ey_last)
 			off -= 1;
 	}
+	if (off != 0 && cap > off)
+		buf = xrealloc(buf, off);
 	*len = off;
 	return (buf);
 }
@@ -7054,8 +7676,8 @@ window_copy_pipe_buffer(struct session *s, const char *cmd, void *buf,
 	if (cmd == NULL || *cmd == '\0')
 		cmd = options_get_string(global_options, "copy-command");
 	if (cmd != NULL && *cmd != '\0') {
-		job = job_run(cmd, 0, NULL, NULL, s, NULL, NULL, NULL, NULL,
-		    NULL, JOB_NOWAIT, -1, -1);
+		job = job_run(cmd, s, NULL, NULL, NULL, NULL, NULL,
+		    JOB_NOWAIT);
 		if (job != NULL)
 			bufferevent_write(job_get_event(job), buf, len);
 	}
@@ -7158,8 +7780,36 @@ window_copy_copy_line_length(struct window_mode_entry *wme, u_int sy,
 }
 
 static void
+window_copy_buf_append(char **buf, size_t *off, size_t *cap, const void *src,
+    size_t len)
+{
+	size_t	need;
+
+	if (len == 0)
+		return;
+	if (len > SIZE_MAX - *off)
+		fatalx("buffer overflow");
+	need = *off + len;
+	if (need > *cap) {
+		size_t ncap = *cap != 0 ? *cap : 256;
+
+		while (ncap < need) {
+			if (ncap > SIZE_MAX / 2) {
+				ncap = need;
+				break;
+			}
+			ncap *= 2;
+		}
+		*buf = xrealloc(*buf, ncap);
+		*cap = ncap;
+	}
+	memcpy(*buf + *off, src, len);
+	*off = need;
+}
+
+static void
 window_copy_copy_line(struct window_mode_entry *wme, char **buf, size_t *off,
-    u_int sy, u_int sx, u_int ex)
+    size_t *cap, u_int sy, u_int sx, u_int ex)
 {
 	struct window_copy_mode_data	*data = wme->data;
 	struct grid			*gd = data->backing->grid;
@@ -7190,11 +7840,8 @@ window_copy_copy_line(struct window_mode_entry *wme, char **buf, size_t *off,
 			if (span != NULL && i >= span->x) {
 				block = span->block;
 				if (i == span->x && span->row_offset == 0) {
-					*buf = xrealloc(*buf, *off +
-					    block->text_len);
-					memcpy(*buf + *off, block->text,
-					    block->text_len);
-					*off += block->text_len;
+					window_copy_buf_append(buf, off, cap,
+					    block->text, block->text_len);
 				}
 				i = span->x + block->bx - 1;
 				span = TAILQ_NEXT(span, entry);
@@ -7215,16 +7862,15 @@ window_copy_copy_line(struct window_mode_entry *wme, char **buf, size_t *off,
 				}
 			}
 
-			*buf = xrealloc(*buf, (*off) + ud.size);
-			memcpy(*buf + *off, ud.data, ud.size);
-			*off += ud.size;
+			window_copy_buf_append(buf, off, cap, ud.data, ud.size);
 		}
 	}
 
 	/* Only add a newline if the line wasn't wrapped. */
 	if (!wrapped || ex != xx) {
-		*buf = xrealloc(*buf, (*off) + 1);
-		(*buf)[(*off)++] = '\n';
+		char nl = '\n';
+
+		window_copy_buf_append(buf, off, cap, &nl, 1);
 	}
 }
 

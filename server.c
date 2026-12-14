@@ -165,6 +165,10 @@ fail:
 	return (-1);
 }
 
+#ifdef HAVE_MALLOC_TRIM
+static void	 server_trim_spawn(void);
+#endif
+
 /* Tidy up every hour. */
 static void
 server_tidy_event(__unused int fd, __unused short events, __unused void *data)
@@ -175,7 +179,7 @@ server_tidy_event(__unused int fd, __unused short events, __unused void *data)
     format_tidy_jobs();
 
 #ifdef HAVE_MALLOC_TRIM
-    malloc_trim(0);
+    server_trim_spawn();
 #endif
 
     log_debug("%s: took %llu milliseconds", __func__,
@@ -231,6 +235,9 @@ server_start(struct tmuxproc *client, uint64_t flags, struct event_base *base,
 	utf8_set_variation_selector_always_wide(
 	    options_get_number(global_options,
 	    "variation-selector-always-wide") != 0);
+#ifdef ENABLE_IMAGES
+	image_refresh_limits();
+#endif
 	RB_INIT(&windows);
 	RB_INIT(&all_window_panes);
 	TAILQ_INIT(&clients);
@@ -238,7 +245,6 @@ server_start(struct tmuxproc *client, uint64_t flags, struct event_base *base,
 	key_bindings_init();
 	while (cmdq_next(NULL) != 0)
 		/* Synchronously materialize default key tables before restore. */;
-	control_build_events();
 	hooks_build_events();
 	TAILQ_INIT(&message_log);
 	gettimeofday(&start_time, NULL);
@@ -310,7 +316,7 @@ server_start(struct tmuxproc *client, uint64_t flags, struct event_base *base,
 			proc_reset_exit(server_proc);
 			continue;
 		}
-		if (server_restart_exec_finish(server_fd, &cause) == 0)
+		if (server_restart_exec_finish(&cause) == 0)
 			break;
 		server_add_message("restart-server failed: %s",
 		    cause != NULL ? cause : "exec error");
@@ -321,7 +327,7 @@ server_start(struct tmuxproc *client, uint64_t flags, struct event_base *base,
 
 	job_kill_all();
 	prompt_save_history();
-	pane_actor_quiesce_pool();
+	pane_actor_quiesce_pool(1);
 	server_reclaim_quiesce();
 
 	exit(0);
@@ -349,10 +355,44 @@ server_trim_thread(__unused void *arg)
 }
 
 static void
+server_trim_spawn(void)
+{
+	pthread_attr_t	attr;
+	pthread_t	thread;
+	sigset_t	sset, oldsset;
+
+	pthread_mutex_lock(&server_trim_mutex);
+	if (server_trimming || server_trim_quiesced) {
+		pthread_mutex_unlock(&server_trim_mutex);
+		return;
+	}
+	server_trimming = 1;
+	pthread_mutex_unlock(&server_trim_mutex);
+
+	sigfillset(&sset);
+	pthread_sigmask(SIG_BLOCK, &sset, &oldsset);
+	if (pthread_attr_init(&attr) == 0) {
+		if (pthread_attr_setdetachstate(&attr,
+		    PTHREAD_CREATE_DETACHED) == 0 &&
+		    pthread_create(&thread, &attr, server_trim_thread,
+		    NULL) == 0) {
+			pthread_attr_destroy(&attr);
+			pthread_sigmask(SIG_SETMASK, &oldsset, NULL);
+			return;
+		}
+		pthread_attr_destroy(&attr);
+	}
+	pthread_sigmask(SIG_SETMASK, &oldsset, NULL);
+
+	pthread_mutex_lock(&server_trim_mutex);
+	server_trimming = 0;
+	pthread_cond_broadcast(&server_trim_cond);
+	pthread_mutex_unlock(&server_trim_mutex);
+}
+
+static void
 server_trim(__unused int fd, __unused short events, __unused void *arg)
 {
-	pthread_attr_t attr;
-	pthread_t thread;
 	uint64_t activity = xpool_trim_activity();
 
 	if (server_trim_quiesced || !xpool_should_trim())
@@ -363,35 +403,7 @@ server_trim(__unused int fd, __unused short events, __unused void *arg)
 		evtimer_add(&server_trim_timer, &server_trim_delay);
 		return;
 	}
-	pthread_mutex_lock(&server_trim_mutex);
-	if (server_trimming || server_trim_quiesced) {
-		pthread_mutex_unlock(&server_trim_mutex);
-		return;
-	}
-	server_trimming = 1;
-	pthread_mutex_unlock(&server_trim_mutex);
-	{
-		sigset_t	sset, oldsset;
-
-		sigfillset(&sset);
-		pthread_sigmask(SIG_BLOCK, &sset, &oldsset);
-		if (pthread_attr_init(&attr) == 0) {
-			if (pthread_attr_setdetachstate(&attr,
-			    PTHREAD_CREATE_DETACHED) == 0 &&
-			    pthread_create(&thread, &attr, server_trim_thread,
-			    NULL) == 0) {
-				pthread_attr_destroy(&attr);
-				pthread_sigmask(SIG_SETMASK, &oldsset, NULL);
-				return;
-			}
-			pthread_attr_destroy(&attr);
-		}
-		pthread_sigmask(SIG_SETMASK, &oldsset, NULL);
-	}
-	pthread_mutex_lock(&server_trim_mutex);
-	server_trimming = 0;
-	pthread_cond_broadcast(&server_trim_cond);
-	pthread_mutex_unlock(&server_trim_mutex);
+	server_trim_spawn();
 }
 
 static void
@@ -487,7 +499,6 @@ server_loop(void)
 	u_int		 items;
 
 	current_time = time(NULL);
-	pane_actors_set_time(current_time);
 
 	if (server_restart_is_committed()) {
 		server_client_exit_loop();
@@ -518,6 +529,9 @@ server_loop(void)
 	} while (items != 0);
 
 	server_client_loop();
+#ifdef ENABLE_IMAGES
+	pane_actor_poll_image_evict();
+#endif
 	hyperlinks_gc();
 	if (!event_initialized(&server_row_reclaim_timer))
 		evtimer_set(&server_row_reclaim_timer, server_row_reclaim, NULL);

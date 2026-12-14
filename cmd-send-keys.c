@@ -242,10 +242,10 @@ cmd_send_keys_exec(struct cmd *self, struct cmdq_item *item)
 	}
 
 	if (args_has(args, 'R')) {
+		pane_actor_drain_pending_se(wp);
 		colour_palette_clear(&wp->palette);
-		pane_actor_invalidate(wp);
-		input_reset(wp->ictx, 1);
-		pane_actor_release_main(wp);
+		if (!pane_actor_reset(wp))
+			input_reset(wp->ictx, 1);
 		wp->flags |= (PANE_STYLECHANGED|PANE_THEMECHANGED|PANE_REDRAW);
 	}
 

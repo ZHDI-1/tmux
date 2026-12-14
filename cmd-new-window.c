@@ -160,6 +160,11 @@ cmd_new_window_exec(struct cmd *self, struct cmdq_item *item)
 		sc.flags |= SPAWN_KILL;
 
 	if ((new_wl = spawn_window(&sc, &cause)) == NULL) {
+		if (RB_EMPTY(&s->windows)) {
+			server_destroy_session(s);
+			session_destroy(s, 1, __func__);
+		} else
+			server_redraw_session_group(s);
 		cmdq_error(item, "create window failed: %s", cause);
 		free(cause);
 		goto fail;

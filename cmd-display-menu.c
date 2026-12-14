@@ -471,8 +471,6 @@ cmd_display_popup_exec(struct cmd *self, struct cmdq_item *item)
 			server_kill_pane(w->modal);
 		return (CMD_RETURN_NORMAL);
 	}
-	if (tc->flags & CLIENT_CONTROL)
-		return (CMD_RETURN_NORMAL);
 	if (w->modal != NULL)
 		return (CMD_RETURN_NORMAL);
 

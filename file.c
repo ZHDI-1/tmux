@@ -186,8 +186,7 @@ file_can_print(struct client *c)
 {
 	if (c == NULL ||
 	    (c->flags & CLIENT_ATTACHED) ||
-	    (c->flags & CLIENT_DEAD) ||
-	    (c->flags & CLIENT_CONTROL))
+	    (c->flags & CLIENT_DEAD))
 		return (0);
 	return (1);
 }
@@ -307,9 +306,7 @@ file_write(struct client *c, const char *path, int flags, const void *bdata,
 		cf->path = xstrdup("-");
 
 		fd = STDOUT_FILENO;
-		if (c == NULL ||
-		    (c->flags & CLIENT_ATTACHED) ||
-		    (c->flags & CLIENT_CONTROL)) {
+		if (c == NULL || (c->flags & CLIENT_ATTACHED)) {
 			cf->error = EBADF;
 			goto done;
 		}
@@ -381,9 +378,7 @@ file_read(struct client *c, const char *path, client_file_cb cb, void *cbdata)
 		cf->path = xstrdup("-");
 
 		fd = STDIN_FILENO;
-		if (c == NULL ||
-		    (c->flags & CLIENT_ATTACHED) ||
-		    (c->flags & CLIENT_CONTROL)) {
+		if (c == NULL || (c->flags & CLIENT_ATTACHED)) {
 			cf->error = EBADF;
 			goto done;
 		}

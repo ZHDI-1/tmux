@@ -195,6 +195,15 @@ spawn_window(struct spawn_context *sc, char **cause)
 		    -1);
 		if ((w = window_create(sx, sy, xpixel, ypixel)) == NULL) {
 			winlink_remove(&s->windows, sc->wl);
+			if (s->curw == NULL) {
+				s->curw = TAILQ_FIRST(&s->lastw);
+				if (s->curw != NULL)
+					winlink_stack_remove(&s->lastw, s->curw);
+				else
+					s->curw = RB_MIN(winlinks, &s->windows);
+				if (s->curw != NULL)
+					session_group_synchronize_from(s);
+			}
 			xasprintf(cause, "couldn't create window %d", idx);
 			return (NULL);
 		}
@@ -210,8 +219,20 @@ spawn_window(struct spawn_context *sc, char **cause)
 	/* Spawn the pane. */
 	wp = spawn_pane(sc, cause);
 	if (wp == NULL) {
-		if (~sc->flags & SPAWN_RESPAWN)
+		if (~sc->flags & SPAWN_RESPAWN) {
+			int was_curw = (s->curw == sc->wl);
+
 			winlink_remove(&s->windows, sc->wl);
+			if (was_curw) {
+				s->curw = TAILQ_FIRST(&s->lastw);
+				if (s->curw != NULL)
+					winlink_stack_remove(&s->lastw, s->curw);
+				else
+					s->curw = RB_MIN(winlinks, &s->windows);
+				if (s->curw != NULL)
+					session_group_synchronize_from(s);
+			}
+		}
 		return (NULL);
 	}
 
@@ -245,7 +266,7 @@ struct window_pane *
 spawn_pane(struct spawn_context *sc, char **cause)
 {
 	struct cmdq_item	 *item = sc->item;
-	struct client		 *c, *loop;
+	struct client		 *c;
 	struct session		 *s = sc->s;
 	struct session		 *ts;
 	struct window		 *w = sc->wl->window;
@@ -324,10 +345,6 @@ spawn_pane(struct spawn_context *sc, char **cause)
 			bufferevent_free(sc->wp0->event);
 			sc->wp0->event = NULL;
 		}
-		if (sc->wp0->input != NULL) {
-			evbuffer_free(sc->wp0->input);
-			sc->wp0->input = NULL;
-		}
 		if (sc->wp0->fd != -1) {
 			window_pane_utmp_remove(sc->wp0);
 			close(sc->wp0->fd);
@@ -344,19 +361,6 @@ spawn_pane(struct spawn_context *sc, char **cause)
 		if (sc->wp0->ictx != NULL) {
 			input_free(sc->wp0->ictx);
 			sc->wp0->ictx = NULL;
-		}
-
-		/*
-		 * The old buffer is gone and the new one starts empty, so
-		 * offsets into the old buffer no longer mean anything. Reset
-		 * them, and drop output control clients still had queued.
-		 */
-		sc->wp0->offset.used = 0;
-		sc->wp0->base_offset = 0;
-		sc->wp0->pipe_offset.used = 0;
-		TAILQ_FOREACH(loop, &clients, entry) {
-			if (loop->flags & CLIENT_CONTROL)
-				control_reset_pane(loop, sc->wp0);
 		}
 
 		new_wp = sc->wp0;
@@ -507,6 +511,13 @@ spawn_pane(struct spawn_context *sc, char **cause)
 			server_client_remove_pane(new_wp);
 			layout_close_pane(new_wp);
 			window_remove_pane(w, new_wp);
+		} else {
+			if (new_wp->ictx == NULL)
+				new_wp->ictx = input_init(new_wp,
+				    &new_wp->palette);
+			if (new_wp->pipe_event != NULL)
+				bufferevent_disable(new_wp->pipe_event,
+				    EV_READ);
 		}
 		sigprocmask(SIG_SETMASK, &oldset, NULL);
 		environ_free(child);
@@ -607,7 +618,32 @@ complete:
 	window_pane_utmp_add(new_wp);
 
 	sigprocmask(SIG_SETMASK, &oldset, NULL);
-	window_pane_set_event(new_wp);
+	if (window_pane_set_event(new_wp) != 0) {
+		int saved = errno;
+
+		xasprintf(cause, "pane actor registration failed: %s",
+		    strerror(saved));
+		window_pane_utmp_remove(new_wp);
+		if (new_wp->pid > 0) {
+			kill(-new_wp->pid, SIGHUP);
+			kill(new_wp->pid, SIGTERM);
+		}
+		if (new_wp->fd != -1) {
+			close(new_wp->fd);
+			new_wp->fd = -1;
+		}
+		new_wp->pid = -1;
+		new_wp->flags |= PANE_EXITED;
+		if (~sc->flags & SPAWN_RESPAWN) {
+			server_client_remove_pane(new_wp);
+			layout_close_pane(new_wp);
+			window_remove_pane(w, new_wp);
+		} else if (new_wp->pipe_event != NULL) {
+			bufferevent_disable(new_wp->pipe_event, EV_READ);
+		}
+		environ_free(child);
+		return (NULL);
+	}
 	environ_free(child);
 	spawn_fire_pane_created(sc, new_wp);
 

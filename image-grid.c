@@ -92,14 +92,9 @@ static struct image_line *image_line_at(struct grid *, u_int);
 
 /* Placements owned by one grid. */
 struct image_store {
-	struct image_lines lines;
+	struct image_lines		 lines;
 	struct image_placements		 placements;
-	TAILQ_ENTRY(image_store)	 entry;
 };
-TAILQ_HEAD(image_stores, image_store);
-
-/* All current placements. */
-static struct image_stores image_stores = TAILQ_HEAD_INITIALIZER(image_stores);
 
 /* Images saved while grid lines are moved. */
 struct image_saved {
@@ -146,7 +141,6 @@ struct image_backend {
 	void		(*finish_draw)(struct tty *);
 	void		(*scroll)(struct tty *, u_int, u_int, u_int, u_int, int);
 	void		(*free)(struct tty *, int);
-	void		(*remove_image)(struct image *);
 };
 
 /* Backend definitions. */
@@ -155,7 +149,6 @@ static struct image_backend image_backend_fallback = {
 	fallback_get_flags,
 	fallback_select,
 	fallback_map_cell,
-	NULL,
 	NULL,
 	NULL,
 	NULL,
@@ -173,8 +166,7 @@ static struct image_backend image_backend_sixel = {
 	sixel_flush_pending,
 	NULL,
 	NULL,
-	sixel_free_pending,
-	NULL
+	sixel_free_pending
 };
 static struct image_backend image_backend_kitty = {
 	"kitty",
@@ -186,8 +178,7 @@ static struct image_backend image_backend_kitty = {
 	NULL,
 	kitty_redraw_finish,
 	kitty_scroll,
-	kitty_free_output_state,
-	kitty_remove_image
+	kitty_free_output_state
 };
 
 /* Backends in order of preference. */
@@ -225,18 +216,6 @@ image_backend_get_flags(struct tty *tty)
 {
 	image_tty_update(tty);
 	return (tty->image_backend->get_flags(tty));
-}
-
-/* Map an image grid cell to text for the selected backend. */
-const struct grid_cell *
-image_map_cell(struct tty *tty, struct grid *gd, u_int x, u_int y,
-    const struct grid_cell *gc, struct grid_cell *out, int *empty)
-{
-	image_map_cb map_cell = image_prepare_map(tty, gd, y);
-
-	if (map_cell == NULL)
-		return (gc);
-	return (map_cell(tty, gd, x, y, gc, out, empty));
 }
 
 /*
@@ -297,6 +276,8 @@ image_draw_line(struct tty *tty, struct screen *s, u_int px, u_int py,
 		return;
 	end = px + nx;
 	TAILQ_FOREACH(span, &line->spans, line_entry) {
+		if (image_is_evicted(span->placement->image))
+			continue;
 		span_end = span->x + span->sx;
 		start = span->x;
 		if (start < px)
@@ -376,7 +357,6 @@ image_store_get(struct grid *gd)
 		gd->images = xcalloc(1, sizeof *gd->images);
 		RB_INIT(&gd->images->lines);
 		TAILQ_INIT(&gd->images->placements);
-		TAILQ_INSERT_TAIL(&image_stores, gd->images, entry);
 	}
 	return (gd->images);
 }
@@ -430,7 +410,7 @@ image_line_get(struct grid *gd, u_int y)
 
 /* Create a placement. Takes a reference to the image. */
 static struct image_placement *
-image_placement_create(struct grid *gd, struct image *im)
+image_placement_create(struct grid *gd, struct image *im, int touch)
 {
 	struct image_store	*store = image_store_get(gd);
 	struct image_placement	*plmt;
@@ -438,11 +418,13 @@ image_placement_create(struct grid *gd, struct image *im)
 	plmt = xcalloc(1, sizeof *plmt);
 	plmt->store = store;
 	plmt->image = im;
-	plmt->index = ++next_image_placement_index;
+	plmt->index = __atomic_add_fetch(&next_image_placement_index, 1,
+	    __ATOMIC_RELAXED);
 	TAILQ_INIT(&plmt->spans);
 	TAILQ_INSERT_TAIL(&store->placements, plmt, entry);
 	image_ref(im);
-	image_touch(im);
+	if (touch)
+		image_touch(im);
 	return (plmt);
 }
 
@@ -518,11 +500,13 @@ image_span_free(struct image_span *span)
 	free(span);
 }
 
-/* Free placements with no remaining spans. */
+/* Free placements with no remaining spans and drop empty stores (Codex B6). */
 static void
-image_store_prune(struct image_store *store)
+image_store_prune(struct grid *gd)
 {
+	struct image_store	*store = gd->images;
 	struct image_placement	*plmt, *next;
+	struct image_line	*line, *lnext;
 
 	if (store == NULL)
 		return;
@@ -530,85 +514,71 @@ image_store_prune(struct image_store *store)
 		if (TAILQ_EMPTY(&plmt->spans))
 			image_placement_free(plmt);
 	}
-}
-
-/* Add a source rectangle at absolute grid coordinates. */
-void
-image_grid_add(struct grid *gd, struct image *im, u_int x, u_int y,
-    u_int src_x, u_int src_y, u_int sx, u_int sy)
-{
-	struct image_geom	*ig;
-	struct image_placement	*plmt;
-	struct image_line	*line;
-	u_int			 rows = gd->hsize + gd->sy, row;
-
-	if (sx == 0 || sy == 0 || x >= gd->sx || y >= rows)
-		return;
-	ig = image_get_geometry(im);
-	if (src_x >= ig->sx || src_y >= ig->sy)
-		return;
-
-	if (sx > gd->sx - x)
-		sx = gd->sx - x;
-	if (sx > ig->sx - src_x)
-		sx = ig->sx - src_x;
-	if (sy > rows - y)
-		sy = rows - y;
-	if (sy > ig->sy - src_y)
-		sy = ig->sy - src_y;
-
-	plmt = image_placement_create(gd, im);
-	for (row = 0; row < sy; row++) {
-		line = image_line_get(gd, y + row);
-		image_span_add(line, plmt, x, sx, src_x, src_y + row);
+	if (TAILQ_EMPTY(&store->placements)) {
+		for (line = RB_MIN(image_lines, &store->lines); line != NULL;
+		    line = lnext) {
+			lnext = RB_NEXT(image_lines, &store->lines, line);
+			if (TAILQ_EMPTY(&line->spans)) {
+				RB_REMOVE(image_lines, &store->lines, line);
+				free(line);
+			}
+		}
+		if (RB_EMPTY(&store->lines)) {
+			free(store);
+			gd->images = NULL;
+		}
 	}
 }
 
-/* Remove the covered part of one span. */
-static void
+/* Remove the covered part of one span. Returns 1 if span changed. */
+static int
 image_span_remove(struct image_span *span, u_int x, u_int end)
 {
 	u_int	span_end = span->x + span->sx;
 
 	if (span_end <= x || span->x >= end)
-		return;
+		return (0);
 	if (span->x < x && span_end > end) {
 		span->sx = x - span->x;
 		image_span_add(span->line, span->placement, end, span_end - end,
 		    span->source_x + end - span->x, span->source_y);
-		return;
+		return (1);
 	}
 	if (span->x < x) {
 		span->sx = x - span->x;
-		return;
+		return (1);
 	}
 	if (span_end > end) {
 		span->source_x += end - span->x;
 		span->sx = span_end - end;
 		span->x = end;
-		return;
+		return (1);
 	}
 	image_span_free(span);
+	return (1);
 }
 
-/* Remove overwritten spans. */
-static void
+/* Remove overwritten spans. Returns 1 if any span changed. */
+static int
 image_line_overwrite(struct image_line *line, u_int x, u_int w)
 {
 	struct image_span	*span, *next;
 	enum image_type		 type;
 	u_int			 end;
+	int			 changed = 0;
 
 	if (line == NULL || w == 0)
-		return;
+		return (0);
 	end = x + w;
 	if (end < x)
 		end = UINT_MAX;
 	TAILQ_FOREACH_SAFE(span, &line->spans, line_entry, next) {
 		type = image_get_type(span->placement->image);
-		if (type != IMAGE_TYPE_KITTY)
-			image_span_remove(span, x, end);
+		if (type != IMAGE_TYPE_KITTY &&
+		    image_span_remove(span, x, end))
+			changed = 1;
 	}
+	return (changed);
 }
 
 /* Remove SIXEL spans overwritten by text writes or erases. */
@@ -617,14 +587,19 @@ image_grid_overwrite(struct grid *gd, u_int x, u_int y, u_int sx, u_int sy)
 {
 	u_int	rows = gd->hsize + gd->sy;
 	u_int	row;
+	int	changed = 0;
 
 	if (gd->images == NULL || sx == 0 || sy == 0 || y >= rows)
 		return;
 	if (sy > rows - y)
 		sy = rows - y;
-	for (row = y; row < y + sy; row++)
-		image_line_overwrite(image_line_at(gd, row), x, sx);
-	image_store_prune(gd->images);
+	for (row = y; row < y + sy; row++) {
+		if (image_line_overwrite(image_line_at(gd, row), x, sx))
+			changed = 1;
+	}
+	image_store_prune(gd);
+	if (changed)
+		grid_dirty_mark_images(gd);
 }
 
 /* Check whether a placement has any spans in the visible cells. */
@@ -688,6 +663,10 @@ image_grid_clear(struct grid *gd, u_int id)
 		image_remove_placement(plmt);
 		removed++;
 	}
+	if (removed != 0) {
+		image_store_prune(gd);
+		grid_dirty_mark_images(gd);
+	}
 	return (removed);
 }
 
@@ -708,6 +687,10 @@ image_grid_clear_visible(struct grid *gd, enum image_type type)
 		image_remove_placement(plmt);
 		removed++;
 	}
+	if (removed != 0) {
+		image_store_prune(gd);
+		grid_dirty_mark_images(gd);
+	}
 	return (removed);
 }
 
@@ -722,24 +705,38 @@ image_clear(struct screen_write_ctx *ctx, u_int id)
 		ctx->wp->flags |= PANE_REDRAW;
 }
 
-/* Remove every placement for an image. */
-void
-image_grid_remove_all(struct image *im)
+/* Check whether a grid has any image lines inside the visible viewport. */
+int
+image_grid_visible(struct grid *gd)
 {
-	struct image_store	*store;
-	struct image_placement	*plmt, *next;
-	u_int			 i;
+	struct image_line	*line;
 
-	TAILQ_FOREACH(store, &image_stores, entry) {
-		TAILQ_FOREACH_SAFE(plmt, &store->placements, entry, next) {
-			if (plmt->image == im)
-				image_remove_placement(plmt);
+	if (gd == NULL || gd->images == NULL)
+		return (0);
+	line = RB_MAX(image_lines, &gd->images->lines);
+	return (line != NULL && line->key >= gd->row_first + gd->hsize);
+}
+
+/* Remove placements referencing evicted images (lazy per-grid tombstone sweep). */
+int
+image_grid_prune_evicted(struct grid *gd)
+{
+	struct image_placement	*plmt, *next;
+	int			 removed = 0;
+
+	if (gd == NULL || gd->images == NULL)
+		return (0);
+	TAILQ_FOREACH_SAFE(plmt, &gd->images->placements, entry, next) {
+		if (image_is_evicted(plmt->image)) {
+			image_remove_placement(plmt);
+			removed = 1;
 		}
 	}
-	for (i = 0; i < nitems(image_backends); i++) {
-		if (image_backends[i]->remove_image != NULL)
-			image_backends[i]->remove_image(im);
+	if (removed) {
+		image_store_prune(gd);
+		grid_dirty_mark_images(gd);
 	}
+	return (removed);
 }
 
 static void
@@ -761,7 +758,8 @@ image_grid_free_line(struct grid *gd, u_int y)
 
 	if (line != NULL) {
 		image_line_free(line);
-		image_store_prune(gd->images);
+		image_store_prune(gd);
+		grid_dirty_mark_images(gd);
 	}
 }
 
@@ -780,7 +778,7 @@ image_grid_drop_lines(struct grid *gd, u_int y, u_int count)
 		RB_REMOVE(image_lines, &gd->images->lines, line);
 		image_line_free(line);
 	}
-	image_store_prune(gd->images);
+	image_store_prune(gd);
 }
 
 void
@@ -794,10 +792,12 @@ image_grid_free(struct grid *gd)
 		RB_REMOVE(image_lines, &gd->images->lines, line);
 		image_line_free(line);
 	}
-	image_store_prune(gd->images);
-	TAILQ_REMOVE(&image_stores, gd->images, entry);
-	free(gd->images);
-	gd->images = NULL;
+	image_store_prune(gd);
+	if (gd->images != NULL) {
+		free(gd->images);
+		gd->images = NULL;
+	}
+	grid_dirty_mark_images(gd);
 }
 
 /* The text move and any image save/restore are one coordinator transaction. */
@@ -816,7 +816,8 @@ image_grid_shift_rows(struct grid *gd, u_int dy, u_int py, u_int ny)
 		y = dy < py ? i : ny - 1 - i;
 		image_line_install(gd, dy + y, image_line_take(gd, py + y));
 	}
-	image_store_prune(gd->images);
+	image_store_prune(gd);
+	grid_dirty_mark_images(gd);
 }
 
 void
@@ -833,6 +834,7 @@ image_grid_scroll_region(struct grid *gd, u_int upper, u_int lower)
 	for (y = upper; y > gd->hsize; y--)
 		image_line_install(gd, y, image_line_take(gd, y - 1));
 	image_line_install(gd, gd->hsize, outgoing);
+	grid_dirty_mark_images(gd);
 }
 
 void
@@ -863,7 +865,7 @@ image_grid_reflow_finish(struct grid *gd)
 		RB_INSERT(image_lines, &lines, line);
 	}
 	gd->images->lines = lines;
-	image_store_prune(gd->images);
+	image_store_prune(gd);
 }
 
 /* Move the image spans belonging to a range of text cells. */
@@ -887,6 +889,8 @@ image_grid_move_cells(struct grid *gd, u_int dx, u_int px, u_int py, u_int nx)
 
 	end = px + nx;
 	TAILQ_FOREACH(span, &line->spans, line_entry) {
+		if (image_is_evicted(span->placement->image))
+			continue;
 		span_end = span->x + span->sx;
 		start = (span->x > px ? span->x : px);
 		if (start >= end || span_end <= px)
@@ -905,14 +909,23 @@ image_grid_move_cells(struct grid *gd, u_int dx, u_int px, u_int py, u_int nx)
 		span->placement->recover_from = 0;
 		n++;
 	}
-	image_line_overwrite(line, px, nx);
-	image_line_overwrite(line, dx, nx);
-	for (i = 0; i < n; i++) {
-		image_span_add(line, moves[i].placement, moves[i].x,
-		    moves[i].sx, moves[i].source_x, moves[i].source_y);
+	{
+		int changed = 0;
+
+		if (image_line_overwrite(line, px, nx))
+			changed = 1;
+		if (image_line_overwrite(line, dx, nx))
+			changed = 1;
+		for (i = 0; i < n; i++) {
+			image_span_add(line, moves[i].placement, moves[i].x,
+			    moves[i].sx, moves[i].source_x, moves[i].source_y);
+			changed = 1;
+		}
+		free(moves);
+		image_store_prune(gd);
+		if (changed)
+			grid_dirty_mark_images(gd);
 	}
-	free(moves);
-	image_store_prune(gd->images);
 }
 
 /* Mark placements to scroll. */
@@ -1029,7 +1042,7 @@ image_grid_move_lines(struct grid *gd, u_int dy, u_int py, u_int ny, int scroll)
 		}
 		image_line_move(gd, dst, src, scroll);
 	}
-	image_store_prune(gd->images);
+	image_store_prune(gd);
 }
 
 /* Detach images before moving lines. */
@@ -1102,7 +1115,7 @@ image_copy_placement(struct grid *dst, struct image_placement *src,
 		if (map[i].source == src)
 			return (map[i].destination);
 	}
-	plmt = image_placement_create(dst, src->image);
+	plmt = image_placement_create(dst, src->image, 0);
 	plmt->index = src->index;
 	plmt->x = src->x;
 	plmt->recover_from = src->recover_from;
@@ -1134,8 +1147,13 @@ image_grid_duplicate_lines(struct grid *dst, u_int dy, struct grid *src,
 	src_line = RB_NFIND(image_lines, &src->images->lines, &needle);
 	for (; src_line != NULL && src_line->key < end;
 	    src_line = RB_NEXT(image_lines, &src->images->lines, src_line)) {
-		dst_line = image_line_get(dst, dy + src_line->key - needle.key);
+		dst_line = NULL;
 		TAILQ_FOREACH(span, &src_line->spans, line_entry) {
+			if (image_is_evicted(span->placement->image))
+				continue;
+			if (dst_line == NULL)
+				dst_line = image_line_get(dst,
+				    dy + src_line->key - needle.key);
 			plmt = image_copy_placement(dst, span->placement, &maps,
 			    &nmaps);
 			image_span_add(dst_line, plmt, span->x, span->sx,
@@ -1174,6 +1192,8 @@ image_grid_copy_area(struct grid *dst, u_int dx, u_int dy, struct grid *src,
 			continue;
 		dst_line = NULL;
 		TAILQ_FOREACH(span, &src_line->spans, line_entry) {
+			if (image_is_evicted(span->placement->image))
+				continue;
 			span_end = span->x + span->sx;
 			start = (span->x > px ? span->x : px);
 			if (start >= end || span_end <= px)
@@ -1282,6 +1302,81 @@ image_redraw_scroll(struct screen_write_ctx *ctx)
 		redraw_damage_window(wp->window, xoff, yoff + rupper, sx, sy);
 	else
 		redraw_damage_scroll(wp->window, xoff, yoff + rupper, sx, sy);
+}
+
+int
+image_grid_mark_scroll_check(struct grid *gd, u_int upper, u_int lower)
+{
+	if (gd == NULL || gd->images == NULL)
+		return (0);
+	return (image_grid_mark_scroll(gd, upper, lower));
+}
+
+void
+image_redraw_scroll_region(struct window_pane *wp, u_int rupper, u_int rlower)
+{
+	struct grid	*gd;
+	u_int		 sx, sy, hsize;
+
+	if (wp == NULL || wp->window == NULL || wp->base.grid == NULL ||
+	    wp->base.grid->images == NULL)
+		return;
+	gd = wp->base.grid;
+	if (rlower >= gd->sy || rupper > rlower)
+		return;
+	sx = gd->sx < wp->sx ? gd->sx : wp->sx;
+	sy = rlower - rupper + 1;
+	if (rupper >= wp->sy)
+		return;
+	if (rupper + sy > wp->sy)
+		sy = wp->sy - rupper;
+	hsize = gd->hsize;
+	if (!image_grid_area_has_images(gd, 0, hsize + rupper, sx, sy))
+		return;
+	if (image_grid_mark_scroll(gd, hsize + rupper, hsize + rlower))
+		redraw_damage_window(wp->window, wp->xoff, wp->yoff + rupper,
+		    sx, sy);
+	else
+		redraw_damage_scroll(wp->window, wp->xoff, wp->yoff + rupper,
+		    sx, sy);
+}
+
+void
+image_grid_apply_scroll(struct grid *gd, u_int rupper, u_int rlower,
+    int scrolled)
+{
+	u_int	n, ry;
+
+	if (gd == NULL || gd->images == NULL || scrolled == 0 ||
+	    rlower >= gd->sy || rupper > rlower)
+		return;
+	ry = rlower - rupper + 1;
+	n = (u_int)(scrolled > 0 ? scrolled : -scrolled);
+	if (n >= ry) {
+		u_int y;
+		for (y = rupper; y <= rlower; y++)
+			image_line_free(image_line_take(gd, gd->hsize + y));
+		image_store_prune(gd);
+		return;
+	}
+	/*
+	 * When the scroll distance exceeds half the region height, the middle
+	 * range [rupper + (ry - n), rupper + n) is neither overwritten as a
+	 * destination nor vacated as a source by image_grid_move_lines().
+	 * Clear those ejected rows explicitly before moving surviving rows.
+	 */
+	if (n > ry - n) {
+		u_int y;
+		for (y = rupper + (ry - n); y < rupper + n; y++)
+			image_line_free(image_line_take(gd, gd->hsize + y));
+	}
+	if (scrolled > 0)
+		image_grid_move_lines(gd, gd->hsize + rupper,
+		    gd->hsize + rupper + n, ry - n, 1);
+	else
+		image_grid_move_lines(gd, gd->hsize + rupper + n,
+		    gd->hsize + rupper, ry - n, 1);
+	image_store_prune(gd);
 }
 
 /* Redraw images under changed cells. */
@@ -1474,6 +1569,7 @@ image_grid_resize_width(struct grid *gd, u_int new_sx)
 		free(rows);
 		plmt->recover_from = (to == ig->sx ? 0 : to);
 	}
+	grid_dirty_mark_images(gd);
 }
 
 /* Place an image at the cursor. */
@@ -1531,7 +1627,7 @@ image_write(struct screen_write_ctx *ctx, struct image *im, u_int bg,
 		sy -= origin_y;
 		cursor_rows -= origin_y;
 	}
-	plmt = image_placement_create(gd, im);
+	plmt = image_placement_create(gd, im, 1);
 	if (sx < ig->sx) {
 		plmt->x = cx;
 		plmt->recover_from = sx;
@@ -1553,7 +1649,8 @@ image_write(struct screen_write_ctx *ctx, struct image *im, u_int bg,
 	}
 
 	/* Schedule a redraw and move the cursor. */
-	image_store_prune(gd->images);
+	image_store_prune(gd);
+	grid_dirty_mark_images(gd);
 	image_redraw_area(ctx, cx, cy, sx, sy);
 	if (!no_cursor) {
 		if (image_get_type(im) == IMAGE_TYPE_KITTY)
@@ -1581,6 +1678,8 @@ image_grid_get_at(struct grid *gd, u_int x, u_int y, struct image **im,
 		if (x < span->x || x >= span->x + span->sx)
 			continue;
 		pim = span->placement->image;
+		if (image_is_evicted(pim))
+			continue;
 		px = span->source_x + x - span->x;
 		if (!image_cell_has_visible_pixels(pim, px, span->source_y))
 			continue;
@@ -1603,8 +1702,10 @@ image_grid_checkpoint_count(const struct grid *gd)
 
 	if (gd == NULL || gd->images == NULL)
 		return (0);
-	TAILQ_FOREACH(plmt, &gd->images->placements, entry)
-		count++;
+	TAILQ_FOREACH(plmt, &gd->images->placements, entry) {
+		if (!image_is_evicted(plmt->image))
+			count++;
+	}
 	return (count);
 }
 
@@ -1619,6 +1720,8 @@ image_grid_checkpoint_encode_grid(struct ckpt_writer *w, u_int term_id,
 	if (gd == NULL || gd->images == NULL)
 		return (0);
 	TAILQ_FOREACH(plmt, &gd->images->placements, entry) {
+		if (image_is_evicted(plmt->image))
+			continue;
 		scount = 0;
 		TAILQ_FOREACH(span, &plmt->spans, placement_entry) {
 			if (span->line != NULL &&
@@ -1662,7 +1765,7 @@ image_grid_checkpoint_restore_placement(struct grid *gd, struct image *im,
 
 	if (gd == NULL || im == NULL || span_count == 0)
 		return;
-	plmt = image_placement_create(gd, im);
+	plmt = image_placement_create(gd, im, 0);
 	plmt->x = x;
 	plmt->recover_from = recover_from;
 	plmt->scroll = scroll;

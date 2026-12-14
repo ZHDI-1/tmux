@@ -67,27 +67,16 @@ static TAILQ_HEAD(screen_write_free_items, screen_write_citem)
     screen_write_citem_freelist =
     TAILQ_HEAD_INITIALIZER(screen_write_citem_freelist);
 
-static __thread struct screen_write_free_items screen_write_worker_items;
-
-static struct screen_write_free_items *
-screen_write_free_items(void)
-{
-	if (!pane_worker_thread)
-		return (&screen_write_citem_freelist);
-	if (screen_write_worker_items.tqh_last == NULL)
-		TAILQ_INIT(&screen_write_worker_items);
-	return (&screen_write_worker_items);
-}
-
 static struct screen_write_citem *
 screen_write_get_citem(void)
 {
-	struct screen_write_free_items *items = screen_write_free_items();
 	struct screen_write_citem *ci;
 
-	ci = TAILQ_FIRST(items);
+	if (pane_worker_thread)
+		fatalx("%s: called from worker thread", __func__);
+	ci = TAILQ_FIRST(&screen_write_citem_freelist);
 	if (ci != NULL) {
-		TAILQ_REMOVE(items, ci, entry);
+		TAILQ_REMOVE(&screen_write_citem_freelist, ci, entry);
 		memset(ci, 0, sizeof *ci);
 		return (ci);
 	}
@@ -97,21 +86,9 @@ screen_write_get_citem(void)
 static void
 screen_write_free_citem(struct screen_write_citem *ci)
 {
-	struct screen_write_free_items *items = screen_write_free_items();
-
-	TAILQ_INSERT_TAIL(items, ci, entry);
-}
-
-void
-screen_write_worker_cleanup(void)
-{
-	struct screen_write_free_items *items = screen_write_free_items();
-	struct screen_write_citem *ci;
-
-	while ((ci = TAILQ_FIRST(items)) != NULL) {
-		TAILQ_REMOVE(items, ci, entry);
-		free(ci);
-	}
+	if (pane_worker_thread)
+		fatalx("%s: called from worker thread", __func__);
+	TAILQ_INSERT_TAIL(&screen_write_citem_freelist, ci, entry);
 }
 
 /* Keep conservative bounds on lines with collected items. */
@@ -168,6 +145,23 @@ screen_write_set_cursor(struct screen_write_ctx *ctx, int cx, int cy)
 		w->offset_timer_armed = 1;
 }
 
+void
+screen_write_schedule_offset(struct window_pane *wp)
+{
+	struct window	*w;
+	struct timeval	 tv = { .tv_usec = 10000 };
+
+	if (wp == NULL || wp->window == NULL)
+		return;
+	w = wp->window;
+	if (w->offset_timer_armed)
+		return;
+	if (!event_initialized(&w->offset_timer))
+		evtimer_set(&w->offset_timer, screen_write_offset_timer, w);
+	if (evtimer_add(&w->offset_timer, &tv) == 0)
+		w->offset_timer_armed = 1;
+}
+
 /* Redraw lines. */
 static void
 screen_write_redraw_cb(const struct tty_ctx *ttyctx, u_int py, u_int ny)
@@ -208,7 +202,7 @@ screen_write_set_client_cb(struct tty_ctx *ttyctx, struct client *c)
 		return (0);
 
 	if (!(ttyctx->flags & TTY_CTX_ALLOW_REDRAW)) {
-		if (wp->flags & (PANE_REDRAW|PANE_DROP))
+		if (wp->flags & PANE_REDRAW)
 			return (-1);
 		if (c->flags & CLIENT_REDRAWWINDOW) {
 			/*
@@ -332,7 +326,7 @@ screen_write_sync_dirty_range(struct screen_write_ctx *ctx, u_int y,
 	u_int			 sx = screen_size_x(s);
 	bitstr_t		*bs;
 
-	if (wp == NULL || (wp->flags & (PANE_REDRAW|PANE_DROP)) ||
+	if (wp == NULL || (wp->flags & PANE_REDRAW) ||
 	    y >= screen_size_y(s) || x >= sx || nx == 0)
 		return;
 	if (nx > sx - x)
@@ -359,6 +353,7 @@ screen_write_text_sizing_redraw(struct screen_write_ctx *ctx)
 	struct window_pane *wp = ctx->wp;
 
 	s->grid->flags &= ~GRID_TEXTSIZING_REDRAW;
+	grid_dirty_mark_full(s->grid);
 	if (wp == NULL) {
 		if (ctx->init_ctx_cb != NULL)
 			screen_write_fullredraw(ctx);
@@ -383,7 +378,7 @@ screen_write_should_draw_lines(struct screen_write_ctx *ctx, u_int y, u_int ny)
 	if (s->grid->flags & GRID_TEXTSIZING_REDRAW)
 		screen_write_text_sizing_redraw(ctx);
 	if ((ctx->flags & SCREEN_WRITE_HEADLESS) ||
-	    (wp != NULL && (wp->flags & (PANE_REDRAW|PANE_DROP))))
+	    (wp != NULL && (wp->flags & PANE_REDRAW)))
 		return (0);
 	if (s->mode & MODE_SYNC) {
 		if (wp != NULL && y < sy && ny != 0) {
@@ -599,7 +594,7 @@ screen_write_flush(struct screen_write_ctx *ctx)
 
 /* Reset screen state. */
 void
-screen_write_reset(struct screen_write_ctx *ctx)
+screen_write_reset_ex(struct screen_write_ctx *ctx, int extended_keys_always)
 {
 	struct screen	*s = ctx->s;
 
@@ -608,11 +603,18 @@ screen_write_reset(struct screen_write_ctx *ctx)
 
 	s->mode = MODE_CURSOR|MODE_WRAP;
 
-	if (options_get_number(global_options, "extended-keys") == 2)
+	if (extended_keys_always)
 		s->mode = (s->mode & ~EXTENDED_KEY_MODES)|MODE_KEYS_EXTENDED;
 
 	screen_write_clearscreen(ctx, 8);
 	screen_write_set_cursor(ctx, 0, 0);
+}
+
+void
+screen_write_reset(struct screen_write_ctx *ctx)
+{
+	screen_write_reset_ex(ctx,
+	    options_get_number(global_options, "extended-keys") == 2);
 }
 
 /* Write character. */
@@ -1521,6 +1523,79 @@ screen_write_redraw_range(struct screen_write_ctx *ctx, struct tty_ctx *ttyctx,
 	}
 }
 
+/* Incrementally emit region scroll and dirty cell ranges for an actor frame. */
+void
+screen_write_redraw_pane_ranges(struct window_pane *wp, int scrolled,
+    u_int rupper, u_int rlower, u_int scroll_bg,
+    const struct pane_dirty_row *rows, u_int nrows, int force_sync)
+{
+	struct screen_write_ctx	 ctx;
+	struct tty_ctx		 ttyctx;
+	struct screen		*s = &wp->base;
+	u_int			 sy = screen_size_y(s), i;
+	int			 is_sync;
+
+	if (wp == NULL || wp->window == NULL || wp->screen != s)
+		return;
+	if (wp->flags & PANE_REDRAW)
+		return;
+	if (scrolled == 0 && nrows == 0)
+		return;
+
+	is_sync = force_sync || scrolled != 0 || nrows > 1 ||
+	    (nrows == 1 && rows[0].x1 > rows[0].x0 + 1);
+
+	memset(&ctx, 0, sizeof ctx);
+	ctx.s = s;
+	ctx.wp = wp;
+	screen_write_initctx(&ctx, &ttyctx, is_sync, 1);
+
+	if (scrolled != 0) {
+		if (rlower >= sy || rupper > rlower ||
+		    (ttyctx.flags & TTY_CTX_PANE_OBSCURED) ||
+		    window_pane_scrollbar_overlay_visible(wp)) {
+			wp->flags |= PANE_REDRAW;
+			return;
+		}
+		ttyctx.orupper = rupper;
+		ttyctx.orlower = rlower;
+		if (wp->yoff + ttyctx.orlower + 1 > wp->window->sy) {
+			u_int over = (wp->yoff + ttyctx.orlower + 1) -
+			    wp->window->sy;
+			if (over > ttyctx.orlower - ttyctx.orupper) {
+				wp->flags |= PANE_REDRAW;
+				return;
+			}
+			ttyctx.orlower -= over;
+		}
+		ttyctx.n = (u_int)(scrolled > 0 ? scrolled : -scrolled);
+		ttyctx.bg = scroll_bg;
+		if (scrolled > 0)
+			tty_write(tty_cmd_scrollup, &ttyctx);
+		else
+			tty_write(tty_cmd_scrolldown, &ttyctx);
+		ttyctx.orupper = s->rupper;
+		ttyctx.orlower = s->rlower;
+		ttyctx.n = 0;
+	}
+
+	if (!(wp->flags & PANE_REDRAW)) {
+		for (i = 0; i < nrows; i++) {
+			if (wp->flags & PANE_REDRAW)
+				break;
+			if (rows[i].y >= sy || rows[i].x0 >= rows[i].x1)
+				continue;
+#ifdef ENABLE_IMAGES
+			if (s->grid->images != NULL)
+				image_redraw_area(&ctx, rows[i].x0, rows[i].y,
+				    rows[i].x1 - rows[i].x0, 1);
+#endif
+			screen_write_redraw_range(&ctx, &ttyctx, rows[i].y,
+			    rows[i].x0, rows[i].x1 - rows[i].x0);
+		}
+	}
+}
+
 /* Redraw all visible cells on a line. */
 static void
 screen_write_redraw_line(struct screen_write_ctx *ctx, struct tty_ctx *ttyctx,
@@ -1630,7 +1705,7 @@ screen_write_sync_scroll_dirty(struct screen_write_ctx *ctx)
 		screen_write_should_draw_lines(ctx, s->rupper, ry);
 		return;
 	}
-	if (wp->flags & (PANE_REDRAW|PANE_DROP))
+	if (wp->flags & PANE_REDRAW)
 		return;
 	bs = screen_write_sync_allocate_dirty(wp, screen_size_x(s), sy);
 
@@ -2776,6 +2851,7 @@ screen_write_fullredraw(struct screen_write_ctx *ctx)
 {
 	struct tty_ctx	 ttyctx;
 
+	grid_dirty_mark_full(ctx->s->grid);
 	screen_write_collect_flush(ctx, 0, __func__);
 
 	screen_write_initctx(ctx, &ttyctx, 1, 0);
@@ -2885,7 +2961,9 @@ screen_write_collect_clear(struct screen_write_ctx *ctx, u_int y, u_int n)
 		return;
 	for (i = y; i < y + n; i++) {
 		cl = &ctx->s->write_list[i];
-		TAILQ_CONCAT(screen_write_free_items(), &cl->items, entry);
+		if (pane_worker_thread)
+			fatalx("%s: called from worker thread", __func__);
+		TAILQ_CONCAT(&screen_write_citem_freelist, &cl->items, entry);
 	}
 }
 
@@ -3151,7 +3229,7 @@ screen_write_collect_flush(struct screen_write_ctx *ctx, int scroll_only,
 		ctx->bg = 8;
 		return;
 	}
-	if (wp != NULL && (wp->flags & (PANE_REDRAW|PANE_DROP)))
+	if (wp != NULL && (wp->flags & PANE_REDRAW))
 		goto discard;
 	if (s->mode & MODE_SYNC) {
 		if (ctx->scrolled != 0)
@@ -3558,6 +3636,10 @@ screen_write_headless_ascii(struct screen_write_ctx *ctx,
 
 	if (gd->sized_text != NULL)
 		text_sizing_clear(gd, start, y, (u_int)n, 1, gc->bg);
+#ifdef ENABLE_IMAGES
+	if (gd->images != NULL && (ctx->flags & SCREEN_WRITE_INPUT))
+		image_grid_overwrite(gd, start, y, (u_int)n, 1);
+#endif
 	if (start < screen_size_x(s) &&
 	    (grid_get_cell_flags(gd, start, y) & GRID_FLAG_PADDING) &&
 	    (gd->sized_text == NULL || !text_sizing_contains(gd, start, y)))

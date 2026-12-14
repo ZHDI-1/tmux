@@ -175,7 +175,7 @@ cmd_choose_tree_exec(struct cmd *self, struct cmdq_item *item)
 	if (window_pane_set_mode(wp, NULL, mode, item, target, args) == 0 &&
 	    mode == &window_panes_mode &&
 	    args_has(args, 'P') &&
-	    (c == NULL || c->session == NULL || (c->flags & CLIENT_CONTROL)))
+	    (c == NULL || c->session == NULL))
 		return (CMD_RETURN_WAIT);
 	return (CMD_RETURN_NORMAL);
 }

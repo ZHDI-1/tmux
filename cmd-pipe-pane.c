@@ -62,7 +62,6 @@ cmd_pipe_pane_exec(struct cmd *self, struct cmdq_item *item)
 	struct window_pane		*wp = target->wp;
 	struct session			*s = target->s;
 	struct winlink			*wl = target->wl;
-	struct window_pane_offset	*wpo = &wp->pipe_offset;
 	char				*cmd;
 	int				 old_fd, pipe_fd[2], null_fd, in, out;
 	struct format_tree		*ft;
@@ -77,7 +76,10 @@ cmd_pipe_pane_exec(struct cmd *self, struct cmdq_item *item)
 	/* Destroy the old pipe. */
 	old_fd = wp->pipe_fd;
 	if (wp->pipe_fd != -1) {
+		wp->pipe_out = 0;
+		pane_actor_set_pipe_out(wp, 0);
 		bufferevent_free(wp->pipe_event);
+		wp->pipe_event = NULL;
 		close(wp->pipe_fd);
 		wp->pipe_fd = -1;
 
@@ -173,8 +175,12 @@ cmd_pipe_pane_exec(struct cmd *self, struct cmdq_item *item)
 		close(pipe_fd[1]);
 
 		wp->pipe_fd = pipe_fd[0];
-		pane_actor_acquire_main(wp);
-		memcpy(wpo, &wp->offset, sizeof *wpo);
+		wp->pipe_in = in;
+		wp->pipe_out = out;
+		if (out) {
+			if (++wp->pipe_gen == 0)
+				wp->pipe_gen = 1;
+		}
 
 		setblocking(wp->pipe_fd, 0);
 		wp->pipe_event = bufferevent_new(wp->pipe_fd,
@@ -188,7 +194,7 @@ cmd_pipe_pane_exec(struct cmd *self, struct cmdq_item *item)
 			bufferevent_enable(wp->pipe_event, EV_WRITE);
 		if (in)
 			bufferevent_enable(wp->pipe_event, EV_READ);
-		pane_actor_release_main(wp);
+		pane_actor_set_pipe_out(wp, out ? wp->pipe_gen : 0);
 
 		free(cmd);
 		return (CMD_RETURN_NORMAL);
@@ -209,7 +215,10 @@ cmd_pipe_pane_read_callback(__unused struct bufferevent *bufev, void *data)
 	available = EVBUFFER_LENGTH(evb);
 	log_debug("%%%u pipe read %zu", wp->id, available);
 
-	bufferevent_write(wp->event, EVBUFFER_DATA(evb), available);
+	if (wp->event != NULL)
+		bufferevent_write(wp->event, EVBUFFER_DATA(evb), available);
+	else
+		bufferevent_disable(wp->pipe_event, EV_READ);
 	evbuffer_drain(evb, available);
 
 	if (window_pane_destroy_ready(wp))
@@ -235,7 +244,10 @@ cmd_pipe_pane_error_callback(__unused struct bufferevent *bufev,
 
 	log_debug("%%%u pipe error", wp->id);
 
+	wp->pipe_out = 0;
+	pane_actor_set_pipe_out(wp, 0);
 	bufferevent_free(wp->pipe_event);
+	wp->pipe_event = NULL;
 	close(wp->pipe_fd);
 	wp->pipe_fd = -1;
 

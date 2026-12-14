@@ -43,19 +43,6 @@ pane_pending_io_free(struct pane_pending_io *pio)
 	memset(pio, 0, sizeof *pio);
 }
 
-static void
-pane_pending_io_append(u_char **buf, size_t *len, const void *src, size_t n)
-{
-	u_char	*nbuf;
-
-	if (n == 0)
-		return;
-	nbuf = xrealloc(*buf, *len + n);
-	memcpy(nbuf + *len, src, n);
-	*buf = nbuf;
-	*len += n;
-}
-
 static void	 pane_runtime_v2_resume_all(struct pane_runtime_quiesce_ctx *);
 
 static u_int
@@ -86,7 +73,7 @@ pane_runtime_v2_quiesce_all(struct pane_runtime_quiesce_ctx **out, char **cause)
 	ctx->count = count;
 
 	/*
-	 * 1. Disable pane bufferevents (EV_READ|EV_WRITE so queued outbound
+	 * 1. Disable outbound pane bufferevents (EV_WRITE so queued outbound
 	 * bytes cannot drain mid-checkpoint) and pull every actor's
 	 * authoritative screen + ictx back to canonical wp->base / wp->ictx.
 	 */
@@ -96,9 +83,9 @@ pane_runtime_v2_quiesce_all(struct pane_runtime_quiesce_ctx **out, char **cause)
 			ctx->panes[idx].had_actor = (wp->actor != NULL);
 			if (wp->event != NULL) {
 				ctx->panes[idx].ev_enabled =
-				    bufferevent_get_enabled(wp->event);
-				bufferevent_disable(wp->event,
-				    EV_READ|EV_WRITE);
+				    bufferevent_get_enabled(wp->event) &
+				    EV_WRITE;
+				bufferevent_disable(wp->event, EV_WRITE);
 			}
 			pane_actor_quiesce_pane(wp);
 			screen_write_stop_sync(wp);
@@ -110,7 +97,7 @@ pane_runtime_v2_quiesce_all(struct pane_runtime_quiesce_ctx **out, char **cause)
 	 * 2. Stop & pthread_join epoll + V visible + M background worker
 	 * threads and server_trim_thread, draining all TLS retired rows/xpool.
 	 */
-	pane_actor_quiesce_pool();
+	pane_actor_quiesce_pool(0);
 	server_reclaim_quiesce();
 
 	bg = pane_runtime_v2_active_bg_threads();
@@ -187,33 +174,14 @@ static int
 pane_runtime_v2_export_pending_io(struct window_pane *wp,
     struct pane_pending_io *out, char **cause)
 {
-	void	*data;
-	size_t	 n;
-
 	memset(out, 0, sizeof *out);
 
-	/* 1. Retained but unparsed bytes in wp->input (oldest). */
-	if (wp->input != NULL && EVBUFFER_LENGTH(wp->input) != 0) {
-		data = window_pane_get_new_data(wp, &wp->offset, &n);
-		if (n != 0)
-			pane_pending_io_append(&out->in_data, &out->in_len,
-			    data, n);
-	}
-
-	/* 2. Bufferevent input bytes (Main fallback mode). */
-	if (wp->event != NULL &&
-	    evbuffer_copy_all(wp->event->input, &out->in_data, &out->in_len,
-	    cause) != 0) {
-		pane_pending_io_free(out);
-		return (-1);
-	}
-
-	/* 3. Unparsed tail bytes and pending EOF inside pane_actor. */
+	/* 1. Unparsed tail bytes and pending EOF inside pane_actor. */
 	if (wp->actor != NULL)
 		pane_actor_export_pending(wp, out);
 
 	/*
-	 * 4. Pending outbound writes queued toward the PTY master, followed by
+	 * 2. Pending outbound writes queued toward the PTY master, followed by
 	 * any already-generated terminal query replies queued in input_ctx.
 	 */
 	if (wp->event != NULL &&
@@ -253,21 +221,6 @@ pane_runtime_v2_resume_all(struct pane_runtime_quiesce_ctx *ctx)
 	free(ctx);
 }
 
-static void
-pane_runtime_v2_prepare_exec_fds(__unused struct pane_runtime_quiesce_ctx *ctx)
-{
-	pane_actor_verify_cloexec();
-}
-
-static void
-pane_runtime_v2_quiesce_ctx_free(struct pane_runtime_quiesce_ctx *ctx)
-{
-	if (ctx == NULL)
-		return;
-	free(ctx->panes);
-	free(ctx);
-}
-
 static int
 pane_runtime_v2_attach_restored_pane(struct window_pane *wp,
     const struct pane_pending_io *pending, char **cause)
@@ -278,8 +231,8 @@ pane_runtime_v2_attach_restored_pane(struct window_pane *wp,
 		return (0);
 
 	/*
-	 * Build wp->input and wp->event while preserving the already-restored
-	 * wp->ictx. Do not enable EV_READ or start pane_actor yet!
+	 * Build outbound wp->event while preserving the already-restored
+	 * wp->ictx. Do not start pane_actor yet!
 	 */
 	window_pane_attach_restored_io(wp);
 
@@ -303,8 +256,7 @@ pane_runtime_v2_attach_restored_pane(struct window_pane *wp,
 	 * ahead of any new PTY reads so byte order is exact-once.
 	 */
 	if (pending != NULL && pending->in_len != 0)
-		window_pane_io_data(wp, pending->in_data, pending->in_len,
-		    NULL, 0);
+		window_pane_io_data(wp, pending->in_data, pending->in_len);
 
 	/*
 	 * 3. Reconcile kernel PTY winsize if a debounced/queued TIOCSWINSZ had
@@ -332,23 +284,20 @@ pane_runtime_v2_attach_restored_pane(struct window_pane *wp,
 		return (0);
 	}
 
-	/* 4. Attach pane to the pane-actor-v2 dual-pool orchestrator. */
-	if (pane_actor_start(wp))
-		bufferevent_enable(wp->event, EV_WRITE);
-	else
-		bufferevent_enable(wp->event, EV_READ|EV_WRITE);
+	/* 4. Attach pane to the single-track pane-actor-v2 orchestrator. */
+	if (!pane_actor_start(wp)) {
+		xasprintf(cause, "failed to start pane actor for %%%u", wp->id);
+		return (-1);
+	}
+	bufferevent_enable(wp->event, EV_WRITE);
 	return (0);
 }
 
 static const struct pane_runtime_ops pane_runtime_v2_ops = {
-	.name = "pane-actor-v2",
 	.quiesce_all = pane_runtime_v2_quiesce_all,
 	.export_pending_io = pane_runtime_v2_export_pending_io,
 	.resume_all = pane_runtime_v2_resume_all,
-	.prepare_exec_fds = pane_runtime_v2_prepare_exec_fds,
-	.quiesce_ctx_free = pane_runtime_v2_quiesce_ctx_free,
 	.attach_restored_pane = pane_runtime_v2_attach_restored_pane,
-	.active_bg_threads = pane_runtime_v2_active_bg_threads,
 };
 
 const struct pane_runtime_ops *

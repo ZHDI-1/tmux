@@ -513,7 +513,6 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 	const char		*ttynam, *termname, *cwd, *reattach_env;
 	pid_t			 ppid;
 	enum msgtype		 msg;
-	struct termios		 tio, saved_tio;
 	char			**caps = NULL, *cause;
 	u_int			 ncaps = 0;
 	struct args_value	*values;
@@ -582,8 +581,7 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 
 	/* Save the flags and advertise auto-reattach for interactive tty. */
 	client_flags = flags|CLIENT_WRITE_ACK;
-	if (isatty(STDIN_FILENO) &&
-	    !(flags & (CLIENT_CONTROL|CLIENT_CONTROLCONTROL)))
+	if (isatty(STDIN_FILENO))
 		client_flags |= CLIENT_CAP_RESTART_REATTACH;
 	log_debug("flags are %#llx", (unsigned long long)client_flags);
 
@@ -660,28 +658,6 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 	options_free(global_s_options);
 	options_free(global_w_options);
 	environ_free(global_environ);
-
-	/* Set up control mode. */
-	if (client_flags & CLIENT_CONTROLCONTROL) {
-		if (tcgetattr(STDIN_FILENO, &saved_tio) != 0) {
-			fprintf(stderr, "tcgetattr failed: %s\n",
-			    strerror(errno));
-			return (1);
-		}
-		memcpy(&tio, &saved_tio, sizeof tio);
-		cfmakeraw(&tio);
-		tio.c_iflag = ICRNL|IXANY;
-		tio.c_oflag = OPOST|ONLCR;
-#ifdef NOKERNINFO
-		tio.c_lflag = NOKERNINFO;
-#endif
-		tio.c_cflag = CREAD|CS8|HUPCL;
-		tio.c_cc[VMIN] = 1;
-		tio.c_cc[VTIME] = 0;
-		cfsetispeed(&tio, cfgetispeed(&saved_tio));
-		cfsetospeed(&tio, cfgetospeed(&saved_tio));
-		tcsetattr(STDIN_FILENO, TCSANOW, &tio);
-	}
 
 	/*
 	 * On restart reattach, verify server instance identity BEFORE sending
@@ -834,11 +810,8 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 	}
 
 	/* Run command if user requested exec, instead of exiting. */
-	if (client_exittype == MSG_EXEC) {
-		if (client_flags & CLIENT_CONTROLCONTROL)
-			tcsetattr(STDOUT_FILENO, TCSAFLUSH, &saved_tio);
+	if (client_exittype == MSG_EXEC)
 		client_exec(client_execshell, client_execcmd);
-	}
 
 	/* Print the exit message, if any, and exit. */
 	if (client_attached) {
@@ -848,19 +821,6 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 		ppid = getppid();
 		if (client_exittype == MSG_DETACHKILL && ppid > 1)
 			kill(ppid, SIGHUP);
-	} else if (client_flags & CLIENT_CONTROL) {
-		if (client_exitreason != CLIENT_EXIT_NONE)
-			printf("%%exit %s\n", client_exit_message());
-		else
-			printf("%%exit\n");
-		fflush(stdout);
-		if (client_flags & CLIENT_CONTROL_WAITEXIT)
-			control_wait_exit(STDIN_FILENO);
-		if (client_flags & CLIENT_CONTROLCONTROL) {
-			printf("\033\\");
-			fflush(stdout);
-			tcsetattr(STDOUT_FILENO, TCSAFLUSH, &saved_tio);
-		}
 	} else if (client_exitreason != CLIENT_EXIT_NONE)
 		fprintf(stderr, "%s\n", client_exit_message());
 
@@ -1421,17 +1381,15 @@ client_dispatch_wait(struct imsg *imsg)
 		proc_exit(client_proc);
 		break;
 	case MSG_READ_OPEN:
-		file_read_open(&client_files, client_peer, imsg, 1,
-		    !(client_flags & CLIENT_CONTROL), client_file_check_cb,
-		    NULL);
+		file_read_open(&client_files, client_peer, imsg, 1, 1,
+		    client_file_check_cb, NULL);
 		break;
 	case MSG_READ_CANCEL:
 		file_read_cancel(&client_files, imsg);
 		break;
 	case MSG_WRITE_OPEN:
-		file_write_open(&client_files, client_peer, imsg, 1,
-		    !(client_flags & CLIENT_CONTROL), client_file_check_cb,
-		    NULL);
+		file_write_open(&client_files, client_peer, imsg, 1, 1,
+		    client_file_check_cb, NULL);
 		break;
 	case MSG_WRITE:
 		file_write_data(&client_files, imsg);

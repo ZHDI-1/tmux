@@ -271,8 +271,6 @@ struct stg_pane {
 	struct grid_cell	 border_gc;
 	int			 active_border_gc_set;
 	struct grid_cell	 active_border_gc;
-	int			 control_bg;
-	int			 control_fg;
 	char			*searchstr;
 	int			 searchregex;
 };
@@ -350,6 +348,19 @@ struct stg_kitty_map {
 	size_t				 placement_count;
 };
 
+/* Small O(1) open-addressed u_int -> size_t index map shared by decode/validate/publish. */
+struct u32_idx_slot {
+	u_int	 key;
+	size_t	 val;
+	u_char	 used;
+};
+
+struct u32_idx_map {
+	struct u32_idx_slot	*slots;
+	size_t			 cap;
+	size_t			 count;
+};
+
 struct restart_staging {
 	/* FDMN */
 	int				 has_fdmn;
@@ -417,6 +428,11 @@ struct restart_staging {
 	struct stg_pane			*panes;
 	size_t				 pane_count;
 
+	/* Reusable O(1) staging ID indexes populated during decode. */
+	struct u32_idx_map		 win_idx;
+	struct u32_idx_map		 term_idx;
+	struct u32_idx_map		 pane_idx;
+
 	/* Ancillary: OSC 66, Images & OSC 7501 Program Status */
 	int				 has_os66;
 	int				 has_imgd;
@@ -438,12 +454,19 @@ struct restart_staging {
 	uint64_t			 replay_link_demand;
 };
 
-/* Staging lifecycle & lookup helpers. */
+/* Staging lifecycle & O(1) lookup helpers. */
+void			 u32_idx_init(struct u32_idx_map *, size_t);
+void			 u32_idx_free(struct u32_idx_map *);
+int			 u32_idx_insert(struct u32_idx_map *, u_int, size_t);
+int			 u32_idx_find(const struct u32_idx_map *, u_int,
+			     size_t *);
 struct restart_staging	*restart_staging_create(void);
 void			 restart_staging_free(struct restart_staging *);
 struct stg_term		*restart_staging_find_term(struct restart_staging *,
 			     u_int);
 struct stg_window	*restart_staging_find_window(struct restart_staging *,
+			     u_int);
+struct stg_pane		*restart_staging_find_pane(struct restart_staging *,
 			     u_int);
 void			 restart_staging_account_link(struct restart_staging *,
 			     struct stg_term *, const char *, const char *);
@@ -475,7 +498,7 @@ int	 server_restart_start(struct client *, const char *, int, char **);
 int	 server_restart_is_committed(void);
 int	 server_restart_in_transaction(void);
 void	 server_restart_mark_sigchld_pending(void);
-int	 server_restart_exec_finish(int, char **);
+int	 server_restart_exec_finish(char **);
 void	 server_restart_resume_after_exec_fail(void);
 int	 server_restart_in_grace_period(void);
 void	 server_restart_note_client_attached(void);

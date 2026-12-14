@@ -22,79 +22,6 @@
 void	 restart_apply_osc66(struct restart_staging *);
 void	 restart_apply_images(struct restart_staging *);
 
-/* Small O(1) open-addressed u_int -> size_t index map for O(N) validation. */
-struct u32_idx_slot {
-	u_int	 key;
-	size_t	 val;
-	u_char	 used;
-};
-
-struct u32_idx_map {
-	struct u32_idx_slot	*slots;
-	size_t			 cap;
-	size_t			 count;
-};
-
-static void
-u32_idx_init(struct u32_idx_map *m, size_t expected)
-{
-	size_t	cap = 16;
-
-	while (cap < expected * 2 + 8)
-		cap *= 2;
-	m->slots = xcalloc(cap, sizeof *m->slots);
-	m->cap = cap;
-	m->count = 0;
-}
-
-static void
-u32_idx_free(struct u32_idx_map *m)
-{
-	free(m->slots);
-	m->slots = NULL;
-	m->cap = m->count = 0;
-}
-
-/* Returns 0 on insert, -1 on duplicate key. */
-static int
-u32_idx_insert(struct u32_idx_map *m, u_int key, size_t val)
-{
-	size_t	idx;
-
-	if (m->cap == 0)
-		u32_idx_init(m, 8);
-	idx = (key * 2654435761U) & (m->cap - 1);
-	while (m->slots[idx].used) {
-		if (m->slots[idx].key == key)
-			return (-1);
-		idx = (idx + 1) & (m->cap - 1);
-	}
-	m->slots[idx].used = 1;
-	m->slots[idx].key = key;
-	m->slots[idx].val = val;
-	m->count++;
-	return (0);
-}
-
-static int
-u32_idx_find(const struct u32_idx_map *m, u_int key, size_t *out)
-{
-	size_t	idx;
-
-	if (m->cap == 0)
-		return (0);
-	idx = (key * 2654435761U) & (m->cap - 1);
-	while (m->slots[idx].used) {
-		if (m->slots[idx].key == key) {
-			if (out != NULL)
-				*out = m->slots[idx].val;
-			return (1);
-		}
-		idx = (idx + 1) & (m->cap - 1);
-	}
-	return (0);
-}
-
 static int
 str_ptr_cmp(const void *a, const void *b)
 {
@@ -441,7 +368,10 @@ int
 restart_staging_validate(struct restart_staging *st,
     struct restart_activation *act, int validate_only, char **cause)
 {
-	struct u32_idx_map	 sess_map, win_map, term_map, pane_map;
+	struct u32_idx_map	 sess_map;
+	const struct u32_idx_map *win_map = &st->win_idx;
+	const struct u32_idx_map *term_map = &st->term_idx;
+	const struct u32_idx_map *pane_map = &st->pane_idx;
 	struct u32_idx_map	 fd_term_map, fd_num_map;
 #ifdef ENABLE_IMAGES
 	struct u32_idx_map	 img_map;
@@ -454,9 +384,6 @@ restart_staging_validate(struct restart_staging *st,
 	int			 rc = -1;
 
 	memset(&sess_map, 0, sizeof sess_map);
-	memset(&win_map, 0, sizeof win_map);
-	memset(&term_map, 0, sizeof term_map);
-	memset(&pane_map, 0, sizeof pane_map);
 	memset(&fd_term_map, 0, sizeof fd_term_map);
 	memset(&fd_num_map, 0, sizeof fd_num_map);
 #ifdef ENABLE_IMAGES
@@ -517,14 +444,11 @@ restart_staging_validate(struct restart_staging *st,
 		}
 	}
 
-	/* 2. Windows: unique IDs. */
-	u32_idx_init(&win_map, st->window_count);
-	for (i = 0; i < st->window_count; i++) {
-		if (u32_idx_insert(&win_map, st->windows[i].id, i) != 0) {
-			xasprintf(cause, "duplicate window @%u",
-			    st->windows[i].id);
-			goto out;
-		}
+	/* 2. Windows: unique IDs indexed during decode. */
+	if (win_map->count != st->window_count) {
+		xasprintf(cause, "window index invariant mismatch (%zu != %zu)",
+		    win_map->count, st->window_count);
+		goto out;
 	}
 
 	/* 3. Winlinks: valid windows, unique indices per session, no orphans. */
@@ -545,7 +469,7 @@ restart_staging_validate(struct restart_staging *st,
 				    ss->name, ss->winlinks[j].idx);
 				goto out;
 			}
-			if (!u32_idx_find(&win_map, ss->winlinks[j].window_id,
+			if (!u32_idx_find(win_map, ss->winlinks[j].window_id,
 			    &idx)) {
 				u32_idx_free(&wl_idx_map);
 				xasprintf(cause,
@@ -565,17 +489,17 @@ restart_staging_validate(struct restart_staging *st,
 		}
 	}
 
-	/* 4. Terms: unique IDs & required GRIDs (identical in probe & restore). */
-	u32_idx_init(&term_map, st->term_count);
+	/* 4. Terms: unique IDs (indexed during decode) & required GRIDs. */
+	if (term_map->count != st->term_count) {
+		xasprintf(cause, "term index invariant mismatch (%zu != %zu)",
+		    term_map->count, st->term_count);
+		goto out;
+	}
 	if (st->term_count != 0)
 		term_refs = xcalloc(st->term_count, sizeof *term_refs);
 	for (i = 0; i < st->term_count; i++) {
 		const struct stg_term	*t = &st->terms[i];
 
-		if (u32_idx_insert(&term_map, t->term_id, i) != 0) {
-			xasprintf(cause, "duplicate term %u", t->term_id);
-			goto out;
-		}
 		if (!t->has_primary_grid ||
 		    (!validate_only && t->primary_grid == NULL)) {
 			xasprintf(cause, "term %u missing primary GRID",
@@ -602,8 +526,12 @@ restart_staging_validate(struct restart_staging *st,
 			live_terms++;
 	}
 
-	/* 5. Panes: unique IDs, valid window + term, strict 1:1 TERM<->PANE. */
-	u32_idx_init(&pane_map, st->pane_count);
+	/* 5. Panes: unique IDs (indexed during decode), valid window + term. */
+	if (pane_map->count != st->pane_count) {
+		xasprintf(cause, "pane index invariant mismatch (%zu != %zu)",
+		    pane_map->count, st->pane_count);
+		goto out;
+	}
 	if (st->window_count != 0)
 		win_pane_counts = xcalloc(st->window_count,
 		    sizeof *win_pane_counts);
@@ -611,16 +539,12 @@ restart_staging_validate(struct restart_staging *st,
 		const struct stg_pane	*sp = &st->panes[i];
 		size_t			 widx, tidx;
 
-		if (u32_idx_insert(&pane_map, sp->pane_id, i) != 0) {
-			xasprintf(cause, "duplicate pane %%%u", sp->pane_id);
-			goto out;
-		}
-		if (!u32_idx_find(&win_map, sp->window_id, &widx)) {
+		if (!u32_idx_find(win_map, sp->window_id, &widx)) {
 			xasprintf(cause, "pane %%%u references unknown @%u",
 			    sp->pane_id, sp->window_id);
 			goto out;
 		}
-		if (!u32_idx_find(&term_map, sp->term_id, &tidx)) {
+		if (!u32_idx_find(term_map, sp->term_id, &tidx)) {
 			xasprintf(cause, "pane %%%u references unknown term %u",
 			    sp->pane_id, sp->term_id);
 			goto out;
@@ -662,7 +586,7 @@ restart_staging_validate(struct restart_staging *st,
 				    "pane_order", sw->id, pid);
 				goto out;
 			}
-			if (!u32_idx_find(&pane_map, pid, &pidx) ||
+			if (!u32_idx_find(pane_map, pid, &pidx) ||
 			    st->panes[pidx].window_id != sw->id) {
 				u32_idx_free(&ord_map);
 				xasprintf(cause,
@@ -686,7 +610,7 @@ restart_staging_validate(struct restart_staging *st,
 				    "z_index", sw->id, pid);
 				goto out;
 			}
-			if (!u32_idx_find(&pane_map, pid, &pidx) ||
+			if (!u32_idx_find(pane_map, pid, &pidx) ||
 			    st->panes[pidx].window_id != sw->id) {
 				u32_idx_free(&ord_map);
 				xasprintf(cause,
@@ -700,7 +624,7 @@ restart_staging_validate(struct restart_staging *st,
 		for (j = 0; j < sw->last_panes_count; j++) {
 			u_int	pid = sw->last_panes[j];
 
-			if (!u32_idx_find(&pane_map, pid, &pidx) ||
+			if (!u32_idx_find(pane_map, pid, &pidx) ||
 			    st->panes[pidx].window_id != sw->id) {
 				xasprintf(cause,
 				    "window @%u last_panes references invalid "
@@ -709,21 +633,21 @@ restart_staging_validate(struct restart_staging *st,
 			}
 		}
 
-		if (sw->has_active && (!u32_idx_find(&pane_map,
+		if (sw->has_active && (!u32_idx_find(pane_map,
 		    sw->active_pane_id, &pidx) ||
 		    st->panes[pidx].window_id != sw->id)) {
 			xasprintf(cause, "window @%u invalid active pane %%%u",
 			    sw->id, sw->active_pane_id);
 			goto out;
 		}
-		if (sw->has_modal && (!u32_idx_find(&pane_map,
+		if (sw->has_modal && (!u32_idx_find(pane_map,
 		    sw->modal_pane_id, &pidx) ||
 		    st->panes[pidx].window_id != sw->id)) {
 			xasprintf(cause, "window @%u invalid modal pane %%%u",
 			    sw->id, sw->modal_pane_id);
 			goto out;
 		}
-		if (sw->has_modal_last && (!u32_idx_find(&pane_map,
+		if (sw->has_modal_last && (!u32_idx_find(pane_map,
 		    sw->modal_last_id, &pidx) ||
 		    st->panes[pidx].window_id != sw->id)) {
 			xasprintf(cause,
@@ -731,7 +655,7 @@ restart_staging_validate(struct restart_staging *st,
 			    sw->id, sw->modal_last_id);
 			goto out;
 		}
-		if (sw->has_was_zoomed && (!u32_idx_find(&pane_map,
+		if (sw->has_was_zoomed && (!u32_idx_find(pane_map,
 		    sw->was_zoomed_id, &pidx) ||
 		    st->panes[pidx].window_id != sw->id)) {
 			xasprintf(cause,
@@ -774,9 +698,9 @@ restart_staging_validate(struct restart_staging *st,
 			u32_idx_init(&lr_map, sw->pane_order_count);
 			u32_idx_init(&slr_map, sw->pane_order_count);
 			if (validate_layout_node(sw->layout_root, sw->id, st,
-			    &pane_map, &lr_map, cause) != 0 ||
+			    pane_map, &lr_map, cause) != 0 ||
 			    validate_layout_node(sw->saved_layout_root, sw->id,
-			    st, &pane_map, &slr_map, cause) != 0) {
+			    st, pane_map, &slr_map, cause) != 0) {
 				u32_idx_free(&lr_map);
 				u32_idx_free(&slr_map);
 				goto out;
@@ -916,7 +840,7 @@ restart_staging_validate(struct restart_staging *st,
 			}
 			break;
 		case RESTART_HOOK_SCOPE_WINDOW:
-			if (!u32_idx_find(&win_map, hm->owner_id, NULL)) {
+			if (!u32_idx_find(win_map, hm->owner_id, NULL)) {
 				xasprintf(cause,
 				    "HOOK monitor references unknown window "
 				    "@%u", hm->owner_id);
@@ -924,7 +848,7 @@ restart_staging_validate(struct restart_staging *st,
 			}
 			break;
 		case RESTART_HOOK_SCOPE_PANE:
-			if (!u32_idx_find(&pane_map, hm->owner_id, NULL)) {
+			if (!u32_idx_find(pane_map, hm->owner_id, NULL)) {
 				xasprintf(cause,
 				    "HOOK monitor references unknown pane %%%u",
 				    hm->owner_id);
@@ -947,7 +871,7 @@ restart_staging_validate(struct restart_staging *st,
 	for (i = 0; i < st->osc66_count; i++) {
 		const struct stg_osc66_block	*b = &st->osc66_blocks[i];
 
-		if (!u32_idx_find(&term_map, b->term_id, &idx)) {
+		if (!u32_idx_find(term_map, b->term_id, &idx)) {
 			xasprintf(cause, "OS66 references unknown term %u",
 			    b->term_id);
 			goto out;
@@ -996,7 +920,7 @@ restart_staging_validate(struct restart_staging *st,
 	for (i = 0; i < st->img_placement_count; i++) {
 		const struct stg_image_placement *p = &st->img_placements[i];
 
-		if (!u32_idx_find(&term_map, p->term_id, &idx)) {
+		if (!u32_idx_find(term_map, p->term_id, &idx)) {
 			xasprintf(cause, "IMGP references unknown term %u",
 			    p->term_id);
 			goto out;
@@ -1027,7 +951,7 @@ restart_staging_validate(struct restart_staging *st,
 			xasprintf(cause, "KITY entry has invalid kitty_id 0");
 			goto out;
 		}
-		if (!u32_idx_find(&term_map, km->term_id, NULL)) {
+		if (!u32_idx_find(term_map, km->term_id, NULL)) {
 			xasprintf(cause, "KITY references unknown term %u",
 			    km->term_id);
 			goto out;
@@ -1067,7 +991,7 @@ restart_staging_validate(struct restart_staging *st,
 		for (i = 0; i < st->prgs_count; i++) {
 			u_int	pid = st->prgs[i].pane_id;
 
-			if (!u32_idx_find(&pane_map, pid, NULL)) {
+			if (!u32_idx_find(pane_map, pid, NULL)) {
 				u32_idx_free(&prgs_seen);
 				xasprintf(cause,
 				    "PRGS references unknown pane %u", pid);
@@ -1147,7 +1071,7 @@ restart_staging_validate(struct restart_staging *st,
 			const struct stg_osc66_block *b = &st->osc66_blocks[i];
 
 			if (b->style_link_uri != NULL &&
-			    u32_idx_find(&term_map, b->term_id, &idx))
+			    u32_idx_find(term_map, b->term_id, &idx))
 				restart_staging_account_link(st,
 				    &st->terms[idx], b->style_link_id,
 				    b->style_link_uri);
@@ -1167,7 +1091,7 @@ restart_staging_validate(struct restart_staging *st,
 				const struct stg_pane	*sp;
 				const char		*sval;
 
-				if (!u32_idx_find(&pane_map, sw->pane_order[j],
+				if (!u32_idx_find(pane_map, sw->pane_order[j],
 				    &idx))
 					continue;
 				sp = &st->panes[idx];
@@ -1214,27 +1138,12 @@ out:
 	free(term_refs);
 	free(win_pane_counts);
 	u32_idx_free(&sess_map);
-	u32_idx_free(&win_map);
-	u32_idx_free(&term_map);
-	u32_idx_free(&pane_map);
 	u32_idx_free(&fd_term_map);
 	u32_idx_free(&fd_num_map);
 #ifdef ENABLE_IMAGES
 	u32_idx_free(&img_map);
 #endif
 	return (rc);
-}
-
-static struct stg_pane *
-find_stg_pane(struct restart_staging *st, u_int pane_id)
-{
-	size_t	i;
-
-	for (i = 0; i < st->pane_count; i++) {
-		if (st->panes[i].pane_id == pane_id)
-			return (&st->panes[i]);
-	}
-	return (NULL);
 }
 
 struct stg_sess_order {
@@ -1379,6 +1288,9 @@ restart_staging_publish(struct restart_staging *st,
 	utf8_update_width_cache();
 	utf8_set_variation_selector_always_wide(options_get_number(
 	    global_options, "variation-selector-always-wide"));
+#ifdef ENABLE_IMAGES
+	image_refresh_limits();
+#endif
 	input_set_buffer_size(options_get_number(global_options,
 	    "input-buffer-size"));
 
@@ -1463,12 +1375,22 @@ restart_staging_publish(struct restart_staging *st,
 			struct stg_term	*t;
 			struct screen	*s;
 
-			sp = find_stg_pane(st, sw->pane_order[j]);
-			if (sp == NULL)
-				continue;
+			sp = restart_staging_find_pane(st, sw->pane_order[j]);
+			if (sp == NULL) {
+				xasprintf(cause,
+				    "restart publish invariant failed: "
+				    "missing validated pane %%%u in @%u",
+				    sw->pane_order[j], sw->id);
+				return (-1);
+			}
 			t = restart_staging_find_term(st, sp->term_id);
-			if (t == NULL)
-				continue;
+			if (t == NULL) {
+				xasprintf(cause,
+				    "restart publish invariant failed: "
+				    "missing validated term %u for %%%u",
+				    sp->term_id, sp->pane_id);
+				return (-1);
+			}
 
 			wp = window_pane_create_restored(w, sp->pane_id,
 			    sp->sx, sp->sy, t->primary_grid->hlimit);
@@ -1490,8 +1412,6 @@ restart_staging_publish(struct restart_staging *st,
 				wp->active_border_gc_set = 1;
 				wp->active_border_gc = sp->active_border_gc;
 			}
-			wp->control_bg = sp->control_bg;
-			wp->control_fg = sp->control_fg;
 			free(wp->searchstr);
 			wp->searchstr = sp->searchstr != NULL ?
 			    xstrdup(sp->searchstr) : NULL;

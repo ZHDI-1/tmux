@@ -124,6 +124,7 @@ screen_reinit(struct screen *s)
 	screen_reset_tabs(s);
 	grid_free_lines(s->grid, s->grid->hsize, s->grid->sy);
 	grid_clear_lines(s->grid, s->grid->hsize, s->grid->sy, 8);
+	grid_dirty_mark_full(s->grid);
 
 	screen_clear_selection(s);
 	screen_free_titles(s);
@@ -155,7 +156,8 @@ screen_free(struct screen *s)
 
 	if (SCREEN_IS_ALTERNATE(s))
 		grid_destroy(s->saved_grid);
-	grid_destroy(s->grid);
+	if (s->grid != NULL)
+		grid_destroy(s->grid);
 
 	if (s->hyperlinks != NULL)
 		hyperlinks_free(s->hyperlinks);
@@ -702,13 +704,15 @@ screen_alternate_on(struct screen *s, struct grid_cell *gc, int cursor)
 
 	s->saved_flags = s->grid->flags;
 	s->grid->flags &= ~GRID_HISTORY;
+	grid_dirty_mark_full(s->grid);
 
 	return 1;
 }
 
 /* Exit alternate screen mode and restore the copied grid. */
 int
-screen_alternate_off(struct screen *s, struct grid_cell *gc, int cursor)
+screen_alternate_off_ex(struct screen *s, struct grid_cell *gc, int cursor,
+    int do_final_resize)
 {
 	u_int		 sx = screen_size_x(s), sy = screen_size_y(s);
 	/*
@@ -745,6 +749,7 @@ screen_alternate_off(struct screen *s, struct grid_cell *gc, int cursor)
 	/* Restore the saved grid. */
 	grid_duplicate_lines(s->grid, screen_hsize(s), s->saved_grid, 0,
 	    s->saved_grid->sy);
+	grid_dirty_mark_full(s->grid);
 
 	/*
 	 * Turn history back on (so resize can use it) and then resize back to
@@ -752,7 +757,8 @@ screen_alternate_off(struct screen *s, struct grid_cell *gc, int cursor)
 	 */
 	if (s->saved_flags & GRID_HISTORY)
 		s->grid->flags |= GRID_HISTORY;
-	screen_resize(s, sx, sy, 1);
+	if (do_final_resize)
+		screen_resize(s, sx, sy, 1);
 
 	grid_destroy(s->saved_grid);
 	s->saved_grid = NULL;
@@ -763,6 +769,12 @@ screen_alternate_off(struct screen *s, struct grid_cell *gc, int cursor)
 		s->cy = screen_size_y(s) - 1;
 
 	return 1;
+}
+
+int
+screen_alternate_off(struct screen *s, struct grid_cell *gc, int cursor)
+{
+	return (screen_alternate_off_ex(s, gc, cursor, 1));
 }
 
 /* Get mode as a string. */

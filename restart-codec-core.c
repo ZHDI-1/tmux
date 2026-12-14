@@ -219,32 +219,104 @@ restart_staging_free(struct restart_staging *st)
 		free(st->prgs[i].message);
 	}
 	free(st->prgs);
+	u32_idx_free(&st->win_idx);
+	u32_idx_free(&st->term_idx);
+	u32_idx_free(&st->pane_idx);
 
 	free(st);
+}
+
+void
+u32_idx_init(struct u32_idx_map *m, size_t expected)
+{
+	size_t	cap = 16;
+
+	while (cap < expected * 2 + 8)
+		cap *= 2;
+	m->slots = xcalloc(cap, sizeof *m->slots);
+	m->cap = cap;
+	m->count = 0;
+}
+
+void
+u32_idx_free(struct u32_idx_map *m)
+{
+	free(m->slots);
+	m->slots = NULL;
+	m->cap = m->count = 0;
+}
+
+/* Returns 0 on insert, -1 on duplicate key. */
+int
+u32_idx_insert(struct u32_idx_map *m, u_int key, size_t val)
+{
+	size_t	idx;
+
+	if (m->cap == 0)
+		u32_idx_init(m, 8);
+	idx = (key * 2654435761U) & (m->cap - 1);
+	while (m->slots[idx].used) {
+		if (m->slots[idx].key == key)
+			return (-1);
+		idx = (idx + 1) & (m->cap - 1);
+	}
+	m->slots[idx].used = 1;
+	m->slots[idx].key = key;
+	m->slots[idx].val = val;
+	m->count++;
+	return (0);
+}
+
+int
+u32_idx_find(const struct u32_idx_map *m, u_int key, size_t *out)
+{
+	size_t	idx;
+
+	if (m->cap == 0)
+		return (0);
+	idx = (key * 2654435761U) & (m->cap - 1);
+	while (m->slots[idx].used) {
+		if (m->slots[idx].key == key) {
+			if (out != NULL)
+				*out = m->slots[idx].val;
+			return (1);
+		}
+		idx = (idx + 1) & (m->cap - 1);
+	}
+	return (0);
 }
 
 struct stg_term *
 restart_staging_find_term(struct restart_staging *st, u_int term_id)
 {
-	size_t	i;
+	size_t	idx;
 
-	for (i = 0; i < st->term_count; i++) {
-		if (st->terms[i].term_id == term_id)
-			return (&st->terms[i]);
-	}
-	return (NULL);
+	if (!u32_idx_find(&st->term_idx, term_id, &idx) ||
+	    idx >= st->term_count)
+		return (NULL);
+	return (&st->terms[idx]);
 }
 
 struct stg_window *
 restart_staging_find_window(struct restart_staging *st, u_int window_id)
 {
-	size_t	i;
+	size_t	idx;
 
-	for (i = 0; i < st->window_count; i++) {
-		if (st->windows[i].id == window_id)
-			return (&st->windows[i]);
-	}
-	return (NULL);
+	if (!u32_idx_find(&st->win_idx, window_id, &idx) ||
+	    idx >= st->window_count)
+		return (NULL);
+	return (&st->windows[idx]);
+}
+
+struct stg_pane *
+restart_staging_find_pane(struct restart_staging *st, u_int pane_id)
+{
+	size_t	idx;
+
+	if (!u32_idx_find(&st->pane_idx, pane_id, &idx) ||
+	    idx >= st->pane_count)
+		return (NULL);
+	return (&st->panes[idx]);
 }
 
 /* Shared grid_cell wire helpers (logical OSC 8 hyperlinks, no raw IDs). */
@@ -1672,6 +1744,7 @@ decode_wind(struct ckpt_reader *r, __unused uint16_t ver,
 
 	st->windows = xcalloc((size_t)count, sizeof *st->windows);
 	st->window_count = (size_t)count;
+	u32_idx_init(&st->win_idx, (size_t)count);
 	for (i = 0; i < count; i++) {
 		struct stg_window	*sw = &st->windows[i];
 
@@ -1691,6 +1764,10 @@ decode_wind(struct ckpt_reader *r, __unused uint16_t ver,
 		    ckpt_get_i32(r, &flags, cause) != 0 ||
 		    decode_options(r, &sw->options, cause) != 0)
 			return (-1);
+		if (u32_idx_insert(&st->win_idx, sw->id, (size_t)i) != 0) {
+			xasprintf(cause, "duplicate window @%u", sw->id);
+			return (-1);
+		}
 		if (sw->sx == 0 || sw->sx > CLIENT_MAX_TERM_SIZE ||
 		    sw->sy == 0 || sw->sy > CLIENT_MAX_TERM_SIZE) {
 			xasprintf(cause, "bad window @%u size %ux%u",
@@ -2081,6 +2158,7 @@ decode_term(struct ckpt_reader *r, __unused uint16_t ver,
 
 	st->terms = xcalloc((size_t)count, sizeof *st->terms);
 	st->term_count = (size_t)count;
+	u32_idx_init(&st->term_idx, (size_t)count);
 	for (i = 0; i < count; i++)
 		st->terms[i].claimed_fd = -1;
 
@@ -2094,6 +2172,11 @@ decode_term(struct ckpt_reader *r, __unused uint16_t ver,
 		    ckpt_get_str(r, &tty, TTY_NAME_MAX, cause) != 0 ||
 		    ckpt_get_i32(r, &v32, cause) != 0) {
 			free(tty);
+			return (-1);
+		}
+		if (u32_idx_insert(&st->term_idx, t->term_id, (size_t)i) != 0) {
+			free(tty);
+			xasprintf(cause, "duplicate term %u", t->term_id);
 			return (-1);
 		}
 		if (t->backend_kind != RESTART_BACKEND_LOCAL_PTY) {
@@ -2278,8 +2361,8 @@ encode_pane(struct ckpt_writer *w, __unused const struct restart_encode_ctx *ctx
 			    (wp->active_border_gc_set &&
 			    restart_put_grid_cell(w, &wp->active_border_gc,
 			    NULL, cause) != 0) ||
-			    ckpt_put_i32(w, wp->control_bg, cause) != 0 ||
-			    ckpt_put_i32(w, wp->control_fg, cause) != 0 ||
+			    ckpt_put_i32(w, -1, cause) != 0 || /* legacy control_bg */
+			    ckpt_put_i32(w, -1, cause) != 0 || /* legacy control_fg */
 			    ckpt_put_optstr(w, wp->searchstr, cause) != 0 ||
 			    ckpt_put_i32(w, wp->searchregex, cause) != 0)
 				return (-1);
@@ -2317,6 +2400,7 @@ decode_pane(struct ckpt_reader *r, __unused uint16_t ver,
 
 	st->panes = xcalloc((size_t)count, sizeof *st->panes);
 	st->pane_count = (size_t)count;
+	u32_idx_init(&st->pane_idx, (size_t)count);
 	for (i = 0; i < count; i++) {
 		struct stg_pane	*sp = &st->panes[i];
 
@@ -2328,6 +2412,11 @@ decode_pane(struct ckpt_reader *r, __unused uint16_t ver,
 		    ckpt_get_u32(r, &sp->sy, cause) != 0 ||
 		    ckpt_get_i32(r, &v32, cause) != 0)
 			return (-1);
+		if (u32_idx_insert(&st->pane_idx, sp->pane_id,
+		    (size_t)i) != 0) {
+			xasprintf(cause, "duplicate pane %%%u", sp->pane_id);
+			return (-1);
+		}
 		sp->xoff = v32;
 		if (ckpt_get_i32(r, &v32, cause) != 0)
 			return (-1);
@@ -2356,12 +2445,10 @@ decode_pane(struct ckpt_reader *r, __unused uint16_t ver,
 		    restart_get_grid_cell(r, &sp->active_border_gc, NULL, NULL,
 		    cause) != 0)
 			return (-1);
-		if (ckpt_get_i32(r, &v32, cause) != 0)
+		if (ckpt_get_i32(r, &v32, cause) != 0) /* legacy control_bg */
 			return (-1);
-		sp->control_bg = v32;
-		if (ckpt_get_i32(r, &v32, cause) != 0)
+		if (ckpt_get_i32(r, &v32, cause) != 0) /* legacy control_fg */
 			return (-1);
-		sp->control_fg = v32;
 		if (ckpt_get_optstr(r, &sp->searchstr, 0, cause) != 0 ||
 		    ckpt_get_i32(r, &v32, cause) != 0)
 			return (-1);
