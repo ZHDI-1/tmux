@@ -1240,10 +1240,14 @@ fi
 AM_CONDITIONAL(IS_LTO, test "x$lto" != xno)
 AM_CONDITIONAL(IS_LTO_AUTO, test "x$lto" = x-flto=auto)
 
-# Select compile-time pane poller backend (epoll on Linux, poll fallback).
+# Select compile-time pane poller backend (epoll on Linux, kqueue on macOS/BSD, poll fallback).
+AC_CHECK_DECL(EVFILT_USER, [have_evfilt_user=yes], [have_evfilt_user=no], [
+#include <sys/types.h>
+#include <sys/event.h>
+])
 AC_ARG_WITH(
 	pane-poller,
-	AS_HELP_STRING(--with-pane-poller=auto|epoll|poll, select pane actor poller backend),
+	AS_HELP_STRING(--with-pane-poller=auto|epoll|kqueue|poll, select pane actor poller backend),
 	[pane_poller_req="$withval"],
 	[pane_poller_req="auto"]
 )
@@ -1257,15 +1261,32 @@ if test "x$pane_poller_req" = xepoll || test "x$pane_poller_req" = xauto; then
 	elif test "x$pane_poller_req" = xepoll; then
 		AC_MSG_ERROR([--with-pane-poller=epoll requested but epoll/eventfd not available])
 	fi
-elif test "x$pane_poller_req" != xpoll; then
-	AC_MSG_ERROR([unsupported --with-pane-poller=$pane_poller_req (expected auto, epoll, or poll)])
+fi
+if test "x$pane_poller_req" = xkqueue ||
+   (test "x$pane_poller_req" = xauto && test "x$pane_poller_backend" = xpoll); then
+	if test "x$ac_cv_header_sys_event_h" = xyes &&
+	   test "x$ac_cv_func_kqueue" = xyes &&
+	   test "x$have_evfilt_user" = xyes; then
+		pane_poller_backend="kqueue"
+	elif test "x$pane_poller_req" = xkqueue; then
+		AC_MSG_ERROR([--with-pane-poller=kqueue requested but kqueue/EVFILT_USER not available])
+	fi
+fi
+if test "x$pane_poller_req" != xauto &&
+   test "x$pane_poller_req" != xepoll &&
+   test "x$pane_poller_req" != xkqueue &&
+   test "x$pane_poller_req" != xpoll; then
+	AC_MSG_ERROR([unsupported --with-pane-poller=$pane_poller_req (expected auto, epoll, kqueue, or poll)])
 fi
 if test "x$pane_poller_backend" = xepoll; then
 	AC_DEFINE(PANE_POLLER_EPOLL, 1, [Use Linux epoll/eventfd pane poller])
+elif test "x$pane_poller_backend" = xkqueue; then
+	AC_DEFINE(PANE_POLLER_KQUEUE, 1, [Use macOS/BSD kqueue pane poller])
 else
 	AC_DEFINE(PANE_POLLER_POLL, 1, [Use portable POSIX poll/pipe pane poller])
 fi
 AM_CONDITIONAL(PANE_POLLER_EPOLL, test "x$pane_poller_backend" = xepoll)
+AM_CONDITIONAL(PANE_POLLER_KQUEUE, test "x$pane_poller_backend" = xkqueue)
 AM_CONDITIONAL(PANE_POLLER_POLL, test "x$pane_poller_backend" = xpoll)
 
 # Print a summary.

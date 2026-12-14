@@ -263,10 +263,13 @@ nodist_tmux_SOURCES = osdep-@PLATFORM@.c
 if PANE_POLLER_EPOLL
 nodist_tmux_SOURCES += pane-poller-epoll.c
 endif
+if PANE_POLLER_KQUEUE
+nodist_tmux_SOURCES += pane-poller-kqueue.c
+endif
 if PANE_POLLER_POLL
 nodist_tmux_SOURCES += pane-poller-poll.c
 endif
-EXTRA_DIST += pane-poller-epoll.c pane-poller-poll.c
+EXTRA_DIST += pane-poller-epoll.c pane-poller-kqueue.c pane-poller-poll.c
 
 # Add compat file for forkpty.
 if NEED_FORKPTY
