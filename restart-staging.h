@@ -531,6 +531,7 @@ void	 hooks_foreach_custom_event(void (*)(const char *, void *), void *);
 int	 hooks_monitor_get_full(struct options_entry *, enum monitor_type *,
 	     int *, const char **, int *, int *, u_int *);
 int	 cmd_run_shell_has_pending(void);
+u_int	 cmd_run_shell_describe_pending(char *, size_t);
 void	 cmd_run_shell_cancel_pending(void);
 int	 cmdq_has_trailing_commands(struct cmdq_item *);
 void	 server_restart_request_abort_exit(void);

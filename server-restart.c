@@ -250,10 +250,22 @@ restart_preflight_policy(const char *target, int flags, char **cause)
 				}
 			}
 		}
-		if (job_has_user_running() || cmd_run_shell_has_pending()) {
-			xasprintf(cause,
-			    "background job(s) running (use -f to force)");
-			return (-1);
+		{
+			char	desc[160];
+
+			if (job_describe_user_running(desc, sizeof desc) != 0) {
+				xasprintf(cause,
+				    "background job(s) running (%s) "
+				    "(use -f to force)", desc);
+				return (-1);
+			}
+			if (cmd_run_shell_describe_pending(desc,
+			    sizeof desc) != 0) {
+				xasprintf(cause,
+				    "pending run-shell job/timer active (%s) "
+				    "(use -f to force)", desc);
+				return (-1);
+			}
 		}
 		if (cmd_wait_for_has_waiters()) {
 			xasprintf(cause,

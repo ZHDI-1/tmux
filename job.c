@@ -408,6 +408,53 @@ job_has_user_running(void)
 	return (0);
 }
 
+/* Describe active non-transient user jobs for restart diagnostics. */
+u_int
+job_describe_user_running(char *buf, size_t size)
+{
+	struct job	*job, *first = NULL;
+	u_int		 count = 0;
+	char		 preview[72];
+	size_t		 i, j = 0;
+
+	LIST_FOREACH(job, &all_jobs, entry) {
+		if (~job->flags & JOB_TRANSIENT) {
+			if (first == NULL)
+				first = job;
+			count++;
+		}
+	}
+	if (buf == NULL || size == 0)
+		return (count);
+	buf[0] = '\0';
+	if (count == 0 || first == NULL)
+		return (0);
+
+	if (first->cmd != NULL) {
+		for (i = 0; first->cmd[i] != '\0' &&
+		    j < sizeof preview - 4; i++) {
+			u_char ch = (u_char)first->cmd[i];
+
+			preview[j++] = (ch >= 0x20 && ch < 0x7f) ?
+			    (char)ch : ' ';
+		}
+		if (first->cmd[i] != '\0') {
+			preview[j++] = '.';
+			preview[j++] = '.';
+			preview[j++] = '.';
+		}
+	}
+	preview[j] = '\0';
+
+	if (count == 1)
+		xsnprintf(buf, size, "pid=%ld \"%s\"", (long)first->pid,
+		    preview);
+	else
+		xsnprintf(buf, size, "%u jobs, first pid=%ld \"%s\"", count,
+		    (long)first->pid, preview);
+	return (count);
+}
+
 /* Print job summary. */
 void
 job_print_summary(struct cmdq_item *item, int blank)

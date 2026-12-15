@@ -3158,6 +3158,7 @@ struct bufferevent *job_get_event(struct job *);
 void		 job_kill_all(void);
 int		 job_still_running(void);
 int		 job_has_user_running(void);
+u_int		 job_describe_user_running(char *, size_t);
 void		 job_print_summary(struct cmdq_item *, int);
 
 /* environ.c */

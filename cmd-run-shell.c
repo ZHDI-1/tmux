@@ -81,6 +81,70 @@ cmd_run_shell_has_pending(void)
 	return (!TAILQ_EMPTY(&cmd_run_shell_pending));
 }
 
+u_int
+cmd_run_shell_describe_pending(char *buf, size_t size)
+{
+	struct cmd_run_shell_data	*cdata, *first = NULL;
+	u_int				 count = 0;
+	char				 preview[72];
+	size_t				 i, j = 0;
+
+	TAILQ_FOREACH(cdata, &cmd_run_shell_pending, pending_entry) {
+		if (first == NULL)
+			first = cdata;
+		count++;
+	}
+	if (buf == NULL || size == 0)
+		return (count);
+	buf[0] = '\0';
+	if (count == 0 || first == NULL)
+		return (0);
+
+	if (first->cmd != NULL) {
+		for (i = 0; first->cmd[i] != '\0' &&
+		    j < sizeof preview - 4; i++) {
+			u_char ch = (u_char)first->cmd[i];
+
+			preview[j++] = (ch >= 0x20 && ch < 0x7f) ?
+			    (char)ch : ' ';
+		}
+		if (first->cmd[i] != '\0') {
+			preview[j++] = '.';
+			preview[j++] = '.';
+			preview[j++] = '.';
+		}
+	}
+	preview[j] = '\0';
+
+	if (first->name != NULL && preview[0] != '\0') {
+		if (count == 1)
+			xsnprintf(buf, size, "timer=\"%s\" cmd=\"%s\"",
+			    first->name, preview);
+		else
+			xsnprintf(buf, size,
+			    "%u pending, first timer=\"%s\" cmd=\"%s\"",
+			    count, first->name, preview);
+	} else if (first->name != NULL) {
+		if (count == 1)
+			xsnprintf(buf, size, "timer=\"%s\"", first->name);
+		else
+			xsnprintf(buf, size, "%u pending, first timer=\"%s\"",
+			    count, first->name);
+	} else if (preview[0] != '\0') {
+		if (count == 1)
+			xsnprintf(buf, size, "cmd=\"%s\"", preview);
+		else
+			xsnprintf(buf, size, "%u pending, first cmd=\"%s\"",
+			    count, preview);
+	} else {
+		if (count == 1)
+			xsnprintf(buf, size, "tmux command");
+		else
+			xsnprintf(buf, size, "%u pending", count);
+	}
+	return (count);
+}
+
 void
 cmd_run_shell_cancel_pending(void)
 {
