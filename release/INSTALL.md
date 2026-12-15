@@ -1,26 +1,29 @@
 # tmux io256
 
 The release pin in the fork identifies the source revision (`tmux -V` reports
-`next-3.9-alpha1.v6+1304847e`) and includes:
+`next-3.9-alpha1.v7+f8e3256f`) and includes:
 
-- **Single-Track Actor-Only v3 & Native Multi-Platform Poller (`epoll` / `kqueue` / `poll`)**:
-  removes legacy `EV_READ`/`vis_flood` fallback and `CLIENT_CONTROL` (`-C`/`-CC`)
-  so 100% of active PTYs run on the bounded `PaneActor` dual-pool runtime with
+- **Unified `platform/` OS & Poller Abstraction + macOS Live Upgrade Fixes**:
+  consolidates all OS-specific code (`os-linux.c`, `os-darwin.c`, `os-bsd.c`,
+  `os-posix.c`, `posix.c`) and compile-time pollers (`epoll` with zero-overhead
+  `poll()` overflow fallback, native macOS/BSD `kqueue` with `EVFILT_USER` +
+  `EV_ONESHOT`, portable `poll`) behind a zero-`#ifdef` `os_*` interface. Fixes
+  macOS/XNU `SO_ACCEPTCONN` (`ENOPROTOOPT`) via exact kernel `proc_pidfdinfo`
+  socket verification, enables macOS client self-upgrade & PTY master checks,
+  resolves `restart-server` targets from caller `PATH`/client `cwd` while
+  preserving Homebrew/Nix symlinks across `execve()`, reports exact blocking
+  background jobs / delayed `run-shell` timers on refusal, and fixes a
+  non-NUL-terminated OSC 66 checkpoint string read in `text-sizing.c`.
+- **Single-Track Actor-Only v3 & Main-Thread Ownership Decoupling**: removes
+  legacy `EV_READ`/`vis_flood` fallback and `CLIENT_CONTROL` (`-C`/`-CC`) so
+  100% of active PTYs run on the bounded `PaneActor` dual-pool runtime with
   `struct grid_dirty` coalesced incremental rendering (`1 B` median key echo,
-  `p50 = 0.17 ms`), worker-side Sixel/Kitty image decoding & eviction, and
-  compile-time `pane-poller` backends (Linux `epoll` with zero-overhead `poll()`
-  overflow fallback, native macOS/BSD `kqueue` with `EVFILT_USER` + `EV_ONESHOT`,
-  and portable `poll`), plus `POSIX_SPAWN_CLOEXEC_DEFAULT` and `minherit(VM_INHERIT_NONE)`
-  on macOS.
-- **Main-Thread Ownership Decoupling & V-Pool QoS Isolation**: eliminates all
-  `INPUT_BARRIER_*` / `PA_HANDOFF_MAIN` round-trips and runtime `acquire_main`
-  (replaced by in-place `PAUSE_CMD` + COW snapshots and zero-lock `wp->base`
-  fast reads for idle visible panes), offloads large copy-mode searches (`42×`
-  sibling P99 reduction), large `capture-pane`, `>= 4096`-row V-pool alt-screen
-  exit reflows, and large Sixel wire pre-encoding to M-pool P4, and makes
-  `#{history_bytes}` O(1) via incremental counters + seqlock.
+  `p50 = 0.17 ms`), worker-side Sixel/Kitty image decoding & eviction, zero-lock
+  `wp->base` fast reads for idle visible panes, and M-pool P4 offloading for
+  large copy-mode searches (`42×` sibling P99 reduction), large `capture-pane`,
+  `>= 4096`-row V-pool alt-screen exit reflows, and large Sixel pre-encoding.
 - **Lossless Live Upgrade (`restart-server`)**: in-place `execve()`/`fexecve()`
-  server upgrade supporting bidirectional `v3.9-io256.5 ↔ v3.9-io256.6`
+  server upgrade supporting bidirectional `v3.9-io256.5 ↔ v3.9-io256.6 ↔ v3.9-io256.7`
   transitions while preserving live PTYs, split viewport/radix scrollback,
   parser state, OSC 66 text sizing, OSC 7501 progress, decoded images, layouts,
   options, hooks, paste buffers, and key bindings with zero-protocol-bump
