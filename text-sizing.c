@@ -163,7 +163,10 @@ text_sizing_add(struct grid *gd, u_int x, u_int y, u_int bx,
 	block->bx = bx;
 	block->meta = *meta;
 	block->style = *style;
-	block->text = xstrndup(text, len);
+	block->text = xmalloc(len + 1);
+	if (len != 0)
+		memcpy(block->text, text, len);
+	block->text[len] = '\0';
 	block->text_len = len;
 	TAILQ_INSERT_TAIL(&store->blocks, block, entry);
 	text_sizing_link(gd, block);
