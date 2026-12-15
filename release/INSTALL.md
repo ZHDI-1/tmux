@@ -1,8 +1,20 @@
 # tmux io256
 
 The release pin in the fork identifies the source revision (`tmux -V` reports
-`next-3.9-alpha1.v7+f8e3256f`) and includes:
+`next-3.9-alpha1.v8+1bec96f2`) and includes:
 
+- **Event-Loop Spin & Redraw Hotfix**: fixes the 100% CPU / PTY flood / 1 Hz
+  `status-right` spin triggered when a non-rendered copy-mode pane receives
+  `PANE_STYLECHANGED` (restoring `tty_default_colours()` on off-wire style
+  updates and guarding invisible / zero-span / `status off` redraws before
+  emitting DEC 2026 sync frames). Also resolves blocked-client `choose-*`
+  mode-tree rebuild storms (`CLIENT_MODESUPDATED`), orphaned copy-mode
+  `dragtimer` loops and dangling `drag_client` on client disconnect or
+  `swap-pane` while preserving rectangular mouse drag copies, sticky
+  `PANE_THEMECHANGED`, off-wire copy-mode viewport follow, `refresh-on` vs
+  async search races, negative-coordinate floating-pane damage clipping,
+  auto-wrap cursor occlusion, and `TTY_NOBLOCK`/`TTY_SYNCING` cleanup on block
+  or suspend.
 - **Unified `platform/` OS & Poller Abstraction + macOS Live Upgrade Fixes**:
   consolidates all OS-specific code (`os-linux.c`, `os-darwin.c`, `os-bsd.c`,
   `os-posix.c`, `posix.c`) and compile-time pollers (`epoll` with zero-overhead
@@ -23,11 +35,11 @@ The release pin in the fork identifies the source revision (`tmux -V` reports
   large copy-mode searches (`42×` sibling P99 reduction), large `capture-pane`,
   `>= 4096`-row V-pool alt-screen exit reflows, and large Sixel pre-encoding.
 - **Lossless Live Upgrade (`restart-server`)**: in-place `execve()`/`fexecve()`
-  server upgrade supporting bidirectional `v3.9-io256.5 ↔ v3.9-io256.6 ↔ v3.9-io256.7`
-  transitions while preserving live PTYs, split viewport/radix scrollback,
-  parser state, OSC 66 text sizing, OSC 7501 progress, decoded images, layouts,
-  options, hooks, paste buffers, and key bindings with zero-protocol-bump
-  automatic client reconnect and self-upgrade.
+  server upgrade supporting bidirectional
+  `v3.9-io256.6 ↔ v3.9-io256.7 ↔ v3.9-io256.8` transitions while preserving live
+  PTYs, split viewport/radix scrollback, parser state, OSC 66 text sizing, OSC
+  7501 progress, decoded images, layouts, options, hooks, paste buffers, and key
+  bindings with zero-protocol-bump automatic client reconnect and self-upgrade.
 - **Split Grid, Zero-Contention Allocator & Upstream Sync**: per-thread `xpool`
   slabs backed by 2 MiB `MADV_DONTFORK`/`minherit(VM_INHERIT_NONE)` chunks with
   lock-free MPSC reclamation, Direct CUP / 32×2 RGB caching, ESGR, REP, automatic
