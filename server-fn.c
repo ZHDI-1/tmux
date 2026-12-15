@@ -59,13 +59,13 @@ server_fire_pane_exit(const char *name, struct window_pane *wp)
 void
 server_redraw_client(struct client *c)
 {
-	c->flags |= CLIENT_ALLREDRAWFLAGS;
+	c->flags = (c->flags & ~CLIENT_MODESUPDATED) | CLIENT_ALLREDRAWFLAGS;
 }
 
 void
 server_status_client(struct client *c)
 {
-	c->flags |= CLIENT_REDRAWSTATUS;
+	c->flags = (c->flags & ~CLIENT_MODESUPDATED) | CLIENT_REDRAWSTATUS;
 }
 
 void

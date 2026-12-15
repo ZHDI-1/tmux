@@ -394,6 +394,7 @@ struct window_copy_mode_data {
 	int			 jumptype;
 	struct utf8_data	*jumpchar;
 
+	struct client	*drag_client;
 	struct event	 dragtimer;
 #define WINDOW_COPY_DRAG_REPEAT_TIME 50000
 
@@ -411,18 +412,32 @@ window_copy_scroll_timer(__unused int fd, __unused short events, void *arg)
 	struct timeval			 tv = {
 		.tv_usec = WINDOW_COPY_DRAG_REPEAT_TIME
 	};
+	u_int				 old_oy;
 
 	evtimer_del(&data->dragtimer);
 
 	if (TAILQ_FIRST(&wp->modes) != wme)
 		return;
+	if (data->drag_client == NULL ||
+	    (data->drag_client->flags & (CLIENT_DEAD|CLIENT_SUSPENDED)) ||
+	    data->drag_client->tty.mouse_drag_update == NULL) {
+		data->drag_client = NULL;
+		return;
+	}
 
+	old_oy = data->oy;
 	if (data->cy == 0) {
-		evtimer_add(&data->dragtimer, &tv);
-		window_copy_cursor_up(wme, 1);
+		if (data->oy < screen_hsize(data->backing)) {
+			window_copy_cursor_up(wme, 1);
+			if (data->oy != old_oy)
+				evtimer_add(&data->dragtimer, &tv);
+		}
 	} else if (data->cy == screen_size_y(&data->screen) - 1) {
-		evtimer_add(&data->dragtimer, &tv);
-		window_copy_cursor_down(wme, 1);
+		if (data->oy > 0) {
+			window_copy_cursor_down(wme, 1);
+			if (data->oy != old_oy)
+				evtimer_add(&data->dragtimer, &tv);
+		}
 	}
 }
 
@@ -636,8 +651,18 @@ static void
 window_copy_free(struct window_mode_entry *wme)
 {
 	struct window_copy_mode_data	*data = wme->data;
+	struct window_mode_entry	*wme2;
+	struct window_copy_mode_data	*data2;
 
 	pane_actor_cancel_search_jobs(wme->wp, PANE_SEARCH_CANCEL_ALL);
+	TAILQ_FOREACH(wme2, &wme->wp->modes, entry) {
+		if (wme2 == wme || (wme2->mode != &window_copy_mode &&
+		    wme2->mode != &window_view_mode))
+			continue;
+		data2 = wme2->data;
+		data2->search_jump_token = 0;
+		data2->search_marks_token = 0;
+	}
 	evtimer_del(&data->dragtimer);
 	evtimer_del(&data->refresh_timer);
 
@@ -3473,7 +3498,8 @@ window_copy_refresh_timer(__unused int fd, __unused short events, void *arg)
 	 * move; only follow new output if the cursor is still at the bottom.
 	 */
 	if ((wp->flags & PANE_UNSEENCHANGES) && data->screen.sel == NULL &&
-	    data->cursordrag == CURSORDRAG_NONE) {
+	    data->cursordrag == CURSORDRAG_NONE &&
+	    data->search_jump_token == 0) {
 		follow = (data->oy == 0 &&
 		    data->cy == screen_size_y(&data->screen) - 1);
 		if (window_copy_do_refresh(wme, follow)) {
@@ -6998,6 +7024,7 @@ window_copy_redraw_lines(struct window_mode_entry *wme, u_int py, u_int ny)
 	struct window_copy_mode_data	*data = wme->data;
 	struct screen			*s = &data->screen;
 	struct screen_write_ctx 	 ctx;
+	u_int				 old_cx = s->cx, old_cy = s->cy;
 	if (window_copy_update_view(wme)) {
 		py = 0;
 		ny = screen_size_y(s);
@@ -7011,7 +7038,8 @@ window_copy_redraw_lines(struct window_mode_entry *wme, u_int py, u_int ny)
 		screen_write_cursormove(&ctx,
 		    window_copy_cursor_offset(wme, data->cx), data->cy, 0);
 		screen_write_stop(&ctx);
-		wp->flags |= PANE_REDRAWSCROLLBAR;
+		if (window_pane_scrollbar_visible(wp))
+			wp->flags |= PANE_REDRAWSCROLLBAR;
 		return;
 	}
 #endif
@@ -7028,7 +7056,13 @@ window_copy_redraw_lines(struct window_mode_entry *wme, u_int py, u_int ny)
 	    data->cy, 0);
 	screen_write_stop(&ctx);
 
-	wp->flags |= (PANE_REDRAW|PANE_REDRAWSCROLLBAR);
+	if (wp->window != NULL && wp == wp->window->active &&
+	    TAILQ_FIRST(&wp->modes) == wme &&
+	    (s->cx != old_cx || s->cy != old_cy))
+		screen_write_schedule_offset(wp);
+	wp->flags |= PANE_REDRAW;
+	if (window_pane_scrollbar_visible(wp))
+		wp->flags |= PANE_REDRAWSCROLLBAR;
 }
 
 static void
@@ -7043,7 +7077,14 @@ static void
 window_copy_style_changed(struct window_mode_entry *wme)
 {
 	struct window_copy_mode_data	*data = wme->data;
+	struct grid_cell		 gc;
 
+	/*
+	 * Refresh cached pane colours and clear PANE_STYLECHANGED before
+	 * rebuilding selection and off-wire mode lines; otherwise invisible or
+	 * occluded copy-mode panes would re-trigger style_changed every tick.
+	 */
+	tty_default_colours(&gc, wme->wp, NULL);
 	if (data->screen.sel != NULL)
 		window_copy_set_selection(wme, 0, 1);
 	window_copy_redraw_screen(wme);
@@ -8505,6 +8546,7 @@ window_copy_scroll_up(struct window_mode_entry *wme, u_int ny)
 	struct window_copy_mode_data	*data = wme->data;
 	struct screen			*s = &data->screen;
 	struct screen_write_ctx		 ctx;
+	u_int				 old_cx = s->cx, old_cy = s->cy;
 
 	if (data->oy < ny)
 		ny = data->oy;
@@ -8548,7 +8590,13 @@ window_copy_scroll_up(struct window_mode_entry *wme, u_int ny)
 	screen_write_cursormove(&ctx,
 	    window_copy_cursor_offset(wme, data->cx), data->cy, 0);
 	screen_write_stop(&ctx);
-	wp->flags |= (PANE_REDRAW|PANE_REDRAWSCROLLBAR);
+	if (wp->window != NULL && wp == wp->window->active &&
+	    TAILQ_FIRST(&wp->modes) == wme &&
+	    (s->cx != old_cx || s->cy != old_cy))
+		screen_write_schedule_offset(wp);
+	wp->flags |= PANE_REDRAW;
+	if (window_pane_scrollbar_visible(wp))
+		wp->flags |= PANE_REDRAWSCROLLBAR;
 }
 
 static void
@@ -8558,6 +8606,7 @@ window_copy_scroll_down(struct window_mode_entry *wme, u_int ny)
 	struct window_copy_mode_data	*data = wme->data;
 	struct screen			*s = &data->screen;
 	struct screen_write_ctx		 ctx;
+	u_int				 old_cx = s->cx, old_cy = s->cy;
 
 	if (ny > screen_hsize(data->backing))
 		return;
@@ -8601,7 +8650,13 @@ window_copy_scroll_down(struct window_mode_entry *wme, u_int ny)
 	screen_write_cursormove(&ctx, window_copy_cursor_offset(wme, data->cx),
 	    data->cy, 0);
 	screen_write_stop(&ctx);
-	wp->flags |= (PANE_REDRAW|PANE_REDRAWSCROLLBAR);
+	if (wp->window != NULL && wp == wp->window->active &&
+	    TAILQ_FIRST(&wp->modes) == wme &&
+	    (s->cx != old_cx || s->cy != old_cy))
+		screen_write_schedule_offset(wp);
+	wp->flags |= PANE_REDRAW;
+	if (window_pane_scrollbar_visible(wp))
+		wp->flags |= PANE_REDRAWSCROLLBAR;
 }
 
 static void
@@ -8687,6 +8742,7 @@ window_copy_start_drag(struct client *c, struct mouse_event *m)
 	c->tty.mouse_drag_release = window_copy_drag_release;
 
 	data = wme->data;
+	data->drag_client = c;
 	inside_selection = window_copy_mouse_in_selection(wme, x, y,
 	    &on_start, &on_end);
 	x = window_copy_cursor_unoffset(wme, x);
@@ -8758,6 +8814,7 @@ window_copy_drag_update(struct client *c, struct mouse_event *m)
 		return;
 
 	data = wme->data;
+	data->drag_client = c;
 	if (cmd_mouse_at(wp, m, &x, &y, 0) != 0) {
 		evtimer_del(&data->dragtimer);
 		return;
@@ -8776,13 +8833,62 @@ window_copy_drag_update(struct client *c, struct mouse_event *m)
 		return;
 	evtimer_del(&data->dragtimer);
 	if (old_cy != data->cy || old_cx == data->cx) {
+		u_int old_oy = data->oy;
+
 		if (y == 0) {
-			evtimer_add(&data->dragtimer, &tv);
-			window_copy_cursor_up(wme, 1);
+			if (data->oy < screen_hsize(data->backing)) {
+				window_copy_cursor_up(wme, 1);
+				if (data->oy != old_oy)
+					evtimer_add(&data->dragtimer, &tv);
+			}
 		} else if (y == screen_size_y(&data->screen) - 1) {
-			evtimer_add(&data->dragtimer, &tv);
-			window_copy_cursor_down(wme, 1);
+			if (data->oy > 0) {
+				window_copy_cursor_down(wme, 1);
+				if (data->oy != old_oy)
+					evtimer_add(&data->dragtimer, &tv);
+			}
 		}
+	}
+}
+
+void
+window_copy_cancel_drag(struct client *c)
+{
+	struct window_pane		*wp;
+	struct window_mode_entry	*wme;
+	struct window_copy_mode_data	*data;
+
+	if (c == NULL)
+		return;
+	RB_FOREACH(wp, window_pane_tree, &all_window_panes) {
+		TAILQ_FOREACH(wme, &wp->modes, entry) {
+			if (wme->mode != &window_copy_mode &&
+			    wme->mode != &window_view_mode)
+				continue;
+			data = wme->data;
+			if (data->drag_client != c)
+				continue;
+			data->drag_client = NULL;
+			evtimer_del(&data->dragtimer);
+		}
+	}
+}
+
+void
+window_copy_cancel_drag_pane(struct window_pane *wp)
+{
+	struct window_mode_entry	*wme;
+	struct window_copy_mode_data	*data;
+
+	if (wp == NULL)
+		return;
+	TAILQ_FOREACH(wme, &wp->modes, entry) {
+		if (wme->mode != &window_copy_mode &&
+		    wme->mode != &window_view_mode)
+			continue;
+		data = wme->data;
+		data->drag_client = NULL;
+		evtimer_del(&data->dragtimer);
 	}
 }
 
@@ -8797,17 +8903,24 @@ window_copy_drag_release(struct client *c, struct mouse_event *m)
 		return;
 
 	wp = cmd_mouse_pane(m, NULL, NULL);
-	if (wp == NULL)
+	if (wp == NULL) {
+		window_copy_cancel_drag(c);
 		return;
+	}
 	wme = TAILQ_FIRST(&wp->modes);
-	if (wme == NULL)
+	if (wme == NULL) {
+		window_copy_cancel_drag(c);
 		return;
-	if (wme->mode != &window_copy_mode && wme->mode != &window_view_mode)
+	}
+	if (wme->mode != &window_copy_mode && wme->mode != &window_view_mode) {
+		window_copy_cancel_drag(c);
 		return;
+	}
 
 	data = wme->data;
 	if (window_copy_line_numbers_active(wme))
 		window_copy_drag_update(c, m);
+	data->drag_client = NULL;
 	data->cursordrag = CURSORDRAG_NONE;
 	evtimer_del(&data->dragtimer);
 }

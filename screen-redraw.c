@@ -1240,6 +1240,32 @@ redraw_damage_window(struct window *w, u_int x, u_int y, u_int sx, u_int sy)
 	redraw_apply_window_damage(w, x, y, sx, sy, 0);
 }
 
+/* Record window damage using signed coordinates (clips negative floating panes). */
+void
+redraw_damage_window_signed(struct window *w, int x, int y, u_int sx, u_int sy,
+    int scroll)
+{
+	int	x0 = x, y0 = y;
+	int	x1, y1;
+
+	if (w == NULL || sx == 0 || sy == 0)
+		return;
+	x1 = x0 + (int)sx;
+	y1 = y0 + (int)sy;
+	if (x0 < 0)
+		x0 = 0;
+	if (y0 < 0)
+		y0 = 0;
+	if (x1 <= x0 || y1 <= y0)
+		return;
+	if (scroll)
+		redraw_damage_scroll(w, (u_int)x0, (u_int)y0,
+		    (u_int)(x1 - x0), (u_int)(y1 - y0));
+	else
+		redraw_damage_window(w, (u_int)x0, (u_int)y0,
+		    (u_int)(x1 - x0), (u_int)(y1 - y0));
+}
+
 /* Record damage caused by terminal scrolling. */
 void
 redraw_damage_scroll(struct window *w, u_int x, u_int y, u_int sx, u_int sy)
@@ -1981,6 +2007,59 @@ redraw_draw_pane_prompt(struct redraw_draw_ctx *dctx, struct window_pane *wp)
 	screen_free(&screen);
 }
 
+/* Check whether a single-pane redraw actually has any visible spans/prompt. */
+static int
+redraw_pane_has_visible_work(struct redraw_draw_ctx *dctx,
+    struct window_pane *wp, int flags)
+{
+	struct redraw_scene	*scene = dctx->scene;
+	struct redraw_line	*line;
+	struct redraw_span	*span;
+	int			 y, top, bottom;
+
+	if (!window_pane_is_visible(wp))
+		return (0);
+
+	top = wp->yoff - (int)scene->oy;
+	if (top < 0)
+		top = 0;
+	bottom = wp->yoff + (int)wp->sy - (int)scene->oy;
+	if (bottom < 0)
+		bottom = 0;
+	if (bottom > (int)scene->sy)
+		bottom = scene->sy;
+
+	for (y = top; y < bottom; y++) {
+		line = &scene->lines[y];
+		if (flags & REDRAW_PANE) {
+			TAILQ_FOREACH(span, &line->spans[REDRAW_SPAN_PANE],
+			    entry) {
+				if (span->data.p.wp == wp)
+					return (1);
+			}
+		}
+		if (flags & REDRAW_PANE_SCROLLBAR) {
+			TAILQ_FOREACH(span, &line->spans[REDRAW_SPAN_SCROLLBAR],
+			    entry) {
+				if (span->data.sb.wp == wp)
+					return (1);
+			}
+		}
+	}
+
+	if ((flags & REDRAW_PANE) && wp->prompt != NULL &&
+	    wp->sx != 0 && wp->sy != 0) {
+		int	py = (dctx->flags & REDRAW_STATUS_TOP) ? wp->yoff :
+			    wp->yoff + (int)wp->sy - 1;
+		int	x0 = wp->xoff, x1 = wp->xoff + (int)wp->sx;
+
+		if (py >= (int)scene->oy && py < (int)(scene->oy + scene->sy) &&
+		    x1 > (int)scene->ox && x0 < (int)(scene->ox + scene->sx))
+			return (1);
+	}
+	return (0);
+}
+
 /* Draw scene to client. */
 static void
 redraw_draw(struct client *c, struct window_pane *wp, int flags)
@@ -2067,6 +2146,11 @@ redraw_draw(struct client *c, struct window_pane *wp, int flags)
 			if (flags == 0)
 				return;
 		}
+	}
+
+	if (wp != NULL) {
+		if (!redraw_pane_has_visible_work(&dctx, wp, flags))
+			return;
 	}
 
 	if (flags & REDRAW_PANE) {
@@ -2415,6 +2499,39 @@ redraw_damage_sized_text(struct redraw_scene *scene, u_int *x0, u_int *y0,
 	}
 }
 
+/* Check whether window damage actually requires drawing on this client. */
+int
+redraw_client_has_damage(struct client *c)
+{
+	struct window		*w = c->session->curw->window;
+#ifdef ENABLE_IMAGES
+	struct tty		*tty = &c->tty;
+#endif
+	struct redraw_damage	*rd;
+	u_int			 ox, oy, sx, sy, x0, y0, x1, y1;
+
+	if (TAILQ_EMPTY(&w->damage))
+		return (0);
+	redraw_get_window_offset(c, &ox, &oy, &sx, &sy);
+	TAILQ_FOREACH(rd, &w->damage, entry) {
+#ifdef ENABLE_IMAGES
+		if ((rd->flags & REDRAW_DAMAGE_SCROLL) &&
+		    (image_backend_get_flags(tty) & IMAGE_BACKEND_SCROLLS) &&
+		    tty->scroll_window == w &&
+		    tty->scroll_generation == w->scroll_generation &&
+		    !tty->scroll_failed)
+			continue;
+#endif
+		x0 = (rd->x > ox) ? rd->x : ox;
+		y0 = (rd->y > oy) ? rd->y : oy;
+		x1 = (rd->x + rd->sx < ox + sx) ? rd->x + rd->sx : ox + sx;
+		y1 = (rd->y + rd->sy < oy + sy) ? rd->y + rd->sy : oy + sy;
+		if (x0 < x1 && y0 < y1)
+			return (1);
+	}
+	return (0);
+}
+
 /* Draw pending window damage on this client. */
 void
 redraw_client_damage(struct client *c)
@@ -2426,7 +2543,7 @@ redraw_client_damage(struct client *c)
 	struct redraw_draw_ctx	 dctx;
 	struct redraw_damage	*rd;
 	u_int			 ox, oy, sx, sy, x0, y0, x1, y1;
-	int			 sized = 0;
+	int			 sized = 0, started = 0;
 
 	if (TAILQ_EMPTY(&w->damage))
 		return;
@@ -2445,9 +2562,6 @@ redraw_client_damage(struct client *c)
 			sized = 1;
 	}
 
-	tty_sync_start(tty);
-	tty_update_mode(tty, tty->mode & ~CURSOR_MODES, NULL);
-
 	TAILQ_FOREACH(rd, &w->damage, entry) {
 #ifdef ENABLE_IMAGES
 		if ((rd->flags & REDRAW_DAMAGE_SCROLL) &&
@@ -2462,6 +2576,12 @@ redraw_client_damage(struct client *c)
 		x1 = (rd->x + rd->sx < ox + sx) ? rd->x + rd->sx : ox + sx;
 		y1 = (rd->y + rd->sy < oy + sy) ? rd->y + rd->sy : oy + sy;
 		if (x0 < x1 && y0 < y1) {
+			if (!started) {
+				tty_sync_start(tty);
+				tty_update_mode(tty, tty->mode & ~CURSOR_MODES,
+				    NULL);
+				started = 1;
+			}
 			if (sized)
 				redraw_damage_sized_text(scene, &x0, &y0,
 				    &x1, &y1);

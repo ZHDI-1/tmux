@@ -700,7 +700,7 @@ pane_actor_update_deadline(struct pane_actor *actor)
 	if (actor->ictx != NULL && input_actor_ground_deadline(actor->ictx) != 0)
 		g_ms = input_actor_ground_deadline(actor->ictx);
 	if (actor->sync_deadline_ns != 0)
-		s_ms = actor->sync_deadline_ns / 1000000ULL;
+		s_ms = (actor->sync_deadline_ns + 999999ULL) / 1000000ULL;
 	if (g_ms != 0 && (best == 0 || g_ms < best))
 		best = g_ms;
 	if (s_ms != 0 && (best == 0 || s_ms < best))
@@ -3921,6 +3921,7 @@ pane_actor_apply_frame(struct window_pane *wp, struct pane_render_frame *f)
 				    f->scroll_bg, f->dirty_rows, f->ndirty,
 				    f->from_sync);
 			} else if (wp->prompt != NULL && wp->window != NULL &&
+			    window_pane_is_visible(wp) &&
 			    f->sx == wp->sx && f->sy == wp->sy &&
 			    !pane_actor_resize_pending(wp)) {
 				/*
@@ -3928,14 +3929,15 @@ pane_actor_apply_frame(struct window_pane *wp, struct pane_render_frame *f)
 				 * pane prompt is composited without overwriting
 				 * overlapping foreground floating panes.
 				 */
-				redraw_damage_window(wp->window, wp->xoff,
-				    wp->yoff, wp->sx, wp->sy);
-			} else {
+				redraw_damage_window_signed(wp->window,
+				    wp->xoff, wp->yoff, wp->sx, wp->sy, 0);
+			} else if (wp->window == NULL ||
+			    window_pane_is_visible(wp)) {
 				wp->flags |= PANE_REDRAW;
 			}
 		}
-		if ((hsize_changed && window_pane_scrollbar_visible(wp)) ||
-		    wp->sb_auto_visible)
+		if (window_pane_scrollbar_visible(wp) &&
+		    (hsize_changed || wp->sb_auto_visible))
 			wp->flags |= PANE_REDRAWSCROLLBAR;
 
 		pane_actor_frame_free(f);
@@ -4003,10 +4005,11 @@ pane_actor_apply_frame(struct window_pane *wp, struct pane_render_frame *f)
 	if (base->cx != old_cx || base->cy != old_cy)
 		screen_write_schedule_offset(wp);
 
-	if (wp->screen == &wp->base)
+	if (wp->screen == &wp->base &&
+	    (wp->window == NULL || window_pane_is_visible(wp)))
 		wp->flags |= PANE_REDRAW;
-	if (resized || (hsize_changed && window_pane_scrollbar_visible(wp)) ||
-	    wp->sb_auto_visible)
+	if (window_pane_scrollbar_visible(wp) &&
+	    (resized || hsize_changed || wp->sb_auto_visible))
 		wp->flags |= PANE_REDRAWSCROLLBAR;
 
 	pane_actor_frame_free(f);

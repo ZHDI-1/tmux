@@ -48,6 +48,10 @@ static void
 paste_fire_event(const char *name, const char *pbname)
 {
 	struct event_payload	*ep;
+	struct client		*c;
+
+	TAILQ_FOREACH(c, &clients, entry)
+		c->flags &= ~CLIENT_MODESUPDATED;
 
 	ep = event_payload_create();
 	event_payload_set_string(ep, "paste_buffer", "%s", pbname);

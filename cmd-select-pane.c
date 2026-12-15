@@ -76,7 +76,8 @@ cmd_select_pane_redraw(struct window *w)
 			if (c->session->curw->window == w)
 				c->flags |= CLIENT_REDRAWBORDERS;
 			if (session_has(c->session, w))
-				c->flags |= CLIENT_REDRAWSTATUS;
+				c->flags = (c->flags & ~CLIENT_MODESUPDATED) |
+				    CLIENT_REDRAWSTATUS;
 		}
 
 	}

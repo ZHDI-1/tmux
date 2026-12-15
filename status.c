@@ -47,7 +47,8 @@ status_timer_callback(__unused int fd, __unused short events, void *arg)
 		return;
 
 	if (c->message_string == NULL && c->prompt == NULL)
-		c->flags |= CLIENT_REDRAWSTATUS;
+		c->flags = (c->flags & ~CLIENT_MODESUPDATED) |
+		    CLIENT_REDRAWSTATUS;
 
 	timerclear(&tv);
 	tv.tv_sec = options_get_number(s->options, "status-interval");
@@ -290,7 +291,7 @@ status_redraw(struct client *c)
 	/* No status line? */
 	lines = status_line_size(c);
 	if (c->tty.sy == 0 || lines == 0)
-		return (1);
+		return (0);
 
 	/* Create format tree. */
 	flags = FORMAT_STATUS;
@@ -603,7 +604,8 @@ status_message_clear(struct client *c)
 
 	if (c->prompt == NULL)
 		c->tty.flags &= ~(TTY_NOCURSOR|TTY_FREEZE);
-	c->flags |= CLIENT_ALLREDRAWFLAGS; /* was frozen and may have changed */
+	c->flags = (c->flags & ~CLIENT_MODESUPDATED) |
+	    CLIENT_ALLREDRAWFLAGS; /* was frozen and may have changed */
 
 	status_pop_screen(c);
 }
@@ -823,7 +825,8 @@ status_prompt_clear(struct client *c)
 	c->prompt = NULL;
 
 	c->tty.flags &= ~(TTY_NOCURSOR|TTY_FREEZE);
-	c->flags |= CLIENT_ALLREDRAWFLAGS; /* was frozen and may have changed */
+	c->flags = (c->flags & ~CLIENT_MODESUPDATED) |
+	    CLIENT_ALLREDRAWFLAGS; /* was frozen and may have changed */
 
 	status_pop_screen(c);
 }

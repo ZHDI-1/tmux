@@ -6263,7 +6263,8 @@ format_cycle_callback(__unused int fd, __unused short events, void *arg)
 	struct client	*c = arg;
 
 	if (c->message_string == NULL && c->prompt == NULL)
-		c->flags |= CLIENT_REDRAWSTATUS;
+		c->flags = (c->flags & ~CLIENT_MODESUPDATED) |
+		    CLIENT_REDRAWSTATUS;
 }
 
 /* Arm the cycle timer to redraw the status line if it is not already. */

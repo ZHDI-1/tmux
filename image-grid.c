@@ -1262,11 +1262,12 @@ image_redraw_area(struct screen_write_ctx *ctx, u_int x, u_int y, u_int sx,
 	struct window_pane	*wp = ctx->wp;
 	struct grid		*gd = ctx->s->grid;
 
-	if (wp == NULL)
+	if (wp == NULL || wp->window == NULL || !window_pane_is_visible(wp))
 		return;
 	if (!image_grid_area_has_images(gd, x, gd->hsize + y, sx, sy))
 		return;
-	redraw_damage_window(wp->window, wp->xoff + x, wp->yoff + y, sx, sy);
+	redraw_damage_window_signed(wp->window, wp->xoff + (int)x,
+	    wp->yoff + (int)y, sx, sy, 0);
 }
 
 /* Record window damage for all visible images. */
@@ -1287,21 +1288,20 @@ image_redraw_scroll(struct screen_write_ctx *ctx)
 	struct window_pane	*wp = ctx->wp;
 	struct grid		*gd = s->grid;
 	u_int			 rlower = s->rlower, rupper = s->rupper;
-	u_int			 xoff, yoff;
 	u_int			 sx = screen_size_x(s), hsize = gd->hsize;
 	u_int			 sy = rlower - rupper + 1;
 
-	if (wp == NULL)
+	if (wp == NULL || wp->window == NULL || !window_pane_is_visible(wp))
 		return;
-	xoff = wp->xoff;
-	yoff = wp->yoff;
 	if (!image_grid_area_has_images(gd, 0, hsize + rupper, sx, sy))
 		return;
 
 	if (image_grid_mark_scroll(gd, hsize + rupper, hsize + rlower))
-		redraw_damage_window(wp->window, xoff, yoff + rupper, sx, sy);
+		redraw_damage_window_signed(wp->window, wp->xoff,
+		    wp->yoff + (int)rupper, sx, sy, 0);
 	else
-		redraw_damage_scroll(wp->window, xoff, yoff + rupper, sx, sy);
+		redraw_damage_window_signed(wp->window, wp->xoff,
+		    wp->yoff + (int)rupper, sx, sy, 1);
 }
 
 int
@@ -1318,8 +1318,8 @@ image_redraw_scroll_region(struct window_pane *wp, u_int rupper, u_int rlower)
 	struct grid	*gd;
 	u_int		 sx, sy, hsize;
 
-	if (wp == NULL || wp->window == NULL || wp->base.grid == NULL ||
-	    wp->base.grid->images == NULL)
+	if (wp == NULL || wp->window == NULL || !window_pane_is_visible(wp) ||
+	    wp->base.grid == NULL || wp->base.grid->images == NULL)
 		return;
 	gd = wp->base.grid;
 	if (rlower >= gd->sy || rupper > rlower)
@@ -1334,11 +1334,11 @@ image_redraw_scroll_region(struct window_pane *wp, u_int rupper, u_int rlower)
 	if (!image_grid_area_has_images(gd, 0, hsize + rupper, sx, sy))
 		return;
 	if (image_grid_mark_scroll(gd, hsize + rupper, hsize + rlower))
-		redraw_damage_window(wp->window, wp->xoff, wp->yoff + rupper,
-		    sx, sy);
+		redraw_damage_window_signed(wp->window, wp->xoff,
+		    wp->yoff + (int)rupper, sx, sy, 0);
 	else
-		redraw_damage_scroll(wp->window, wp->xoff, wp->yoff + rupper,
-		    sx, sy);
+		redraw_damage_window_signed(wp->window, wp->xoff,
+		    wp->yoff + (int)rupper, sx, sy, 1);
 }
 
 void

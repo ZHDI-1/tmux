@@ -2563,7 +2563,7 @@ struct client {
 #define CLIENT_ASSUMEPASTING 0x2000000000ULL
 #define CLIENT_WRITE_ACK 0x4000000000ULL
 #define CLIENT_NO_DETACH_ON_DESTROY 0x8000000000ULL
-/* 0x10000000000ULL unused */
+#define CLIENT_MODESUPDATED 0x10000000000ULL
 #define CLIENT_SIDESTATUSOFF 0x20000000000ULL
 #define CLIENT_CAP_RESTART_REATTACH 0x1000000000000000ULL
 #define CLIENT_ALLREDRAWFLAGS		\
@@ -4016,9 +4016,12 @@ int	 redraw_client_has_window(struct client *, struct window *);
 void	 redraw_invalidate_scene(struct window *);
 void	 redraw_invalidate_all_scenes(void);
 void	 redraw_damage_window(struct window *, u_int, u_int, u_int, u_int);
+void	 redraw_damage_window_signed(struct window *, int, int, u_int, u_int,
+	     int);
 void	 redraw_damage_scroll(struct window *, u_int, u_int, u_int, u_int);
 void	 redraw_scroll_result(struct tty *, const struct tty_ctx *, int);
 void	 redraw_free_damage(struct window *);
+int	 redraw_client_has_damage(struct client *);
 void	 redraw_client_damage(struct client *);
 int	 redraw_get_status_border_cell_type(struct redraw_span **, u_int);
 
@@ -4391,6 +4394,8 @@ void		 window_copy_scroll(struct window_pane *, int, u_int, u_int, int);
 void		 window_copy_pageup(struct window_pane *, int);
 void		 window_copy_pagedown(struct window_pane *, int, int);
 void		 window_copy_start_drag(struct client *, struct mouse_event *);
+void		 window_copy_cancel_drag(struct client *);
+void		 window_copy_cancel_drag_pane(struct window_pane *);
 char		*window_copy_get_word(struct window_pane *, u_int, u_int);
 char		*window_copy_get_line(struct window_pane *, u_int);
 int		 window_copy_get_current_offset(struct window_pane *, u_int *,

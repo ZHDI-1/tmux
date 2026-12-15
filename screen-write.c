@@ -169,7 +169,7 @@ screen_write_redraw_cb(const struct tty_ctx *ttyctx, u_int py, u_int ny)
 	struct window_pane	*wp = ttyctx->arg;
 	int			 x0, y0, x1, y1;
 
-	if (wp == NULL)
+	if (wp == NULL || wp->window == NULL || !window_pane_is_visible(wp))
 		return;
 
 	x0 = wp->xoff;

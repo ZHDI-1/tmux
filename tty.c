@@ -253,9 +253,13 @@ tty_block_maybe(struct tty *tty)
 
 	/*
 	 * A short write can end inside a UTF-8 character or an escape sequence.
-	 * Finish sending the queued output and coalesce subsequent updates until
-	 * a redraw can follow it.
+	 * Close any open DEC 2026 sync block before blocking so the outer
+	 * terminal does not stay frozen across TTY_BLOCK, then coalesce
+	 * subsequent updates until a redraw can follow it.
 	 */
+	if (tty->flags & TTY_SYNCING)
+		tty_sync_end(tty);
+	tty->sync_offset = 0;
 	tty->flags |= TTY_BLOCK;
 	log_debug("%s: can't keep up, draining %zu queued bytes", c->name, size);
 	free(tty->program_status_last);
@@ -297,6 +301,9 @@ tty_write_callback(__unused int fd, __unused short events, void *data)
 		    c->redraw);
 	} else
 		tty_block_maybe(tty);
+
+	if (EVBUFFER_LENGTH(tty->out) == 0)
+		tty->flags &= ~TTY_NOBLOCK;
 
 	if (EVBUFFER_LENGTH(tty->out) != 0)
 		event_add(&tty->event_out, NULL);
@@ -518,6 +525,7 @@ tty_stop_tty(struct tty *tty)
 {
 	struct client	*c = tty->client;
 	struct winsize	 ws;
+	int		 had_sync;
 
 	if (!(tty->flags & TTY_STARTED))
 		return;
@@ -530,7 +538,11 @@ tty_stop_tty(struct tty *tty)
 	tty->flags &= ~(TTY_WINSZQUERY|TTY_WINSZPIXELS|TTY_WINSZAPPLY);
 
 	event_del(&tty->timer);
-	tty->flags &= ~TTY_BLOCK;
+	had_sync = (tty->flags & TTY_SYNCING) != 0;
+	if (had_sync)
+		tty_sync_end(tty);
+	tty->flags &= ~(TTY_BLOCK|TTY_SYNCING);
+	tty->sync_offset = 0;
 
 	event_del(&tty->event_in);
 	event_del(&tty->event_out);
@@ -545,6 +557,8 @@ tty_stop_tty(struct tty *tty)
 	if (tcsetattr(c->fd, TCSANOW, &tty->tio) == -1)
 		return;
 
+	if (had_sync && tty_term_has(tty->term, TTYC_SYNC))
+		tty_raw(tty, tty_term_string_i(tty->term, TTYC_SYNC, 2));
 	if (tty->term->flags & TERM_PROGRAMSTATUS)
 		tty_raw(tty, "\033]7501;state=clear\033\\");
 	tty_raw(tty, tty_term_string_ii(tty->term, TTYC_CSR, 0, ws.ws_row - 1));

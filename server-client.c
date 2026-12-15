@@ -442,6 +442,9 @@ server_client_lost(struct client *c)
 
 	cfg_client_lost(c);
 	c->flags |= CLIENT_DEAD;
+	c->tty.mouse_drag_update = NULL;
+	c->tty.mouse_drag_release = NULL;
+	window_copy_cancel_drag(c);
 
 	status_prompt_clear(c);
 	status_message_clear(c);
@@ -1117,8 +1120,11 @@ have_event:
 			} else {
 				server_client_update_scrollbar_hover(c, type,
 				    -1, -1);
-				c->tty.mouse_drag_update = NULL;
-				c->tty.mouse_drag_release = NULL;
+				if (c->tty.mouse_drag_update != NULL) {
+					c->tty.mouse_drag_update = NULL;
+					c->tty.mouse_drag_release = NULL;
+					window_copy_cancel_drag(c);
+				}
 				c->tty.mouse_drag_flag = 0;
 				c->tty.mouse_scrolling_flag = 0;
 				c->tty.mouse_slider_mpos = -1;
@@ -2023,8 +2029,12 @@ server_client_loop(void)
 			if (wp->flags & PANE_STYLECHANGED) {
 				wme = TAILQ_FIRST(&wp->modes);
 				if (wme != NULL &&
-				    wme->mode->style_changed != NULL)
+				    wme->mode->style_changed != NULL) {
+					struct grid_cell	gc;
+
+					tty_default_colours(&gc, wp, NULL);
 					wme->mode->style_changed(wme);
+				}
 			}
 		}
 	}
@@ -2181,8 +2191,8 @@ server_client_prompt_cursor(struct client *c, struct window_pane *wp, int *mode,
 	*cx = px - ox;
 	*cy = py - oy;
 
-	r = window_visible_ranges(wp, *cx, *cy, 1, NULL);
-	if (window_position_is_visible(r, *cx)) {
+	r = window_visible_ranges(wp, px, py, 1, NULL);
+	if (window_position_is_visible(r, px)) {
 		if (status_at_line(c) == 0)
 			*cy += status_line_size(c);
 		if (status_side_at_column(c) == 0)
@@ -2275,14 +2285,22 @@ server_client_reset_state(struct client *c)
 			if (wp->xoff + (int)s->cx >= (int)ox &&
 			    wp->xoff + (int)s->cx <= (int)ox + (int)sx &&
 			    wp->yoff + (int)s->cy >= (int)oy &&
-			    wp->yoff + (int)s->cy <= (int)oy + (int)sy) {
+			    wp->yoff + (int)s->cy < (int)oy + (int)sy) {
+				int	wx = wp->xoff + (int)s->cx;
+				int	wy = wp->yoff + (int)s->cy;
+				int	vis_wx = wx;
+
+				if (s->cx >= wp->sx && wp->sx > 0)
+					vis_wx = wp->xoff + (int)wp->sx - 1;
+
 				cursor = 1;
 
-				cx = wp->xoff + (int)s->cx - (int)ox;
-				cy = wp->yoff + (int)s->cy - (int)oy;
+				cx = wx - (int)ox;
+				cy = wy - (int)oy;
 
-				r = window_visible_ranges(wp, cx, cy, 1, NULL);
-				if (!window_position_is_visible(r, cx))
+				r = window_visible_ranges(wp, vis_wx, wy, 1,
+				    NULL);
+				if (!window_position_is_visible(r, vis_wx))
 					cursor = 0;
 
 				if (window_pane_scrollbar_overlay_visible(wp)) {
@@ -2504,11 +2522,14 @@ server_client_check_modes(struct client *c)
 	struct window_pane		*wp;
 	struct window_mode_entry	*wme;
 
-	if (c->flags & CLIENT_SUSPENDED)
+	if (c->flags & (CLIENT_SUSPENDED|CLIENT_MODESUPDATED))
 		return;
 	if (~c->flags & CLIENT_REDRAWSTATUS)
 		return;
+	c->flags |= CLIENT_MODESUPDATED;
 	TAILQ_FOREACH(wp, &w->panes, entry) {
+		if (!window_pane_is_visible(wp))
+			continue;
 		wme = TAILQ_FIRST(&wp->modes);
 		if (wme != NULL && wme->mode->update != NULL)
 			wme->mode->update(wme);
@@ -2525,10 +2546,15 @@ server_client_any_pane_redraw(struct client *c)
 
 	if (c->flags & CLIENT_REDRAWWINDOW)
 		return (1);
-	if (!TAILQ_EMPTY(&w->damage))
+	if (redraw_client_has_damage(c))
 		return (1);
 	TAILQ_FOREACH(wp, &w->panes, entry) {
-		if (wp->flags & (PANE_REDRAW|PANE_REDRAWSCROLLBAR))
+		if (!window_pane_is_visible(wp))
+			continue;
+		if (wp->flags & PANE_REDRAW)
+			return (1);
+		if ((wp->flags & PANE_REDRAWSCROLLBAR) &&
+		    window_pane_scrollbar_visible(wp))
 			return (1);
 	}
 	return (0);
@@ -2543,7 +2569,7 @@ server_client_check_redraw(struct client *c)
 	struct window		*w = s->curw->window;
 	struct window_pane	*wp;
 	int			 needed, tflags, mode = tty->mode;
-	int			 damaged = !TAILQ_EMPTY(&w->damage);
+	int			 damaged = redraw_client_has_damage(c);
 	size_t			 n;
 
 	if (c->flags & CLIENT_SUSPENDED)
@@ -2587,11 +2613,14 @@ server_client_check_redraw(struct client *c)
 			return;
 		}
 		TAILQ_FOREACH(wp, &w->panes, entry) {
+			if (!window_pane_is_visible(wp))
+				continue;
 			if (wp->flags & PANE_REDRAW) {
 				c->flags |= CLIENT_REDRAWWINDOW;
 				break;
 			}
-			if (wp->flags & PANE_REDRAWSCROLLBAR)
+			if ((wp->flags & PANE_REDRAWSCROLLBAR) &&
+			    window_pane_scrollbar_visible(wp))
 				c->flags |= CLIENT_REDRAWSCROLLBARS;
 		}
 		return;
@@ -2608,12 +2637,15 @@ server_client_check_redraw(struct client *c)
 	 */
 	if (~c->flags & CLIENT_REDRAWWINDOW) {
 		TAILQ_FOREACH(wp, &w->panes, entry) {
+			if (!window_pane_is_visible(wp))
+				continue;
 			if (wp->flags & PANE_REDRAW) {
 				log_debug("%s: redraw pane %%%u", __func__,
 				    wp->id);
 				redraw_pane(c, wp);
-			} else if ((wp->flags & PANE_REDRAWSCROLLBAR) ||
-			    (c->flags & CLIENT_REDRAWSCROLLBARS)) {
+			} else if (((wp->flags & PANE_REDRAWSCROLLBAR) ||
+			    (c->flags & CLIENT_REDRAWSCROLLBARS)) &&
+			    window_pane_scrollbar_visible(wp)) {
 				log_debug("%s: redraw scrollbar %%%u", __func__,
 				    wp->id);
 				redraw_pane_scrollbar(c, wp);
@@ -2650,7 +2682,7 @@ server_client_check_redraw(struct client *c)
 	 * were written.
 	 */
 	c->flags &= ~(CLIENT_ALLREDRAWFLAGS|CLIENT_REDRAWSCROLLBARS|
-	    CLIENT_STATUSFORCE);
+	    CLIENT_STATUSFORCE|CLIENT_MODESUPDATED);
 	c->redraw = EVBUFFER_LENGTH(tty->out);
 	log_debug("%s: redraw added %zu bytes", c->name, c->redraw);
 }
@@ -3309,9 +3341,12 @@ server_client_remove_pane(struct window_pane *wp)
 		if (c->tty.mouse_last_pane == (int)wp->id) {
 			c->tty.mouse_last_pane = -1;
 			c->tty.mouse_drag_update = NULL;
+			c->tty.mouse_drag_release = NULL;
 			c->tty.mouse_scrolling_flag = 0;
+			window_copy_cancel_drag(c);
 		}
 	}
+	window_copy_cancel_drag_pane(wp);
 }
 
 /* Print to a client. */

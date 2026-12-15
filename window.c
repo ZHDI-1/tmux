@@ -3027,10 +3027,10 @@ window_pane_send_theme_update(struct window_pane *wp)
 		return;
 
 	theme = window_pane_get_theme(wp);
+	wp->flags &= ~PANE_THEMECHANGED;
 	if (theme == wp->last_theme)
 		return;
 	wp->last_theme = theme;
-	wp->flags &= ~PANE_THEMECHANGED;
 
 	switch (theme) {
 	case THEME_LIGHT:
