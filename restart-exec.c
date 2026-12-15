@@ -6,31 +6,26 @@
  * Security & reliability invariants:
  * - Startup control env vars (TMUX_RESTART_CHECK / TMUX_RESTART_HANDOFF) are
  *   captured and unsetenv()'d BEFORE global_environ is constructed.
- * - Target binary is canonicalized with realpath() and pinned via an
- *   O_RDONLY|O_CLOEXEC file descriptor used for both preflight and fexecve()
- *   on Linux (eliminating probe-to-exec TOCTOU).
+ * - Logical launch/target paths preserve symlinks (e.g. Homebrew or Nix
+ *   profile links) across execve() via argv[0], while canonical paths are
+ *   opened and pinned through platform/ for probe and handoff.
  * - Preflight probe bounds BOTH pipe draining (continuing to drain excess
  *   output without deadlocking) AND waitpid() under a single monotonic deadline.
  * - All inherited FDs (listen_fd, checkpoint_fd, PTY masters) are normalized
  *   to >= 3, checked for uniqueness/roles, and verified on restore.
+ * - Zero platform #ifdefs here: all OS-specific primitives live in
+ *   platform/.
  */
 
 #include <sys/types.h>
-#include <sys/ioctl.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
-#ifdef __linux__
-#include <sys/syscall.h>
-#include <linux/memfd.h>
-#endif
 
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
-#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,6 +33,7 @@
 #include <unistd.h>
 
 #include "tmux.h"
+#include "platform/platform.h"
 #include "pane-actor.h"
 #include "restart-exec.h"
 #include "restart-format.h"
@@ -47,6 +43,8 @@
 #define RESTART_EXEC_MAXARGV		32
 
 static char			*restart_default_path;
+static char			*restart_launch_progname;
+static int			 restart_launched_with_path;
 static uint64_t			 restart_server_flags;
 
 /* Captured & removed from libc environ at process startup before global_environ. */
@@ -56,10 +54,12 @@ static char			*restart_startup_handoff;
 /* Pinned target binary FD opened during preflight, moved into armed state. */
 static int			 restart_probed_bin_fd = -1;
 static char			*restart_probed_path;
+static char			*restart_probed_argv0;
 static struct stat		 restart_probed_sb;
 
 static int			 restart_armed;
 static char			*restart_armed_path;
+static char			*restart_armed_argv0;
 static int			 restart_armed_bin_fd = -1;
 static struct stat		 restart_armed_sb;
 static int			 restart_armed_ckpt_fd = -1;
@@ -67,45 +67,457 @@ static struct restart_fd_entry	*restart_armed_fds;
 static size_t			 restart_armed_fd_count;
 static uint32_t			 restart_armed_generation;
 
+static int
+restart_path_has_dot_components(const char *path)
+{
+	const char	*p = path;
+
+	while (*p != '\0') {
+		while (*p == '/')
+			p++;
+		if (*p == '\0')
+			break;
+		if (p[0] == '.' && (p[1] == '/' || p[1] == '\0'))
+			return (1);
+		if (p[0] == '.' && p[1] == '.' &&
+		    (p[2] == '/' || p[2] == '\0'))
+			return (1);
+		while (*p != '\0' && *p != '/')
+			p++;
+	}
+	return (0);
+}
+
+static char *
+restart_collapse_slashes(const char *path)
+{
+	char		*out;
+	size_t		 len, i, j = 0;
+	int		 prev_slash = 0;
+
+	len = strlen(path);
+	out = xmalloc(len + 1);
+	for (i = 0; i < len; i++) {
+		if (path[i] == '/') {
+			if (!prev_slash)
+				out[j++] = '/';
+			prev_slash = 1;
+		} else {
+			out[j++] = path[i];
+			prev_slash = 0;
+		}
+	}
+	out[j] = '\0';
+	return (out);
+}
+
+/*
+ * Normalize a path containing '/' into an absolute path while preserving
+ * symlinks (final symlink and, for already-absolute dot-free paths, ancestor
+ * symlinks such as Nix/Homebrew links).
+ */
+static char *
+restart_normalize_preserve_symlink(const char *path, const char *base_dir)
+{
+	char		 cwdbuf[PATH_MAX], resolved_dir[PATH_MAX];
+	char		*joined = NULL, *dir, *out;
+	const char	*slash, *base, *use_base;
+	size_t		 len;
+
+	if (path == NULL || *path == '\0')
+		return (NULL);
+
+	if (path[0] == '/')
+		joined = xstrdup(path);
+	else {
+		use_base = base_dir;
+		if (use_base == NULL || use_base[0] != '/') {
+			if (getcwd(cwdbuf, sizeof cwdbuf) == NULL)
+				return (NULL);
+			use_base = cwdbuf;
+		}
+		len = strlen(use_base);
+		while (len > 1 && use_base[len - 1] == '/')
+			len--;
+		if (len == 1 && use_base[0] == '/')
+			xasprintf(&joined, "/%s", path);
+		else
+			xasprintf(&joined, "%.*s/%s", (int)len, use_base, path);
+	}
+
+	len = strlen(joined);
+	/* Preserve trailing slash as-is (directory semantics). */
+	if (len > 1 && joined[len - 1] == '/') {
+		out = restart_collapse_slashes(joined);
+		free(joined);
+		return (out);
+	}
+
+	/*
+	 * If already absolute and free of "." / ".." components, simply
+	 * collapse redundant slashes so both final symlinks (Homebrew) and
+	 * versioned directory symlinks (Nix/Stow) stay intact.
+	 */
+	if (!restart_path_has_dot_components(joined)) {
+		out = restart_collapse_slashes(joined);
+		free(joined);
+		return (out);
+	}
+
+	slash = strrchr(joined, '/');
+	if (slash == NULL) {
+		free(joined);
+		return (NULL);
+	}
+	base = slash + 1;
+	if (*base == '\0' || strcmp(base, ".") == 0 ||
+	    strcmp(base, "..") == 0) {
+		if (realpath(joined, resolved_dir) != NULL) {
+			free(joined);
+			return (xstrdup(resolved_dir));
+		}
+		return (joined);
+	}
+
+	if (slash == joined)
+		dir = xstrdup("/");
+	else
+		dir = xstrndup(joined, (size_t)(slash - joined));
+
+	if (realpath(dir, resolved_dir) != NULL) {
+		if (strcmp(resolved_dir, "/") == 0)
+			xasprintf(&out, "/%s", base);
+		else
+			xasprintf(&out, "%s/%s", resolved_dir, base);
+		free(dir);
+		free(joined);
+		return (out);
+	}
+
+	free(dir);
+	return (joined);
+}
+
+static char *
+restart_find_in_path(const char *prog, const char *path_env, const char *cwd)
+{
+	char		*copy, *p, *dir, *raw, *cand;
+	struct stat	 sb;
+	size_t		 dlen;
+
+	if (prog == NULL || *prog == '\0' || strchr(prog, '/') != NULL)
+		return (NULL);
+	if (path_env == NULL || *path_env == '\0')
+		return (NULL);
+
+	copy = p = xstrdup(path_env);
+	while ((dir = strsep(&p, ":")) != NULL) {
+		if (*dir == '\0') {
+			if (cwd != NULL && cwd[0] == '/')
+				xasprintf(&raw, "%s/%s", cwd, prog);
+			else
+				xasprintf(&raw, "./%s", prog);
+		} else {
+			dlen = strlen(dir);
+			while (dlen > 1 && dir[dlen - 1] == '/')
+				dlen--;
+			if (dlen == 1 && dir[0] == '/')
+				xasprintf(&raw, "/%s", prog);
+			else
+				xasprintf(&raw, "%.*s/%s", (int)dlen, dir,
+				    prog);
+		}
+		cand = restart_normalize_preserve_symlink(raw, cwd);
+		free(raw);
+		if (cand == NULL)
+			continue;
+		if (stat(cand, &sb) == 0 && S_ISREG(sb.st_mode) &&
+		    access(cand, X_OK) == 0) {
+			free(copy);
+			return (cand);
+		}
+		free(cand);
+	}
+	free(copy);
+	return (NULL);
+}
+
+static char *
+restart_extract_progname(const char *s)
+{
+	const char	*slash, *name;
+
+	if (s == NULL || *s == '\0')
+		return (NULL);
+	slash = strrchr(s, '/');
+	name = (slash != NULL) ? slash + 1 : s;
+	if (*name == '-' && name[1] != '\0')
+		name++;
+	if (*name == '\0' || strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+		return (NULL);
+	return (xstrdup(name));
+}
+
 void
 restart_exec_set_binary_path(const char *argv0)
 {
-	char	 resolved[PATH_MAX];
-#ifdef __linux__
-	ssize_t	 n;
-	size_t	 len;
-	static const char deleted[] = " (deleted)";
-#endif
+	char		 cwdbuf[PATH_MAX], self_exe[PATH_MAX];
+	char		*cwd = NULL, *path_hit = NULL, *norm_self = NULL;
+	char		*norm_argv0 = NULL;
+	int		 have_self = 0;
 
 	free(restart_default_path);
 	restart_default_path = NULL;
+	free(restart_launch_progname);
+	restart_launch_progname = NULL;
+	restart_launched_with_path = 0;
 
-	if (argv0 != NULL && strchr(argv0, '/') != NULL &&
-	    realpath(argv0, resolved) != NULL) {
-		restart_default_path = xstrdup(resolved);
-		return;
+	if (getcwd(cwdbuf, sizeof cwdbuf) != NULL)
+		cwd = cwdbuf;
+	if (os_get_self_exe(self_exe, sizeof self_exe) == 0) {
+		have_self = 1;
+		norm_self = restart_normalize_preserve_symlink(self_exe, cwd);
+		if (norm_self == NULL)
+			norm_self = xstrdup(self_exe);
 	}
-#ifdef __linux__
-	n = readlink("/proc/self/exe", resolved, sizeof resolved - 1);
-	if (n > 0) {
-		resolved[n] = '\0';
-		len = strlen(resolved);
-		if (len > sizeof deleted - 1 &&
-		    strcmp(resolved + len - (sizeof deleted - 1),
-		    deleted) == 0)
-			resolved[len - (sizeof deleted - 1)] = '\0';
-		restart_default_path = xstrdup(resolved);
-		return;
-	}
-#endif
-	if (argv0 != NULL)
+
+	if (argv0 != NULL && *argv0 != '\0')
+		restart_launch_progname = restart_extract_progname(argv0);
+
+	if (argv0 != NULL && strchr(argv0, '/') != NULL) {
+		restart_launched_with_path = 1;
+		norm_argv0 = restart_normalize_preserve_symlink(argv0, cwd);
+		if (norm_argv0 != NULL && access(norm_argv0, F_OK) == 0) {
+			restart_default_path = norm_argv0;
+			free(norm_self);
+			return;
+		}
+		if (have_self) {
+			free(norm_argv0);
+			restart_default_path = norm_self;
+			return;
+		}
+		if (norm_argv0 != NULL) {
+			restart_default_path = norm_argv0;
+			return;
+		}
 		restart_default_path = xstrdup(argv0);
+		return;
+	}
+
+	/*
+	 * Bare invocation (e.g. "tmux"): prefer a PATH match that refers to
+	 * the same binary inode as our running image so symlinks (Homebrew,
+	 * /usr/local/bin/tmux) are preserved even on OSes where self-exe
+	 * already dereferenced them (Linux /proc/self/exe).
+	 */
+	if (restart_launch_progname != NULL)
+		path_hit = restart_find_in_path(restart_launch_progname,
+		    getenv("PATH"), cwd);
+
+	if (have_self) {
+		if (path_hit != NULL) {
+			struct stat	psb, ssb;
+
+			if (stat(path_hit, &psb) == 0 &&
+			    stat(norm_self, &ssb) == 0 &&
+			    psb.st_dev == ssb.st_dev &&
+			    psb.st_ino == ssb.st_ino) {
+				restart_default_path = path_hit;
+				free(norm_self);
+				return;
+			}
+			free(path_hit);
+		}
+		restart_default_path = norm_self;
+		return;
+	}
+
+	if (path_hit != NULL) {
+		restart_default_path = path_hit;
+		return;
+	}
+	if (restart_launch_progname != NULL) {
+		restart_default_path = restart_find_in_path(
+		    restart_launch_progname, _PATH_DEFPATH, cwd);
+	}
 }
 
 const char *
 restart_exec_default_binary_path(void)
 {
 	return (restart_default_path);
+}
+
+static const char *
+restart_get_env_value(struct environ *env, const char *name)
+{
+	struct environ_entry	*ee;
+
+	if (env == NULL)
+		return (NULL);
+	ee = environ_find(env, name);
+	if (ee == NULL || ee->value == NULL || *ee->value == '\0')
+		return (NULL);
+	return (ee->value);
+}
+
+static char *
+restart_search_cascading_path(struct client *initiator, const char *prog,
+    const char *client_cwd)
+{
+	const char	*paths[3];
+	char		*found;
+	size_t		 i, j;
+
+	paths[0] = (initiator != NULL) ?
+	    restart_get_env_value(initiator->environ, "PATH") : NULL;
+	paths[1] = restart_get_env_value(global_environ, "PATH");
+	paths[2] = getenv("PATH");
+
+	for (i = 0; i < nitems(paths); i++) {
+		if (paths[i] == NULL || *paths[i] == '\0')
+			continue;
+		for (j = 0; j < i; j++) {
+			if (paths[j] != NULL && strcmp(paths[i], paths[j]) == 0)
+				break;
+		}
+		if (j < i)
+			continue;
+		found = restart_find_in_path(prog, paths[i], client_cwd);
+		if (found != NULL)
+			return (found);
+	}
+	return (NULL);
+}
+
+int
+restart_exec_resolve_target(struct client *initiator, const char *target_arg,
+    char **out_target, char **out_argv0, char **cause)
+{
+	const char	*client_cwd, *home, *path_env;
+	char		*expanded = NULL, *resolved = NULL, *found = NULL;
+	const char	*prog;
+
+	*out_target = NULL;
+	*out_argv0 = NULL;
+	if (cause != NULL)
+		*cause = NULL;
+
+	client_cwd = server_client_get_cwd(initiator, NULL);
+
+	/* Explicit target argument supplied to `restart-server <target>`. */
+	if (target_arg != NULL && *target_arg != '\0') {
+		if (strncmp(target_arg, "~/", 2) == 0) {
+			home = find_home();
+			if (home != NULL)
+				xasprintf(&expanded, "%s%s", home,
+				    target_arg + 1);
+			else
+				expanded = xstrdup(target_arg);
+		} else {
+			expanded = xstrdup(target_arg);
+		}
+
+		if (strchr(expanded, '/') != NULL) {
+			resolved = restart_normalize_preserve_symlink(expanded,
+			    client_cwd);
+			free(expanded);
+			if (resolved == NULL) {
+				if (cause != NULL)
+					xasprintf(cause,
+					    "cannot resolve restart target %s",
+					    target_arg);
+				return (-1);
+			}
+			*out_target = resolved;
+			*out_argv0 = xstrdup(resolved);
+			return (0);
+		}
+
+		/* Explicit bare name (e.g. `restart-server tmux`): search PATH. */
+		path_env = (initiator != NULL) ?
+		    restart_get_env_value(initiator->environ, "PATH") : NULL;
+		if (path_env == NULL)
+			path_env = restart_get_env_value(global_environ,
+			    "PATH");
+		if (path_env == NULL)
+			path_env = getenv("PATH");
+		if (path_env == NULL || *path_env == '\0')
+			path_env = _PATH_DEFPATH;
+
+		found = restart_find_in_path(expanded, path_env, client_cwd);
+		if (found == NULL) {
+			if (cause != NULL)
+				xasprintf(cause,
+				    "cannot find restart target %s in PATH",
+				    expanded);
+			free(expanded);
+			return (-1);
+		}
+		*out_target = found;
+		prog = (expanded[0] == '-' && expanded[1] != '\0') ?
+		    expanded + 1 : expanded;
+		*out_argv0 = xstrdup(prog);
+		free(expanded);
+		return (0);
+	}
+
+	/*
+	 * No explicit target argument (`tmux restart-server`):
+	 * - Bare-command server launch: prefer client/global PATH lookup so a
+	 *   newer tmux earlier in PATH is picked up, falling back to startup
+	 *   path, while keeping bare argv[0] across exec.
+	 * - Explicit-path server launch: prefer the symlink-preserving startup
+	 *   path so isolated/test binaries stay pinned and Homebrew symlinks
+	 *   follow upgrades; fall back to PATH only if the startup path no
+	 *   longer exists.
+	 */
+	if (!restart_launched_with_path) {
+		if (restart_launch_progname != NULL) {
+			found = restart_search_cascading_path(initiator,
+			    restart_launch_progname, client_cwd);
+			if (found != NULL) {
+				*out_target = found;
+				*out_argv0 = xstrdup(restart_launch_progname);
+				return (0);
+			}
+		}
+		if (restart_default_path != NULL &&
+		    *restart_default_path != '\0') {
+			*out_target = xstrdup(restart_default_path);
+			*out_argv0 = xstrdup(restart_launch_progname != NULL ?
+			    restart_launch_progname : restart_default_path);
+			return (0);
+		}
+	} else {
+		if (restart_default_path != NULL &&
+		    *restart_default_path != '\0' &&
+		    access(restart_default_path, F_OK) == 0) {
+			*out_target = xstrdup(restart_default_path);
+			*out_argv0 = xstrdup(restart_default_path);
+			return (0);
+		}
+		if (restart_launch_progname != NULL) {
+			found = restart_search_cascading_path(initiator,
+			    restart_launch_progname, client_cwd);
+			if (found != NULL) {
+				*out_target = found;
+				*out_argv0 = xstrdup(found);
+				return (0);
+			}
+		}
+		if (restart_default_path != NULL &&
+		    *restart_default_path != '\0') {
+			*out_target = xstrdup(restart_default_path);
+			*out_argv0 = xstrdup(restart_default_path);
+			return (0);
+		}
+	}
+
+	if (cause != NULL)
+		xasprintf(cause, "no target binary path for restart");
+	return (-1);
 }
 
 void
@@ -228,27 +640,9 @@ restart_close_probed(void)
 	}
 	free(restart_probed_path);
 	restart_probed_path = NULL;
+	free(restart_probed_argv0);
+	restart_probed_argv0 = NULL;
 	memset(&restart_probed_sb, 0, sizeof restart_probed_sb);
-}
-
-static int
-restart_stat_unchanged(const struct stat *a, const struct stat *b)
-{
-	if (a->st_dev != b->st_dev || a->st_ino != b->st_ino ||
-	    a->st_size != b->st_size)
-		return (0);
-#if defined(__linux__) || defined(__OpenBSD__) || defined(__FreeBSD__) || \
-    defined(__NetBSD__)
-	if (a->st_mtim.tv_sec != b->st_mtim.tv_sec ||
-	    a->st_mtim.tv_nsec != b->st_mtim.tv_nsec ||
-	    a->st_ctim.tv_sec != b->st_ctim.tv_sec ||
-	    a->st_ctim.tv_nsec != b->st_ctim.tv_nsec)
-		return (0);
-#else
-	if (a->st_mtime != b->st_mtime || a->st_ctime != b->st_ctime)
-		return (0);
-#endif
-	return (1);
 }
 
 static int
@@ -256,8 +650,9 @@ restart_open_verified_binary(const char *target_path, int *out_fd,
     char **out_resolved, struct stat *out_sb, char **cause)
 {
 	char		 resolved[PATH_MAX];
+	char		*reason = NULL;
 	struct stat	 sb;
-	int		 fd, dupfd;
+	int		 fd;
 
 	*out_fd = -1;
 	if (out_resolved != NULL)
@@ -274,74 +669,13 @@ restart_open_verified_binary(const char *target_path, int *out_fd,
 		    target_path, strerror(errno));
 		return (-1);
 	}
-	/*
-	 * Open non-blocking so a FIFO without a writer can NEVER stall the
-	 * server main thread before fstat() rejects non-regular files.
-	 */
-	fd = open(resolved, O_RDONLY|O_NONBLOCK|O_CLOEXEC);
-	if (fd == -1) {
-		xasprintf(cause, "cannot open restart target %s: %s",
-		    resolved, strerror(errno));
-		return (-1);
-	}
-	if (fstat(fd, &sb) != 0) {
-		xasprintf(cause, "cannot stat restart target %s: %s",
-		    resolved, strerror(errno));
-		close(fd);
-		return (-1);
-	}
-	if (!S_ISREG(sb.st_mode)) {
-		xasprintf(cause, "restart target %s is not a regular file",
-		    resolved);
-		close(fd);
-		return (-1);
-	}
-#ifdef __linux__
-	{
-		unsigned char	magic[2];
-		ssize_t		nr;
-
-		/*
-		 * Linux fexecve() on an O_CLOEXEC FD fails with ENOENT for #!
-		 * scripts (fs/binfmt_script.c), whereas probe dup2(bin_fd, 3)
-		 * clears CLOEXEC. Reject scripts or unreadable targets upfront
-		 * so probe and handoff agree identically.
-		 */
-		nr = pread(fd, magic, sizeof magic, 0);
-		if (nr < (ssize_t)sizeof magic) {
-			xasprintf(cause,
-			    "cannot read restart target %s header: %s",
-			    resolved, nr < 0 ? strerror(errno) : "too short");
-			close(fd);
-			return (-1);
-		}
-		if (magic[0] == '#' && magic[1] == '!') {
-			xasprintf(cause,
-			    "restart target %s is a script; native executable "
-			    "required", resolved);
-			close(fd);
-			return (-1);
-		}
-	}
-#endif
-	if ((sb.st_mode & (S_IXUSR|S_IXGRP|S_IXOTH)) == 0 ||
-	    access(resolved, X_OK) != 0) {
-		xasprintf(cause, "restart target %s is not executable: %s",
-		    resolved, strerror(errno != 0 ? errno : EACCES));
-		close(fd);
-		return (-1);
-	}
 	/* Keep pinned binary FD >= 4 so probe can dup2(bin_fd, 3) + closefrom(4). */
-	if (fd < 4) {
-		dupfd = fcntl(fd, F_DUPFD_CLOEXEC, 4);
-		if (dupfd == -1) {
-			xasprintf(cause, "cannot dup restart target fd: %s",
-			    strerror(errno));
-			close(fd);
-			return (-1);
-		}
-		close(fd);
-		fd = dupfd;
+	fd = os_open_exec_binary(resolved, 4, &sb, &reason);
+	if (fd == -1) {
+		xasprintf(cause, "restart target %s",
+		    reason != NULL ? reason : "verification failed");
+		free(reason);
+		return (-1);
 	}
 	*out_fd = fd;
 	if (out_resolved != NULL)
@@ -360,8 +694,7 @@ restart_exec_detect_activation(uint64_t client_flags,
 	char				*tok_g;
 	const char			*errstr;
 	long long			 gen;
-	int				 lfd, sfd, sock_listen = 0;
-	socklen_t			 optlen = sizeof sock_listen;
+	int				 lfd, sfd;
 	struct stat			 sb;
 
 	*out = NULL;
@@ -415,10 +748,7 @@ restart_exec_detect_activation(uint64_t client_flags,
 		    lfd);
 		return (-1);
 	}
-	if (fcntl(lfd, F_GETFD) == -1 || fstat(lfd, &sb) != 0 ||
-	    !S_ISSOCK(sb.st_mode) ||
-	    getsockopt(lfd, SOL_SOCKET, SO_ACCEPTCONN, &sock_listen,
-	    &optlen) != 0 || !sock_listen) {
+	if (!os_is_listening_unix_socket(lfd)) {
 		free(act);
 		xasprintf(cause, "inherited listen descriptor %d is not a "
 		    "listening socket", lfd);
@@ -431,8 +761,7 @@ restart_exec_detect_activation(uint64_t client_flags,
 		    "seekable regular file", sfd);
 		return (-1);
 	}
-	if (fcntl(sfd, F_SETFD, FD_CLOEXEC) == -1 ||
-	    fcntl(lfd, F_SETFD, FD_CLOEXEC) == -1) {
+	if (os_set_cloexec(sfd) != 0 || os_set_cloexec(lfd) != 0) {
 		free(act);
 		xasprintf(cause, "cannot set CLOEXEC on inherited descriptors");
 		return (-1);
@@ -473,7 +802,7 @@ restart_exec_checkpoint_create(int *out_fd, char **cause)
 
 	*out_fd = -1;
 
-	/* Decision 3-A: 0600 unlinked temp file beside socket, memfd fallback. */
+	/* Decision 3-A: 0600 unlinked temp file beside socket, anon fallback. */
 	if (socket_path != NULL && *socket_path != '\0') {
 		xasprintf(&path, "%s.restart.XXXXXX", socket_path);
 		fd = mkstemp(path);
@@ -481,20 +810,20 @@ restart_exec_checkpoint_create(int *out_fd, char **cause)
 			if (fchmod(fd, 0600) != 0 ||
 			    unlink(path) != 0 ||
 			    fstat(fd, &sb) != 0 || sb.st_nlink != 0 ||
-			    fcntl(fd, F_SETFD, FD_CLOEXEC) == -1) {
+			    os_set_cloexec(fd) != 0) {
 				saved_errno = errno != 0 ? errno : EPERM;
 				unlink(path);
 				close(fd);
 				free(path);
-				goto try_memfd;
+				goto try_anon;
 			}
 			free(path);
 			if (fd < 3) {
-				dupfd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+				dupfd = os_dupfd_cloexec(fd, 3);
 				saved_errno = errno;
 				close(fd);
 				if (dupfd == -1)
-					goto try_memfd;
+					goto try_anon;
 				fd = dupfd;
 			}
 			*out_fd = fd;
@@ -504,13 +833,11 @@ restart_exec_checkpoint_create(int *out_fd, char **cause)
 		free(path);
 	}
 
-try_memfd:
-#if defined(__linux__) && defined(SYS_memfd_create)
-	fd = (int)syscall(SYS_memfd_create, "tmux-restart",
-	    (unsigned int)MFD_CLOEXEC);
+try_anon:
+	fd = os_create_anon_file("tmux-restart");
 	if (fd != -1) {
 		if (fd < 3) {
-			dupfd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+			dupfd = os_dupfd_cloexec(fd, 3);
 			saved_errno = errno;
 			close(fd);
 			if (dupfd == -1)
@@ -522,7 +849,6 @@ try_memfd:
 	}
 	saved_errno = errno;
 fail:
-#endif
 	xasprintf(cause, "cannot create restart checkpoint: %s",
 	    strerror(saved_errno));
 	return (-1);
@@ -587,32 +913,40 @@ restart_waitpid_bounded(pid_t pid, int *status, uint64_t deadline)
 }
 
 static int
-restart_exec_probe_target(const char *target_path, int checkpoint_fd,
-    char **cause)
+restart_normalize_pipe_fd(int *fdp)
 {
-	int				 outpipe[2] = { -1, -1 };
-	int				 errpipe[2] = { -1, -1 };
-	int				 bin_fd = -1;
-	struct stat			 bin_sb;
-	char				*resolved_path = NULL;
-	const char			*spawn_path;
-#ifdef __linux__
-	char				 fdpath[64];
-#endif
-	posix_spawn_file_actions_t	 actions;
-	posix_spawnattr_t		 attr;
-	sigset_t			 empty;
-	pid_t				 pid = -1;
-	char				*argv[5];
-	char				**envp = NULL;
-	char				 nonce[64], want_out[128];
-	char				 outbuf[256], errbuf[1024], discard[512];
-	size_t				 outlen = 0, errlen = 0;
-	uint64_t			 deadline, now;
-	int				 err, status = 0, rc = -1, wrc;
-	struct pollfd			 pfds[2];
-	ssize_t				 n;
-	int				 timeout, out_eof = 0, err_eof = 0;
+	int	dupfd;
+
+	if (*fdp >= 3)
+		return (0);
+	dupfd = os_dupfd_cloexec(*fdp, 3);
+	if (dupfd == -1)
+		return (-1);
+	close(*fdp);
+	*fdp = dupfd;
+	return (0);
+}
+
+static int
+restart_exec_probe_target(const char *target_path, const char *handoff_argv0,
+    int checkpoint_fd, char **cause)
+{
+	int			 outpipe[2] = { -1, -1 };
+	int			 errpipe[2] = { -1, -1 };
+	int			 bin_fd = -1;
+	struct stat		 bin_sb;
+	char			*resolved_path = NULL;
+	pid_t			 pid = -1;
+	char			*argv[5];
+	char			**envp = NULL;
+	char			 nonce[64], want_out[128];
+	char			 outbuf[256], errbuf[1024], discard[512];
+	size_t			 outlen = 0, errlen = 0;
+	uint64_t		 deadline, now;
+	int			 err, status = 0, rc = -1, wrc;
+	struct pollfd		 pfds[2];
+	ssize_t			 n;
+	int			 timeout, out_eof = 0, err_eof = 0;
 
 	restart_close_probed();
 
@@ -630,11 +964,13 @@ restart_exec_probe_target(const char *target_path, int checkpoint_fd,
 		    strerror(errno));
 		goto out_pipe;
 	}
-	if (fcntl(outpipe[0], F_SETFD, FD_CLOEXEC) == -1 ||
-	    fcntl(outpipe[1], F_SETFD, FD_CLOEXEC) == -1 ||
-	    fcntl(errpipe[0], F_SETFD, FD_CLOEXEC) == -1 ||
-	    fcntl(errpipe[1], F_SETFD, FD_CLOEXEC) == -1) {
-		xasprintf(cause, "cannot set CLOEXEC on preflight pipes: %s",
+	if (os_set_cloexec(outpipe[0]) != 0 ||
+	    os_set_cloexec(outpipe[1]) != 0 ||
+	    os_set_cloexec(errpipe[0]) != 0 ||
+	    os_set_cloexec(errpipe[1]) != 0 ||
+	    restart_normalize_pipe_fd(&outpipe[1]) != 0 ||
+	    restart_normalize_pipe_fd(&errpipe[1]) != 0) {
+		xasprintf(cause, "cannot configure preflight pipes: %s",
 		    strerror(errno));
 		goto out_pipe;
 	}
@@ -653,81 +989,9 @@ restart_exec_probe_target(const char *target_path, int checkpoint_fd,
 
 	envp = restart_build_probe_env(nonce);
 
-	if ((err = posix_spawn_file_actions_init(&actions)) != 0) {
-		xasprintf(cause, "preflight spawn init failed: %s",
-		    strerror(err));
-		goto out_pipe;
-	}
-	if ((err = posix_spawnattr_init(&attr)) != 0) {
-		posix_spawn_file_actions_destroy(&actions);
-		xasprintf(cause, "preflight spawnattr init failed: %s",
-		    strerror(err));
-		goto out_pipe;
-	}
+	err = os_spawn_pinned_binary(&pid, bin_fd, resolved_path, &bin_sb,
+	    checkpoint_fd, outpipe[1], errpipe[1], argv, envp);
 
-	sigemptyset(&empty);
-	posix_spawnattr_setsigmask(&attr, &empty);
-#if !defined(HAVE_POSIX_SPAWN_FILE_ACTIONS_ADDCLOSEFROM_NP) && \
-    defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
-	posix_spawnattr_setflags(&attr,
-	    POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_CLOEXEC_DEFAULT);
-#else
-	posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
-#endif
-
-	err = posix_spawn_file_actions_adddup2(&actions, checkpoint_fd,
-	    STDIN_FILENO);
-	if (err == 0)
-		err = posix_spawn_file_actions_adddup2(&actions, outpipe[1],
-		    STDOUT_FILENO);
-	if (err == 0)
-		err = posix_spawn_file_actions_adddup2(&actions, errpipe[1],
-		    STDERR_FILENO);
-#ifdef HAVE_POSIX_SPAWN_FILE_ACTIONS_ADDCLOSEFROM_NP
-	if (err == 0)
-		err = posix_spawn_file_actions_addclosefrom_np(&actions,
-		    STDERR_FILENO + 1);
-#endif
-	/*
-	 * Execute the exact pinned inode via /proc/self/fd/3 when available so
-	 * the probed image matches final fexecve(), while STILL closing all
-	 * other server FDs (>= 4) via addclosefrom_np(4).
-	 */
-	spawn_path = resolved_path;
-#ifdef __linux__
-	if (err == 0) {
-		xsnprintf(fdpath, sizeof fdpath, "/proc/self/fd/%d", bin_fd);
-		if (access(fdpath, X_OK) == 0) {
-			posix_spawn_file_actions_destroy(&actions);
-			err = posix_spawn_file_actions_init(&actions);
-			if (err == 0)
-				err = posix_spawn_file_actions_adddup2(&actions,
-				    checkpoint_fd, STDIN_FILENO);
-			if (err == 0)
-				err = posix_spawn_file_actions_adddup2(&actions,
-				    outpipe[1], STDOUT_FILENO);
-			if (err == 0)
-				err = posix_spawn_file_actions_adddup2(&actions,
-				    errpipe[1], STDERR_FILENO);
-			if (err == 0)
-				err = posix_spawn_file_actions_adddup2(&actions,
-				    bin_fd, 3);
-#ifdef HAVE_POSIX_SPAWN_FILE_ACTIONS_ADDCLOSEFROM_NP
-			if (err == 0)
-				err = posix_spawn_file_actions_addclosefrom_np(
-				    &actions, 4);
-#endif
-			xsnprintf(fdpath, sizeof fdpath, "/proc/self/fd/3");
-			spawn_path = fdpath;
-		}
-	}
-#endif
-	if (err == 0)
-		err = posix_spawn(&pid, spawn_path, &actions, &attr, argv,
-		    envp);
-
-	posix_spawn_file_actions_destroy(&actions);
-	posix_spawnattr_destroy(&attr);
 	close(outpipe[1]);
 	outpipe[1] = -1;
 	close(errpipe[1]);
@@ -833,11 +1097,18 @@ restart_exec_probe_target(const char *target_path, int checkpoint_fd,
 				    "cannot rewind checkpoint after probe: %s",
 				    strerror(errno));
 			} else {
-				/* Pin verified image FD & stat for arm()/fexecve(). */
+				/* Pin verified image FD, argv0 & stat for arm(). */
 				restart_probed_bin_fd = bin_fd;
 				bin_fd = -1;
 				restart_probed_path = resolved_path;
 				resolved_path = NULL;
+				if (handoff_argv0 != NULL &&
+				    *handoff_argv0 != '\0')
+					restart_probed_argv0 =
+					    xstrdup(handoff_argv0);
+				else
+					restart_probed_argv0 =
+					    xstrdup(restart_probed_path);
 				restart_probed_sb = bin_sb;
 				rc = 0;
 			}
@@ -892,6 +1163,8 @@ restart_exec_disarm(void)
 	restart_armed = 0;
 	free(restart_armed_path);
 	restart_armed_path = NULL;
+	free(restart_armed_argv0);
+	restart_armed_argv0 = NULL;
 	if (restart_armed_bin_fd != -1) {
 		close(restart_armed_bin_fd);
 		restart_armed_bin_fd = -1;
@@ -912,38 +1185,15 @@ restart_exec_disarm(void)
 }
 
 static int
-restart_is_pty_master(int fd)
-{
-	struct stat	sb;
-#ifdef TIOCGPTN
-	unsigned int	ptn = 0;
-#endif
-
-	if (fcntl(fd, F_GETFD) == -1 || fstat(fd, &sb) != 0 ||
-	    !S_ISCHR(sb.st_mode) || !isatty(fd))
-		return (0);
-#ifdef TIOCGPTN
-	/*
-	 * On Linux, TIOCGPTN succeeds only on PTY master (/dev/ptmx) FDs and
-	 * returns ENOTTY/EINVAL on PTY slaves (/dev/pts/N) or other TTYs.
-	 */
-	if (ioctl(fd, TIOCGPTN, &ptn) != 0)
-		return (0);
-#endif
-	return (1);
-}
-
-static int
 restart_exec_arm(int listen_fd, int checkpoint_fd,
     const struct restart_fd_entry *fds, size_t count, uint32_t generation,
     char **cause)
 {
 	int		 dupfd = -1, bin_fd = -1, use_lfd = listen_fd;
-	int		 ldup = 0, sock_listen = 0;
+	int		 ldup = 0;
 	int		*fd_sorted = NULL;
-	char		*rpath = NULL;
-	struct stat	 bin_sb, sb;
-	socklen_t	 optlen = sizeof sock_listen;
+	char		*rpath = NULL, *rargv0 = NULL;
+	struct stat	 bin_sb;
 	size_t		 i;
 
 	/* Consume pinned binary FD & stat from probe_target before disarming. */
@@ -951,6 +1201,8 @@ restart_exec_arm(int listen_fd, int checkpoint_fd,
 	restart_probed_bin_fd = -1;
 	rpath = restart_probed_path;
 	restart_probed_path = NULL;
+	rargv0 = restart_probed_argv0;
+	restart_probed_argv0 = NULL;
 	bin_sb = restart_probed_sb;
 	memset(&restart_probed_sb, 0, sizeof restart_probed_sb);
 
@@ -963,16 +1215,13 @@ restart_exec_arm(int listen_fd, int checkpoint_fd,
 	}
 
 	/* Verify and normalize listening socket >= 3 BEFORE commit! */
-	if (listen_fd < 0 || fcntl(listen_fd, F_GETFD) == -1 ||
-	    fstat(listen_fd, &sb) != 0 || !S_ISSOCK(sb.st_mode) ||
-	    getsockopt(listen_fd, SOL_SOCKET, SO_ACCEPTCONN, &sock_listen,
-	    &optlen) != 0 || !sock_listen) {
+	if (!os_is_listening_unix_socket(listen_fd)) {
 		xasprintf(cause, "server listen fd %d is not a listening socket",
 		    listen_fd);
 		goto fail;
 	}
 	if (use_lfd < 3) {
-		use_lfd = fcntl(listen_fd, F_DUPFD_CLOEXEC, 3);
+		use_lfd = os_dupfd_cloexec(listen_fd, 3);
 		if (use_lfd == -1) {
 			xasprintf(cause, "cannot normalize listen fd >= 3: %s",
 			    strerror(errno));
@@ -982,7 +1231,7 @@ restart_exec_arm(int listen_fd, int checkpoint_fd,
 	}
 
 	/* Normalize checkpoint FD strictly >= 3 with CLOEXEC. */
-	dupfd = fcntl(checkpoint_fd, F_DUPFD_CLOEXEC, 3);
+	dupfd = os_dupfd_cloexec(checkpoint_fd, 3);
 	if (dupfd == -1) {
 		xasprintf(cause, "cannot dup checkpoint fd >= 3: %s",
 		    strerror(errno));
@@ -996,13 +1245,13 @@ restart_exec_arm(int listen_fd, int checkpoint_fd,
 
 	/*
 	 * Verify every PTY FD is >= 3, distinct from listen/checkpoint/peers
-	 * (in O(N log N)), open, and a real TTY character device BEFORE commit.
+	 * (in O(N log N)), open, and a real PTY master BEFORE commit.
 	 */
 	if (count != 0)
 		fd_sorted = xcalloc(count, sizeof *fd_sorted);
 	for (i = 0; i < count; i++) {
 		if (fds[i].fd < 3 || fds[i].fd == dupfd ||
-		    fds[i].fd == use_lfd || !restart_is_pty_master(fds[i].fd)) {
+		    fds[i].fd == use_lfd || !os_is_pty_master(fds[i].fd)) {
 			xasprintf(cause, "invalid pane PTY master fd %d for "
 			    "term %%%u", fds[i].fd, fds[i].term_id);
 			goto fail;
@@ -1022,6 +1271,7 @@ restart_exec_arm(int listen_fd, int checkpoint_fd,
 	free(fd_sorted);
 
 	restart_armed_path = rpath;
+	restart_armed_argv0 = rargv0;
 	restart_armed_bin_fd = bin_fd;
 	restart_armed_sb = bin_sb;
 	restart_armed_ckpt_fd = dupfd;
@@ -1045,7 +1295,14 @@ fail:
 	if (bin_fd != -1)
 		close(bin_fd);
 	free(rpath);
+	free(rargv0);
 	return (-1);
+}
+
+static const char *
+restart_exec_armed_target_path(void)
+{
+	return (restart_armed_path);
 }
 
 static int
@@ -1072,7 +1329,6 @@ restart_exec_handoff(char **cause)
 	int		*saved_flags = NULL;
 	int		 listen_saved = 0, use_lfd;
 	int		 i, argc = 0, loglvl, saved_errno = 0;
-	struct stat	 cur_sb;
 	size_t		 k, cleared = 0;
 
 	if (!restart_armed || restart_armed_path == NULL) {
@@ -1129,7 +1385,13 @@ restart_exec_handoff(char **cause)
 	}
 	free(handoff);
 
-	argv0 = xstrdup(restart_armed_path);
+	/*
+	 * Pass the logical symlink-preserving or bare argv[0] to the new
+	 * server so subsequent no-arg restarts continue following symlinks or
+	 * PATH, while os_exec_pinned() executes the verified canonical image.
+	 */
+	argv0 = xstrdup(restart_armed_argv0 != NULL ? restart_armed_argv0 :
+	    restart_armed_path);
 	argv[argc++] = argv0;
 	if (restart_server_flags & CLIENT_NOFORK)
 		argv[argc++] = (char *)"-D";
@@ -1144,38 +1406,18 @@ restart_exec_handoff(char **cause)
 		argv[argc++] = (char *)"-v";
 	argv[argc] = NULL;
 
-	log_debug("%s: fexecve/execv %s (listen=%d ckpt=%d fds=%zu gen=%u)",
-	    __func__, restart_armed_path, use_lfd, restart_armed_ckpt_fd,
-	    restart_armed_fd_count, restart_armed_generation);
-
-	/*
-	 * Re-verify right before fexecve() that the pinned target binary was
-	 * not modified in place between preflight probe and final exec. Doing
-	 * this immediately before exec shrinks the TOCTOU window and routes
-	 * mismatch through the full fail_partial FD/env restoration path.
-	 */
-	if (restart_armed_bin_fd < 0) {
-		saved_errno = EBADF;
-		goto fail_exec_env;
-	}
-	if (fstat(restart_armed_bin_fd, &cur_sb) != 0 ||
-	    !restart_stat_unchanged(&cur_sb, &restart_armed_sb)) {
-		saved_errno = ETXTBSY;
-		goto fail_exec_env;
-	}
+	log_debug("%s: exec %s (argv0=%s listen=%d ckpt=%d fds=%zu gen=%u)",
+	    __func__, restart_armed_path, argv0, use_lfd,
+	    restart_armed_ckpt_fd, restart_armed_fd_count,
+	    restart_armed_generation);
 
 	log_close();
-#ifdef __linux__
-	fexecve(restart_armed_bin_fd, argv, environ);
+	os_exec_pinned(restart_armed_bin_fd, restart_armed_path,
+	    &restart_armed_sb, argv, environ);
 	saved_errno = errno;
-#else
-	execv(restart_armed_path, argv);
-	saved_errno = errno;
-#endif
 
 	/* exec failed: restore old server cleanly! */
 	log_open("server");
-fail_exec_env:
 	log_debug("%s: exec %s failed: %s", __func__, restart_armed_path,
 	    strerror(saved_errno));
 
@@ -1195,8 +1437,9 @@ fail_partial:
 	}
 fail_cloexec:
 	free(saved_flags);
-	xasprintf(cause, "exec %s failed: %s", argv0 != NULL ? argv0 :
-	    (restart_armed_path != NULL ? restart_armed_path : ""),
+	xasprintf(cause, "exec %s failed: %s",
+	    restart_armed_path != NULL ? restart_armed_path :
+	    (argv0 != NULL ? argv0 : ""),
 	    strerror(saved_errno));
 	free(argv0);
 	restart_exec_disarm();
@@ -1218,8 +1461,8 @@ restart_exec_claim_fd(struct restart_activation *act, uint32_t term_id,
 			fd = act->fds[i].fd;
 			if (fd < 3 || fd == act->listen_fd ||
 			    fd == act->state_fd ||
-			    !restart_is_pty_master(fd) ||
-			    fcntl(fd, F_SETFD, FD_CLOEXEC) == -1)
+			    !os_is_pty_master(fd) ||
+			    os_set_cloexec(fd) != 0)
 				return (-1);
 			act->fds[i].claimed = 1;
 			*out_fd = fd;
@@ -1254,6 +1497,7 @@ static const struct restart_transport_ops restart_exec_ops = {
 	.checkpoint_create = restart_exec_checkpoint_create,
 	.probe_target = restart_exec_probe_target,
 	.arm = restart_exec_arm,
+	.armed_target_path = restart_exec_armed_target_path,
 	.disarm = restart_exec_disarm,
 	.exec_handoff = restart_exec_handoff,
 	.claim_fd = restart_exec_claim_fd,

@@ -456,10 +456,10 @@ main(int argc, char **argv)
 	setlocale(LC_TIME, "");
 	tzset();
 
-	restart_exec_set_binary_path(argv[0]);
 	restart_exec_consume_startup_env(argc, argv);
 	if (restart_exec_checking())
 		exit(restart_exec_check_mode());
+	restart_exec_set_binary_path(argv[0]);
 
 	if (**argv == '-')
 		flags = CLIENT_LOGIN;

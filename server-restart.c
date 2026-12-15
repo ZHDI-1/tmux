@@ -309,7 +309,9 @@ server_restart_start(struct client *initiator, const char *target_arg,
 {
 	const struct restart_transport_ops	*tr = restart_exec_get_ops();
 	const struct pane_runtime_ops		*rt = pane_runtime_get_ops();
-	const char				*target;
+	const char				*armed_path;
+	char					*target = NULL;
+	char					*handoff_argv0 = NULL;
 	struct client				*c, *c1;
 	struct window				*w;
 	struct window_pane			*wp;
@@ -324,11 +326,15 @@ server_restart_start(struct client *initiator, const char *target_arg,
 	*cause = NULL;
 	t0 = get_timer();
 
-	target = (target_arg != NULL && *target_arg != '\0') ?
-	    target_arg : restart_exec_default_binary_path();
-
-	if (restart_preflight_policy(target, flags, cause) != 0)
+	if (restart_exec_resolve_target(initiator, target_arg, &target,
+	    &handoff_argv0, cause) != 0)
 		return (-1);
+
+	if (restart_preflight_policy(target, flags, cause) != 0) {
+		free(target);
+		free(handoff_argv0);
+		return (-1);
+	}
 
 	/* Pause accepting new clients and defer SIGCHLD before quiescing. */
 	restart_state.phase = RESTART_PHASE_QUIESCING;
@@ -363,7 +369,7 @@ server_restart_start(struct client *initiator, const char *target_arg,
 	t2 = get_timer();
 
 	/* Fail-Closed Preflight: let the target binary validate the checkpoint! */
-	if (tr->probe_target(target, ckpt_fd, cause) != 0)
+	if (tr->probe_target(target, handoff_argv0, ckpt_fd, cause) != 0)
 		goto rollback;
 	t3 = get_timer();
 	log_debug("%s: quiesce=%llums encode=%llums probe=%llums", __func__,
@@ -382,14 +388,13 @@ server_restart_start(struct client *initiator, const char *target_arg,
 
 	/* Point of commit: prepare client drain & transient cleanup. */
 	free(restart_state.target_path);
-	{
-		char	resolved_t[PATH_MAX];
-
-		if (realpath(target, resolved_t) != NULL)
-			restart_state.target_path = xstrdup(resolved_t);
-		else
-			restart_state.target_path = xstrdup(target);
-	}
+	armed_path = tr->armed_target_path();
+	restart_state.target_path = xstrdup(armed_path != NULL ? armed_path :
+	    target);
+	free(target);
+	target = NULL;
+	free(handoff_argv0);
+	handoff_argv0 = NULL;
 	restart_state.phase = RESTART_PHASE_COMMITTED;
 
 	if (flags & RESTART_START_FORCE) {
@@ -466,6 +471,8 @@ rollback:
 	rt->resume_all(restart_state.rt_ctx);
 	restart_state.rt_ctx = NULL;
 rollback_pre_ckpt:
+	free(target);
+	free(handoff_argv0);
 	restart_state.phase = RESTART_PHASE_NORMAL;
 	restart_unblock_sigchld();
 	if (restart_state.sigchld_pending) {

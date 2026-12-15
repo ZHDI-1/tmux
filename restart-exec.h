@@ -12,6 +12,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct client;
+
 #define RESTART_ENV_CHECK	"TMUX_RESTART_CHECK"
 #define RESTART_ENV_HANDOFF	"TMUX_RESTART_HANDOFF"
 
@@ -44,9 +46,10 @@ struct restart_transport_ops {
 	    char **);
 	int (*check_target)(const char *, char **);
 	int (*checkpoint_create)(int *, char **);
-	int (*probe_target)(const char *, int, char **);
+	int (*probe_target)(const char *, const char *, int, char **);
 	int (*arm)(int, int, const struct restart_fd_entry *, size_t, uint32_t,
 	    char **);
+	const char *(*armed_target_path)(void);
 	void (*disarm)(void);
 	int (*exec_handoff)(char **);
 	int (*claim_fd)(struct restart_activation *, uint32_t, pid_t, int *);
@@ -57,6 +60,8 @@ const struct restart_transport_ops *restart_exec_get_ops(void);
 
 void		 restart_exec_set_binary_path(const char *);
 const char	*restart_exec_default_binary_path(void);
+int		 restart_exec_resolve_target(struct client *, const char *,
+		     char **, char **, char **);
 void		 restart_exec_set_server_flags(uint64_t);
 void		 restart_exec_consume_startup_env(int, char **);
 int		 restart_exec_checking(void);
