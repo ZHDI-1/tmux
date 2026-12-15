@@ -34,6 +34,7 @@
 #include <unistd.h>
 
 #include "tmux.h"
+#include "platform/platform.h"
 #include "restart-exec.h"
 
 #define CLIENT_ENV_REATTACH_MS	"TMUX_RESTART_REATTACH_MS"
@@ -237,15 +238,13 @@ client_parse_restart_expect(const char *s, uint64_t *out_inst,
 		return (-1);
 
 	if (*q == '\0') {
-#if defined(HAVE_GETPEEREID) || defined(HAVE_SO_PEERCRED) || defined(HAVE_GETPEERUCRED)
-		return (-1);
-#else
+		if (os_has_peer_cred())
+			return (-1);
 		*out_inst = (uint64_t)inst;
 		*out_gen = (uint32_t)gen;
 		*out_have_uid = 0;
 		*out_uid = (uid_t)-1;
 		return (0);
-#endif
 	}
 	if (*q != ':')
 		return (-1);
@@ -604,8 +603,7 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 		return (1);
 	}
 	client_peer = proc_add_peer(client_proc, fd, client_dispatch, NULL);
-#if defined(HAVE_GETPEEREID) || defined(HAVE_SO_PEERCRED) || defined(HAVE_GETPEERUCRED)
-	if (client_expect_set) {
+	if (os_has_peer_cred() && client_expect_set) {
 		uid_t	puid = proc_get_peer_uid(client_peer);
 
 		if (!client_expect_have_uid || puid == (uid_t)-1 ||
@@ -617,7 +615,6 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 			return (1);
 		}
 	}
-#endif
 
 	/* Save these before pledge(). */
 	if ((cwd = find_cwd()) == NULL && (cwd = find_home()) == NULL)
@@ -747,8 +744,7 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 		}
 		client_peer = proc_add_peer(client_proc, fd, client_dispatch,
 		    NULL);
-#if defined(HAVE_GETPEEREID) || defined(HAVE_SO_PEERCRED) || defined(HAVE_GETPEERUCRED)
-		if (client_expect_set) {
+		if (os_has_peer_cred() && client_expect_set) {
 			uid_t	puid = proc_get_peer_uid(client_peer);
 
 			if (!client_expect_have_uid || puid == (uid_t)-1 ||
@@ -763,7 +759,6 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 				break;
 			}
 		}
-#endif
 
 		caps = NULL;
 		ncaps = 0;
@@ -920,41 +915,32 @@ client_send_identify(const char *ttynam, const char *termname, char **caps,
 
 /*
  * Open and validate a target binary FD before self-upgrade exec:
- * require an absolute path, non-blocking O_RDONLY|O_CLOEXEC open, regular
- * file on fstat(fd), not group/world-writable, not setuid/setgid, owned by
- * our effective UID or root (0), and executable by us. Returning the pinned
- * FD eliminates path re-resolution TOCTOU between stat() and fexecve().
+ * require an absolute path, canonicalize with realpath(), verify via
+ * os_open_exec_binary() (non-blocking open, regular native executable),
+ * and enforce client trust checks (not group/world-writable, not setuid/setgid,
+ * owned by our effective UID or root, executable by us).
  */
 static int
-client_open_trusted_target(const char *path)
+client_open_trusted_target(const char *path, char **out_resolved,
+    struct stat *out_sb)
 {
+	char		resolved[PATH_MAX];
 	struct stat	sb;
 	uid_t		euid = geteuid();
 	int		fd;
 
+	if (out_resolved != NULL)
+		*out_resolved = NULL;
+	if (out_sb != NULL)
+		memset(out_sb, 0, sizeof *out_sb);
+
 	if (path == NULL || path[0] != '/')
 		return (-1);
-	fd = open(path, O_RDONLY|O_NONBLOCK|O_CLOEXEC);
+	if (realpath(path, resolved) == NULL)
+		return (-1);
+	fd = os_open_exec_binary(resolved, 0, &sb, NULL);
 	if (fd == -1)
 		return (-1);
-	if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
-		close(fd);
-		return (-1);
-	}
-#ifdef __linux__
-	{
-		unsigned char	magic[2];
-		ssize_t		nr;
-
-		/* Reject shebang scripts or unreadable targets before fexecve(). */
-		nr = pread(fd, magic, sizeof magic, 0);
-		if (nr < (ssize_t)sizeof magic ||
-		    (magic[0] == '#' && magic[1] == '!')) {
-			close(fd);
-			return (-1);
-		}
-	}
-#endif
 	if ((sb.st_mode & (S_IWGRP|S_IWOTH|S_ISUID|S_ISGID)) != 0) {
 		close(fd);
 		return (-1);
@@ -969,11 +955,15 @@ client_open_trusted_target(const char *path)
 			return (-1);
 		}
 	} else {
-		if (!(sb.st_mode & S_IXOTH) && access(path, X_OK) != 0) {
+		if (!(sb.st_mode & S_IXOTH) && access(resolved, X_OK) != 0) {
 			close(fd);
 			return (-1);
 		}
 	}
+	if (out_resolved != NULL)
+		*out_resolved = xstrdup(resolved);
+	if (out_sb != NULL)
+		*out_sb = sb;
 	return (fd);
 }
 
@@ -993,24 +983,28 @@ client_socket_same_uid(void)
 	return (sb.st_uid == geteuid());
 }
 
-/* Attempt to fexecve()/execv() into the replacement client binary. */
+/* Attempt to exec into the verified replacement client binary. */
 static void
 client_try_exec_reattach(void)
 {
 	extern char	**environ;
 	const char	*target = NULL;
+	char		*resolved_target = NULL;
+	struct stat	 target_sb;
 	char		*argv[20];
 	char		 sidbuf[32], msbuf[32], idbuf[64];
 	int		 argc = 0, target_fd = -1;
 
 	if (client_restart_peer_same_uid && client_socket_same_uid()) {
-		target_fd = client_open_trusted_target(client_restart_target);
+		target_fd = client_open_trusted_target(client_restart_target,
+		    &resolved_target, &target_sb);
 		if (target_fd != -1)
 			target = client_restart_target;
 	}
 	if (target_fd == -1) {
 		target = restart_exec_default_binary_path();
-		target_fd = client_open_trusted_target(target);
+		target_fd = client_open_trusted_target(target, &resolved_target,
+		    &target_sb);
 		if (target_fd == -1)
 			return;
 	}
@@ -1020,20 +1014,21 @@ client_try_exec_reattach(void)
 	    client_restart_timeout_ms != 0 ? client_restart_timeout_ms : 10000);
 	if (setenv(CLIENT_ENV_REATTACH_MS, msbuf, 1) != 0) {
 		close(target_fd);
+		free(resolved_target);
 		return;
 	}
 	if (client_restart_instance == 0) {
 		unsetenv(CLIENT_ENV_REATTACH_MS);
 		close(target_fd);
+		free(resolved_target);
 		return;
 	}
-#if defined(HAVE_GETPEEREID) || defined(HAVE_SO_PEERCRED) || defined(HAVE_GETPEERUCRED)
-	if (!client_restart_have_peer_uid) {
+	if (os_has_peer_cred() && !client_restart_have_peer_uid) {
 		unsetenv(CLIENT_ENV_REATTACH_MS);
 		close(target_fd);
+		free(resolved_target);
 		return;
 	}
-#endif
 	if (client_restart_have_peer_uid) {
 		xsnprintf(idbuf, sizeof idbuf, "%llx:%u:%lu",
 		    (unsigned long long)client_restart_instance,
@@ -1048,6 +1043,7 @@ client_try_exec_reattach(void)
 		unsetenv(CLIENT_ENV_REATTACH_MS);
 		unsetenv(CLIENT_ENV_REATTACH_ID);
 		close(target_fd);
+		free(resolved_target);
 		return;
 	}
 
@@ -1076,10 +1072,10 @@ client_try_exec_reattach(void)
 
 	/*
 	 * Note: only close extra fds and reset signals right before exec;
-	 * if fexecve/execv somehow fails we close target_fd and fall back.
+	 * if os_exec_pinned() fails we close target_fd and fall back.
 	 */
-	log_debug("%s: fexecve %s attach-session -t %s", __func__, target,
-	    sidbuf);
+	log_debug("%s: exec %s attach-session -t %s", __func__,
+	    resolved_target, sidbuf);
 	if (client_peer != NULL) {
 		proc_remove_peer(client_peer);
 		client_peer = NULL;
@@ -1089,14 +1085,10 @@ client_try_exec_reattach(void)
 	setblocking(STDOUT_FILENO, 1);
 	setblocking(STDERR_FILENO, 1);
 	log_close();
-#ifdef __linux__
-	/*
-	 * Execute the exact fstat-verified FD via fexecve(); never fall back
-	 * to path re-resolution execv() on failure (fall back in-process).
-	 */
-	fexecve(target_fd, argv, environ);
-#endif
+	os_exec_pinned(target_fd, resolved_target, &target_sb, argv,
+	    environ);
 	close(target_fd);
+	free(resolved_target);
 	unsetenv(CLIENT_ENV_REATTACH_MS);
 	unsetenv(CLIENT_ENV_REATTACH_ID);
 	log_open("client");
@@ -1470,28 +1462,29 @@ client_dispatch_attached(struct imsg *imsg)
 		client_restart_instance = mr.instance_id;
 		client_restart_flags = mr.reattach_flags;
 		client_restart_timeout_ms = mr.timeout_ms;
-#if defined(HAVE_GETPEEREID) || defined(HAVE_SO_PEERCRED) || defined(HAVE_GETPEERUCRED)
-		if (client_peer == NULL) {
-			client_abort_reattach(
-			    "cannot verify server peer UID during restart");
-			break;
-		} else {
-			uid_t	puid = proc_get_peer_uid(client_peer);
-
-			if (puid == (uid_t)-1) {
+		if (os_has_peer_cred()) {
+			if (client_peer == NULL) {
 				client_abort_reattach(
-				    "cannot verify server peer UID during "
-				    "restart");
+				    "cannot verify server peer UID during restart");
 				break;
+			} else {
+				uid_t	puid = proc_get_peer_uid(client_peer);
+
+				if (puid == (uid_t)-1) {
+					client_abort_reattach(
+					    "cannot verify server peer UID "
+					    "during restart");
+					break;
+				}
+				client_restart_have_peer_uid = 1;
+				client_restart_peer_uid = puid;
+				client_restart_peer_same_uid =
+				    (puid == geteuid());
 			}
-			client_restart_have_peer_uid = 1;
-			client_restart_peer_uid = puid;
-			client_restart_peer_same_uid = (puid == geteuid());
+		} else {
+			client_restart_have_peer_uid = 0;
+			client_restart_peer_same_uid = 0;
 		}
-#else
-		client_restart_have_peer_uid = 0;
-		client_restart_peer_same_uid = 0;
-#endif
 		free(client_restart_sname);
 		client_restart_sname = xstrdup(sname);
 		free(client_restart_target);

@@ -30,9 +30,9 @@
 #include <unistd.h>
 
 #include "tmux.h"
-#include "io256-platform.h"
+#include "platform/platform.h"
 #include "pane-actor.h"
-#include "pane-poller.h"
+#include "platform/poller.h"
 #include "pane-runtime.h"
 #ifdef ENABLE_IMAGES
 #include "tmux-image.h"
@@ -340,7 +340,7 @@ struct pane_actor_pool {
 	u_int			 rr_assign;    /* Main only */
 
 	/* Poller dispatcher thread (epoll / kqueue / poll). */
-	struct pane_poller	 poller;
+	struct os_poller	 poller;
 	pthread_t		 epoll_thread;
 	pthread_mutex_t		 epoll_cmd_mutex;
 	pthread_cond_t		 epoll_cmd_cond;
@@ -374,7 +374,7 @@ struct pane_actor_pool {
 	u_int			 reflow_pending; /* atomic */
 
 	/* Main notification channel (1 shared notify fd + 3 QoS drain buckets). */
-	struct pane_notify	 main_notify;
+	struct os_notify	 main_notify;
 	struct event		 main_event;
 	int			 main_event_added;
 	pthread_mutex_t		 main_ready_mutex;
@@ -442,7 +442,7 @@ pane_actor_spawn_thread(pthread_t *tid, void *(*fn)(void *), void *arg)
 static void
 pane_actor_wake_epoll(void)
 {
-	pane_poller_wake(&pool.poller);
+	os_poller_wake(&pool.poller);
 }
 
 static void
@@ -474,7 +474,7 @@ pane_actor_rearm_epoll(struct pane_actor *actor)
 	    __atomic_load_n(&actor->live_resize_pending, __ATOMIC_ACQUIRE) ||
 	    __atomic_load_n(&actor->pty_resize_waiting, __ATOMIC_ACQUIRE))
 		return;
-	(void)pane_poller_rearm_oneshot(&pool.poller, actor->pty_fd, actor);
+	(void)os_poller_rearm_oneshot(&pool.poller, actor->pty_fd, actor);
 }
 
 /*
@@ -741,7 +741,7 @@ pane_actor_notify_main(struct pane_actor *actor)
 
 	if (__atomic_exchange_n(&pool.main_notified_efd, 1,
 	    __ATOMIC_ACQ_REL) == 0)
-		pane_notify_poke(&pool.main_notify);
+		os_notify_poke(&pool.main_notify);
 }
 
 /* Free a viewport-only render frame (callable from either Main or Worker). */
@@ -2388,7 +2388,7 @@ pane_actor_run_capture_job(struct pane_capture_job *job)
 
 	if (__atomic_exchange_n(&pool.main_notified_efd, 1,
 	    __ATOMIC_ACQ_REL) == 0)
-		pane_notify_poke(&pool.main_notify);
+		os_notify_poke(&pool.main_notify);
 }
 
 /* Pop one high-priority visible actor (P1 before P2). */
@@ -2481,7 +2481,7 @@ pane_vis_worker_main(void *arg)
 	pane_worker_thread = 1;
 	pane_worker_is_vis = 1;
 	snprintf(name, sizeof name, "tmux-v%u", vw->id);
-	io256_set_thread_name(name);
+	os_set_thread_name(name);
 
 	for (;;) {
 		actor = pane_pool_pop_visible(1);
@@ -2594,7 +2594,7 @@ pane_bg_worker_main(void *arg)
 
 	pane_worker_thread = 1;
 	snprintf(name, sizeof name, "tmux-b%u", bw->id);
-	io256_set_thread_name(name);
+	os_set_thread_name(name);
 
 	{
 	u_int p3_streak = 0, vis_streak = 0;
@@ -3062,7 +3062,7 @@ pane_epoll_process_cmds(void)
 		pthread_mutex_unlock(&pool.epoll_cmd_mutex);
 
 		if (cmd->type == EPOLL_CMD_ADD) {
-			if (pane_poller_add_disabled(&pool.poller,
+			if (os_poller_add_disabled(&pool.poller,
 			    cmd->actor->pty_fd, cmd->actor) == 0) {
 				cmd->actor->bp_deferred = 0;
 				cmd->actor->epoll_next = pool.epoll_actors;
@@ -3074,7 +3074,7 @@ pane_epoll_process_cmds(void)
 				cmd->ret = -1;
 			}
 		} else if (cmd->type == EPOLL_CMD_DEL) {
-			pane_poller_del(&pool.poller, cmd->actor->pty_fd);
+			os_poller_del(&pool.poller, cmd->actor->pty_fd);
 			cmd->actor->bp_deferred = 0;
 			for (link = &pool.epoll_actors; *link != NULL;
 			    link = &(*link)->epoll_next) {
@@ -3102,7 +3102,7 @@ pane_epoll_thread_main(__unused void *arg)
 	int			 n, i, timeout_ms, have_bp = 0;
 
 	pane_worker_thread = 1;
-	io256_set_thread_name(pane_poller_thread_name());
+	os_set_thread_name(os_poller_thread_name());
 
 	for (;;) {
 		pane_epoll_process_cmds();
@@ -3132,7 +3132,7 @@ pane_epoll_thread_main(__unused void *arg)
 			timeout_ms = 100;
 		else
 			timeout_ms = -1;
-		n = pane_poller_wait(&pool.poller, ready, nitems(ready),
+		n = os_poller_wait(&pool.poller, ready, nitems(ready),
 		    timeout_ms);
 		if (n < 0) {
 			__atomic_store_n(&pool.poller_errno, errno,
@@ -3209,7 +3209,7 @@ pane_epoll_thread_main(__unused void *arg)
 
 	if (__atomic_load_n(&pool.epoll_failed, __ATOMIC_ACQUIRE) &&
 	    !__atomic_load_n(&pool.stopping, __ATOMIC_ACQUIRE))
-		pane_notify_poke(&pool.main_notify);
+		os_notify_poke(&pool.main_notify);
 	xpool_worker_cleanup();
 	return (NULL);
 }
@@ -3301,11 +3301,11 @@ pane_pool_ensure_started(void)
 		return (1);
 
 	pool.stopping = 0;
-	if (pane_poller_open(&pool.poller) != 0)
+	if (os_poller_open(&pool.poller) != 0)
 		return (0);
-	if (pane_notify_open(&pool.main_notify) != 0) {
+	if (os_notify_open(&pool.main_notify) != 0) {
 		saved = errno;
-		pane_poller_close(&pool.poller);
+		os_poller_close(&pool.poller);
 		errno = saved != 0 ? saved : EIO;
 		return (0);
 	}
@@ -3318,12 +3318,12 @@ pane_pool_ensure_started(void)
 	for (i = 0; i < PANE_VIS_MAX; i++)
 		pool.vis[i].started = 0;
 
-	event_set(&pool.main_event, pane_notify_read_fd(&pool.main_notify),
+	event_set(&pool.main_event, os_notify_read_fd(&pool.main_notify),
 	    EV_READ | EV_PERSIST, pane_actor_main_drain_cb, NULL);
 	if (event_add(&pool.main_event, NULL) != 0) {
 		saved = errno;
-		pane_notify_close(&pool.main_notify);
-		pane_poller_close(&pool.poller);
+		os_notify_close(&pool.main_notify);
+		os_poller_close(&pool.poller);
 		errno = saved != 0 ? saved : EIO;
 		return (0);
 	}
@@ -3336,8 +3336,8 @@ pane_pool_ensure_started(void)
 		__atomic_store_n(&pool.epoll_live, 0, __ATOMIC_RELEASE);
 		event_del(&pool.main_event);
 		pool.main_event_added = 0;
-		pane_notify_close(&pool.main_notify);
-		pane_poller_close(&pool.poller);
+		os_notify_close(&pool.main_notify);
+		os_poller_close(&pool.poller);
 		errno = rc;
 		return (0);
 	}
@@ -3364,8 +3364,8 @@ pane_actors_init(void)
 	if (pool.initialized)
 		return;
 	memset(&pool, 0, sizeof pool);
-	pane_poller_init_empty(&pool.poller);
-	pane_notify_init_empty(&pool.main_notify);
+	os_poller_init_empty(&pool.poller);
+	os_notify_init_empty(&pool.main_notify);
 
 	pane_actors_init_grid_memory();
 
@@ -4980,7 +4980,7 @@ pane_actor_notify_image_evict(void)
 		return;
 	if (__atomic_exchange_n(&pool.main_notified_efd, 1,
 	    __ATOMIC_ACQ_REL) == 0)
-		pane_notify_poke(&pool.main_notify);
+		os_notify_poke(&pool.main_notify);
 }
 
 /* Sweep evicted image tombstones on Main and nudge idle image-bearing actors. */
@@ -5047,7 +5047,7 @@ pane_actor_main_drain_cb(__unused int fd, __unused short events,
 	int			 tier, more = 0;
 	int			 ran_tier[3] = { 0, 0, 0 };
 
-	pane_notify_drain(&pool.main_notify);
+	os_notify_drain(&pool.main_notify);
 	__atomic_store_n(&pool.main_notified_efd, 0, __ATOMIC_SEQ_CST);
 
 #ifdef ENABLE_IMAGES
@@ -5059,7 +5059,7 @@ pane_actor_main_drain_cb(__unused int fd, __unused short events,
 		int err = __atomic_load_n(&pool.poller_errno, __ATOMIC_ACQUIRE);
 
 		fatalx("pane poller (%s) failed: %s (errno=%d)",
-		    pane_poller_thread_name(), strerror(err), err);
+		    os_poller_thread_name(), strerror(err), err);
 	}
 
 	/* Steal newly notified actors + completed async captures into Main. */
@@ -5157,7 +5157,7 @@ out:
 	}
 	if (more && __atomic_exchange_n(&pool.main_notified_efd, 1,
 	    __ATOMIC_ACQ_REL) == 0)
-		pane_notify_poke(&pool.main_notify);
+		os_notify_poke(&pool.main_notify);
 }
 
 /*
@@ -6499,8 +6499,8 @@ pane_actor_quiesce_pool(int for_exit)
 		event_del(&pool.main_event);
 		pool.main_event_added = 0;
 	}
-	pane_poller_close(&pool.poller);
-	pane_notify_close(&pool.main_notify);
+	os_poller_close(&pool.poller);
+	os_notify_close(&pool.main_notify);
 	__atomic_store_n(&pool.main_notified_efd, 0, __ATOMIC_RELEASE);
 	pool.started = 0;
 }
@@ -6591,7 +6591,7 @@ pane_actor_probe_runtime(char **cause)
 	pthread_t			t[2];
 	int				i, n = 0, rc = 0;
 
-	if (pane_poller_probe(cause) != 0)
+	if (os_poller_probe(cause) != 0)
 		return (-1);
 
 	memset(&b, 0, sizeof b);

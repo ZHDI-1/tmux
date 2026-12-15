@@ -81,7 +81,7 @@ LLVMFuzzerInitialize(__unused int *argc, __unused char ***argv)
 		if (oe->scope & OPTIONS_TABLE_WINDOW)
 			options_default(global_w_options, oe);
 	}
-	libevent = osdep_event_init();
+	libevent = os_event_init();
 	socket_path = xstrdup("dummy");
 
 	return 0;

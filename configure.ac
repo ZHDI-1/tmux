@@ -161,6 +161,7 @@ AC_CHECK_HEADERS([ \
 	inttypes.h \
 	libproc.h \
 	libutil.h \
+	mach-o/dyld.h \
 	ndir.h \
 	paths.h \
 	pty.h \
@@ -171,6 +172,7 @@ AC_CHECK_HEADERS([ \
 	sys/event.h \
 	sys/eventfd.h \
 	sys/ndir.h \
+	sys/sysctl.h \
 	sys/tree.h \
 	ucred.h \
 	util.h \
@@ -188,17 +190,22 @@ AC_SEARCH_LIBS(flock, bsd)
 # Check for functions that are replaced or omitted.
 AC_CHECK_FUNCS([ \
 	dirfd \
+	fexecve \
 	flock \
+	memfd_create \
+	posix_spawn_file_actions_addchdir \
 	posix_spawn_file_actions_addchdir_np \
 	posix_spawn_file_actions_addclosefrom_np \
 	epoll_create1 \
 	eventfd \
 	kqueue \
 	prctl \
+	proc_pidfdinfo \
 	proc_pidinfo \
 	getpeerucred \
 	sysconf
 ])
+AC_CHECK_MEMBERS([struct stat.st_mtim, struct stat.st_mtimespec])
 
 # Check for functions with a compatibility implementation.
 AC_REPLACE_FUNCS([ \
@@ -1209,6 +1216,54 @@ AM_CONDITIONAL(IS_CYGWIN, test "x$PLATFORM" = xcygwin)
 AM_CONDITIONAL(IS_HAIKU, test "x$PLATFORM" = xhaiku)
 AM_CONDITIONAL(IS_UNKNOWN, test "x$PLATFORM" = xunknown)
 
+# Map platform to one of the four platform/ OS backends.
+case "$PLATFORM" in
+	linux)
+		OS_BACKEND=linux
+		;;
+	darwin)
+		OS_BACKEND=darwin
+		;;
+	freebsd|openbsd|netbsd|dragonfly)
+		OS_BACKEND=bsd
+		;;
+	*)
+		OS_BACKEND=posix
+		;;
+esac
+AM_CONDITIONAL(OS_BACKEND_LINUX, test "x$OS_BACKEND" = xlinux)
+AM_CONDITIONAL(OS_BACKEND_DARWIN, test "x$OS_BACKEND" = xdarwin)
+AM_CONDITIONAL(OS_BACKEND_BSD, test "x$OS_BACKEND" = xbsd)
+AM_CONDITIONAL(OS_BACKEND_POSIX, test "x$OS_BACKEND" = xposix)
+
+# Check if the selected OS backend supports fork-excluded anonymous mmap.
+have_dontfork_mmap=no
+case "$OS_BACKEND" in
+	linux)
+		AC_CHECK_DECL(MADV_DONTFORK, [have_dontfork_mmap=yes], , [
+			#include <sys/mman.h>
+		])
+		;;
+	darwin)
+		AC_CHECK_DECL(VM_INHERIT_NONE, [have_dontfork_mmap=yes], , [
+			#include <mach/vm_inherit.h>
+		])
+		;;
+	bsd)
+		AC_CHECK_DECL(MAP_INHERIT_NONE, [have_dontfork_mmap=yes], , [
+			#include <sys/mman.h>
+		])
+		if test "x$have_dontfork_mmap" = xno; then
+			AC_CHECK_DECL(INHERIT_NONE, [have_dontfork_mmap=yes], , [
+				#include <sys/mman.h>
+			])
+		fi
+		;;
+esac
+if test "x$have_dontfork_mmap" = xyes; then
+	AC_DEFINE(HAVE_DONTFORK_MMAP, 1, [Have fork-excluded anonymous mmap])
+fi
+
 # Set the default lock command
 DEFAULT_LOCK_CMD="lock -np"
 if test "x$PLATFORM" = xlinux; then
@@ -1313,6 +1368,7 @@ AC_MSG_NOTICE([libz: $libz_version])
 AC_MSG_NOTICE([ncurses: $ncurses_version])
 AC_MSG_NOTICE([systemd: $systemd_version])
 AC_MSG_NOTICE([utempter: $utempter_version])
+AC_MSG_NOTICE([os-backend: $OS_BACKEND])
 AC_MSG_NOTICE([pane-poller: $pane_poller_backend])
 AC_MSG_NOTICE([utf8proc: $utf8proc_version])
 AC_MSG_NOTICE([])

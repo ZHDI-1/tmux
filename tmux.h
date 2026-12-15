@@ -35,6 +35,7 @@
 #endif
 
 #include "compat.h"
+#include "platform/platform.h"
 #include "tmux-image.h"
 #include "tmux-protocol.h"
 #include "xmalloc.h"
@@ -4494,11 +4495,6 @@ u_int		 utf8_cstrwidth(const char *);
 char		*utf8_padcstr(const char *, u_int);
 char		*utf8_rpadcstr(const char *, u_int);
 int		 utf8_cstrhas(const char *, const struct utf8_data *);
-
-/* osdep-*.c */
-char		*osdep_get_name(int, char *);
-char		*osdep_get_cwd(int);
-struct event_base *osdep_event_init(void);
 
 /* utf8-combined.c */
 int		 utf8_has_zwj(const struct utf8_data *);

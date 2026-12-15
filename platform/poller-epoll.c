@@ -1,7 +1,7 @@
 /* $OpenBSD$ */
 
 /*
- * Linux epoll + eventfd backend for pane-poller.h.
+ * Linux epoll + eventfd backend for platform/poller.h.
  *
  * Normal operation uses pure O(1) lock-free epoll_ctl / epoll_wait with zero
  * overhead. If kernel per-user epoll limits (max_user_instances -> EMFILE on
@@ -23,8 +23,8 @@
 #include <unistd.h>
 
 #include "tmux.h"
-#include "io256-platform.h"
-#include "pane-poller.h"
+#include "platform/platform.h"
+#include "platform/poller.h"
 
 static void
 efd_poke(int efd)
@@ -53,7 +53,7 @@ efd_drain(int efd)
 }
 
 static int
-ov_add_disabled(struct pane_poller *p, int fd, void *udata)
+ov_add_disabled(struct os_poller *p, int fd, void *udata)
 {
 	size_t	i;
 
@@ -81,7 +81,7 @@ ov_add_disabled(struct pane_poller *p, int fd, void *udata)
 }
 
 static void
-ov_del(struct pane_poller *p, int fd)
+ov_del(struct os_poller *p, int fd)
 {
 	size_t	i;
 
@@ -98,7 +98,7 @@ ov_del(struct pane_poller *p, int fd)
 }
 
 static int
-ov_rearm_oneshot(struct pane_poller *p, int fd, void *udata)
+ov_rearm_oneshot(struct os_poller *p, int fd, void *udata)
 {
 	size_t	i;
 	int	found = 0, need_wake = 0;
@@ -126,7 +126,7 @@ ov_rearm_oneshot(struct pane_poller *p, int fd, void *udata)
 }
 
 void
-pane_poller_init_empty(struct pane_poller *p)
+os_poller_init_empty(struct os_poller *p)
 {
 	memset(p, 0, sizeof *p);
 	p->epoll_fd = -1;
@@ -134,12 +134,12 @@ pane_poller_init_empty(struct pane_poller *p)
 }
 
 int
-pane_poller_open(struct pane_poller *p)
+os_poller_open(struct os_poller *p)
 {
 	struct epoll_event	ev;
 	int			saved;
 
-	pane_poller_init_empty(p);
+	os_poller_init_empty(p);
 	p->wake_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 	if (p->wake_efd == -1) {
 		saved = errno;
@@ -193,7 +193,7 @@ pane_poller_open(struct pane_poller *p)
 }
 
 void
-pane_poller_close(struct pane_poller *p)
+os_poller_close(struct os_poller *p)
 {
 	if (p->epoll_fd >= 0) {
 		close(p->epoll_fd);
@@ -218,7 +218,7 @@ pane_poller_close(struct pane_poller *p)
 }
 
 int
-pane_poller_add_disabled(struct pane_poller *p, int fd, void *udata)
+os_poller_add_disabled(struct os_poller *p, int fd, void *udata)
 {
 	struct epoll_event	ev;
 
@@ -242,7 +242,7 @@ pane_poller_add_disabled(struct pane_poller *p, int fd, void *udata)
 }
 
 void
-pane_poller_del(struct pane_poller *p, int fd)
+os_poller_del(struct os_poller *p, int fd)
 {
 	if (p->wake_efd < 0 || fd < 0)
 		return;
@@ -253,7 +253,7 @@ pane_poller_del(struct pane_poller *p, int fd)
 }
 
 int
-pane_poller_rearm_oneshot(struct pane_poller *p, int fd, void *udata)
+os_poller_rearm_oneshot(struct os_poller *p, int fd, void *udata)
 {
 	struct epoll_event	ev;
 
@@ -275,13 +275,13 @@ pane_poller_rearm_oneshot(struct pane_poller *p, int fd, void *udata)
 }
 
 void
-pane_poller_wake(struct pane_poller *p)
+os_poller_wake(struct os_poller *p)
 {
 	efd_poke(p->wake_efd);
 }
 
 int
-pane_poller_wait(struct pane_poller *p, void **out_udata, int max_events,
+os_poller_wait(struct os_poller *p, void **out_udata, int max_events,
     int timeout_ms)
 {
 	struct epoll_event	events[128];
@@ -384,21 +384,21 @@ pane_poller_wait(struct pane_poller *p, void **out_udata, int max_events,
 }
 
 const char *
-pane_poller_thread_name(void)
+os_poller_thread_name(void)
 {
 	return ("tmux-epoll");
 }
 
 int
-pane_poller_probe(char **cause)
+os_poller_probe(char **cause)
 {
-	struct pane_poller	p;
-	struct pane_notify	n;
+	struct os_poller	p;
+	struct os_notify	n;
 	int			saved;
 
-	pane_poller_init_empty(&p);
-	pane_notify_init_empty(&n);
-	if (pane_poller_open(&p) != 0) {
+	os_poller_init_empty(&p);
+	os_notify_init_empty(&n);
+	if (os_poller_open(&p) != 0) {
 		saved = errno;
 		if (cause != NULL)
 			xasprintf(cause, "pane poller open failed: %s",
@@ -406,53 +406,53 @@ pane_poller_probe(char **cause)
 		errno = saved;
 		return (-1);
 	}
-	if (pane_notify_open(&n) != 0) {
+	if (os_notify_open(&n) != 0) {
 		saved = errno;
-		pane_poller_close(&p);
+		os_poller_close(&p);
 		if (cause != NULL)
 			xasprintf(cause, "pane notify open failed: %s",
 			    strerror(saved));
 		errno = saved;
 		return (-1);
 	}
-	pane_notify_close(&n);
-	pane_poller_close(&p);
+	os_notify_close(&n);
+	os_poller_close(&p);
 	return (0);
 }
 
 void
-pane_notify_init_empty(struct pane_notify *n)
+os_notify_init_empty(struct os_notify *n)
 {
 	n->efd = -1;
 }
 
 int
-pane_notify_open(struct pane_notify *n)
+os_notify_open(struct os_notify *n)
 {
 	n->efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 	return (n->efd == -1 ? -1 : 0);
 }
 
 int
-pane_notify_read_fd(const struct pane_notify *n)
+os_notify_read_fd(const struct os_notify *n)
 {
 	return (n->efd);
 }
 
 void
-pane_notify_poke(struct pane_notify *n)
+os_notify_poke(struct os_notify *n)
 {
 	efd_poke(n->efd);
 }
 
 void
-pane_notify_drain(struct pane_notify *n)
+os_notify_drain(struct os_notify *n)
 {
 	efd_drain(n->efd);
 }
 
 void
-pane_notify_close(struct pane_notify *n)
+os_notify_close(struct os_notify *n)
 {
 	if (n->efd >= 0) {
 		close(n->efd);

@@ -20,23 +20,15 @@
 #include <sys/socket.h>
 #include <sys/wait.h>
 
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-#ifdef HAVE_SPAWN_H
-#include <spawn.h>
-#endif
-
-#if defined(HAVE_POSIX_SPAWN_FILE_ACTIONS_ADDCHDIR_NP) && \
-    (defined(HAVE_POSIX_SPAWN_FILE_ACTIONS_ADDCLOSEFROM_NP) || \
-     defined(POSIX_SPAWN_CLOEXEC_DEFAULT))
-#define JOB_HAVE_SPAWN
-#endif
-
 #include "tmux.h"
+#include "platform/platform.h"
 
 /*
  * Job scheduling. Run queued commands in the background and record their
@@ -75,102 +67,53 @@ struct job {
 /* All jobs list. */
 static LIST_HEAD(joblist, job) all_jobs = LIST_HEAD_INITIALIZER(all_jobs);
 
-#ifdef JOB_HAVE_SPAWN
 /* Build child state on main, so spawning never runs a tmux callback. */
 static int
 job_spawn_shell(pid_t *pid, const char *shell, char *argv0, const char *cmd,
     struct environ *env, const char *cwd, int fd, int flags,
     const sigset_t *mask)
 {
-	posix_spawn_file_actions_t actions;
-	posix_spawnattr_t attributes;
-	struct environ_entry *entry;
-	char **envp, *argv[] = { argv0, "-c", (char *)cmd, NULL };
-	const char *dirs[] = { cwd, NULL, "/" };
-	int signals[] = { SIGPIPE, SIGTSTP, SIGINT, SIGQUIT, SIGHUP, SIGCHLD,
-	    SIGCONT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH };
-	sigset_t defaults;
-	size_t count;
-	u_int i, j;
-	int err;
-
-	sigemptyset(&defaults);
-	for (i = 0; i < nitems(signals); i++)
-		sigaddset(&defaults, signals[i]);
-	if ((err = posix_spawnattr_init(&attributes)) != 0)
-		return (err);
-	err = posix_spawnattr_setsigdefault(&attributes, &defaults);
-	if (err == 0)
-		err = posix_spawnattr_setsigmask(&attributes, mask);
-	if (err == 0) {
-		short	spawn_flags = POSIX_SPAWN_SETSIGMASK |
-		    POSIX_SPAWN_SETSIGDEF;
-#if !defined(HAVE_POSIX_SPAWN_FILE_ACTIONS_ADDCLOSEFROM_NP) && \
-    defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
-		spawn_flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
-#endif
-		err = posix_spawnattr_setflags(&attributes, spawn_flags);
-	}
-	if (err != 0)
-		goto done;
+	struct environ_entry	*entry;
+	char			**envp;
+	const char		*dirs[] = { cwd, NULL, "/" };
+	size_t			 count;
+	u_int			 i, j;
+	int			 err = ENOSYS;
 
 	for (i = 0; i < (cwd != NULL ? nitems(dirs) : 1); i++) {
 		if (i == 1)
 			dirs[i] = find_home();
 		if (cwd != NULL && dirs[i] == NULL)
 			continue;
-		if ((err = posix_spawn_file_actions_init(&actions)) != 0)
-			break;
-		if (dirs[i] != NULL) {
-			err = posix_spawn_file_actions_addchdir_np(&actions, dirs[i]);
+		if (dirs[i] != NULL)
 			environ_set(env, "PWD", 0, "%s", dirs[i]);
+
+		count = 0;
+		for (entry = environ_first(env); entry != NULL;
+		    entry = environ_next(entry))
+			count++;
+		envp = xcalloc(count + 1, sizeof *envp);
+		j = 0;
+		for (entry = environ_first(env); entry != NULL;
+		    entry = environ_next(entry)) {
+			if (entry->value != NULL && *entry->name != '\0' &&
+			    (~entry->flags & ENVIRON_HIDDEN) &&
+			    strcmp(entry->name, "TMUX_RESTART_HANDOFF") != 0 &&
+			    strcmp(entry->name, "TMUX_RESTART_CHECK") != 0)
+				xasprintf(&envp[j++], "%s=%s", entry->name,
+				    entry->value);
 		}
-		if (err == 0)
-			err = posix_spawn_file_actions_adddup2(&actions, fd, STDIN_FILENO);
-		if (err == 0)
-			err = posix_spawn_file_actions_adddup2(&actions, fd, STDOUT_FILENO);
-		if (err == 0 && (flags & JOB_SHOWSTDERR))
-			err = posix_spawn_file_actions_adddup2(&actions, fd, STDERR_FILENO);
-		else if (err == 0)
-			err = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO,
-			    _PATH_DEVNULL, O_RDWR, 0);
-#ifdef HAVE_POSIX_SPAWN_FILE_ACTIONS_ADDCLOSEFROM_NP
-		if (err == 0)
-			err = posix_spawn_file_actions_addclosefrom_np(&actions,
-			    STDERR_FILENO + 1);
-#endif
-		if (err == 0) {
-			count = 0;
-			for (entry = environ_first(env); entry != NULL;
-			    entry = environ_next(entry))
-				count++;
-			envp = xcalloc(count + 1, sizeof *envp);
-			j = 0;
-			for (entry = environ_first(env); entry != NULL;
-			    entry = environ_next(entry)) {
-				if (entry->value != NULL && *entry->name != '\0' &&
-				    (~entry->flags & ENVIRON_HIDDEN) &&
-				    strcmp(entry->name,
-				    "TMUX_RESTART_HANDOFF") != 0 &&
-				    strcmp(entry->name,
-				    "TMUX_RESTART_CHECK") != 0)
-					xasprintf(&envp[j++], "%s=%s", entry->name, entry->value);
-			}
-			err = posix_spawn(pid, shell, &actions, &attributes, argv, envp);
-			while (j > 0)
-				free(envp[--j]);
-			free(envp);
-		}
-		posix_spawn_file_actions_destroy(&actions);
+		err = os_spawn_shell_at(pid, shell, argv0, cmd, dirs[i],
+		    envp, fd, !!(flags & JOB_SHOWSTDERR), mask);
+		while (j > 0)
+			free(envp[--j]);
+		free(envp);
 		if (err != ENOENT && err != ENOTDIR && err != EACCES)
 			break;
 	}
 
-done:
-	posix_spawnattr_destroy(&attributes);
 	return (err);
 }
-#endif
 
 /* Start a job running. */
 struct job *
@@ -204,14 +147,13 @@ job_run(const char *cmd, struct session *s, const char *cwd,
 		close(out[1]);
 		goto fail;
 	}
-#ifdef JOB_HAVE_SPAWN
-	errno = job_spawn_shell(&pid, shell, argv0, cmd, env, cwd, out[1],
-	    flags, &oldset);
-	if (errno != 0)
-		pid = -1;
-#else
-	pid = fork();
-#endif
+	if (os_spawn_shell_supported()) {
+		errno = job_spawn_shell(&pid, shell, argv0, cmd, env, cwd,
+		    out[1], flags, &oldset);
+		if (errno != 0)
+			pid = -1;
+	} else
+		pid = fork();
 	log_debug("%s: cmd=%s, cwd=%s, shell=%s", __func__, cmd,
 	    cwd == NULL ? "" : cwd, shell);
 

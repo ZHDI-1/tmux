@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "tmux.h"
+#include "platform/platform.h"
 #include "pane-runtime.h"
 #include "restart-exec.h"
 #include "restart-staging.h"
@@ -774,8 +775,6 @@ restart_staging_validate(struct restart_staging *st,
 			goto out;
 		}
 		if (!validate_only && act != NULL) {
-			struct stat	sb;
-
 			if (st->fds[i].fd == act->listen_fd ||
 			    st->fds[i].fd == act->state_fd) {
 				xasprintf(cause,
@@ -789,8 +788,7 @@ restart_staging_validate(struct restart_staging *st,
 				    st->fds[i].fd, st->fds[i].term_id);
 				goto out;
 			}
-			if (fstat(st->fds[i].fd, &sb) != 0 ||
-			    !S_ISCHR(sb.st_mode) || !isatty(st->fds[i].fd)) {
+			if (!os_is_pty_master(st->fds[i].fd)) {
 				xasprintf(cause,
 				    "inherited fd %d for term %u is not a TTY",
 				    st->fds[i].fd, st->fds[i].term_id);

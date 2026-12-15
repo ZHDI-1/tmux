@@ -1009,7 +1009,7 @@ format_cb_current_command(struct format_tree *ft)
 	if (wp == NULL || wp->shell == NULL)
 		return (NULL);
 
-	cmd = osdep_get_name(wp->fd, wp->tty);
+	cmd = os_get_proc_name(wp->fd, wp->tty);
 	if (cmd == NULL || *cmd == '\0') {
 		free(cmd);
 		cmd = cmd_stringify_argv(wp->argc, wp->argv);
@@ -1033,7 +1033,7 @@ format_cb_current_path(struct format_tree *ft)
 	if (wp == NULL)
 		return (NULL);
 
-	cwd = osdep_get_cwd(wp->fd);
+	cwd = os_get_proc_cwd(wp->fd);
 	if (cwd == NULL)
 		return (NULL);
 	return (xstrdup(cwd));

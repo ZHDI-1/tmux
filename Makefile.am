@@ -6,7 +6,14 @@ CLEANFILES = tmux.1.mdoc tmux.1.man cmd-parse.c tmux-version.h
 # Distribution tarball options.
 EXTRA_DIST = \
 	CHANGES README COPYING example_tmux.conf \
-	osdep-*.c mdoc2man.awk tmux.1
+	mdoc2man.awk tmux.1 \
+	platform/os-linux.c \
+	platform/os-darwin.c \
+	platform/os-bsd.c \
+	platform/os-posix.c \
+	platform/poller-epoll.c \
+	platform/poller-kqueue.c \
+	platform/poller-poll.c
 dist_EXTRA_tmux_SOURCES = compat/*.[ch]
 
 # Preprocessor flags.
@@ -95,10 +102,12 @@ endif
 
 # List of sources.
 dist_tmux_SOURCES = \
-	io256-platform.h \
+	platform/internal.h \
+	platform/platform.h \
+	platform/poller.h \
+	platform/posix.c \
 	pane-actor.c \
 	pane-actor.h \
-	pane-poller.h \
 	pane-runtime.c \
 	pane-runtime.h \
 	alerts.c \
@@ -257,19 +266,32 @@ dist_tmux_SOURCES = \
 	window.c \
 	xmalloc.c \
 	xmalloc.h
-nodist_tmux_SOURCES = osdep-@PLATFORM@.c
+nodist_tmux_SOURCES =
 
-# Compile-time selected pane poller backend.
+# Compile-time selected OS backend.
+if OS_BACKEND_LINUX
+nodist_tmux_SOURCES += platform/os-linux.c
+endif
+if OS_BACKEND_DARWIN
+nodist_tmux_SOURCES += platform/os-darwin.c
+endif
+if OS_BACKEND_BSD
+nodist_tmux_SOURCES += platform/os-bsd.c
+endif
+if OS_BACKEND_POSIX
+nodist_tmux_SOURCES += platform/os-posix.c
+endif
+
+# Compile-time selected I/O poller backend.
 if PANE_POLLER_EPOLL
-nodist_tmux_SOURCES += pane-poller-epoll.c
+nodist_tmux_SOURCES += platform/poller-epoll.c
 endif
 if PANE_POLLER_KQUEUE
-nodist_tmux_SOURCES += pane-poller-kqueue.c
+nodist_tmux_SOURCES += platform/poller-kqueue.c
 endif
 if PANE_POLLER_POLL
-nodist_tmux_SOURCES += pane-poller-poll.c
+nodist_tmux_SOURCES += platform/poller-poll.c
 endif
-EXTRA_DIST += pane-poller-epoll.c pane-poller-kqueue.c pane-poller-poll.c
 
 # Add compat file for forkpty.
 if NEED_FORKPTY

@@ -629,11 +629,11 @@ main(int argc, char **argv)
 
 	restart_exec_set_server_flags(flags);
 	if (restart_exec_activated()) {
-		server_start(NULL, flags | CLIENT_NOFORK, osdep_event_init(),
+		server_start(NULL, flags | CLIENT_NOFORK, os_event_init(),
 		    -1, NULL);
 		exit(0);
 	}
 
 	/* Pass control to the client. */
-	exit(client_main(osdep_event_init(), argc, argv, flags, feat));
+	exit(client_main(os_event_init(), argc, argv, flags, feat));
 }
